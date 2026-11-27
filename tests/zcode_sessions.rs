@@ -1,4 +1,4 @@
-//! Synthetic persisted ZCode CLI 0.17.1 records from cass #573's verified
+//! Synthetic persisted `ZCode` CLI 0.17.1 records from cass #573's verified
 //! schema. These exercise real read-only database scans, not mocked queries.
 #![cfg(feature = "zcode")]
 
@@ -53,6 +53,7 @@ fn session(connection: &Connection, id: &str, parent: Option<&str>, deleted: Opt
         .unwrap();
 }
 
+#[allow(clippy::needless_pass_by_value)] // keeps the call sites terse
 fn message(connection: &Connection, session: &str, id: &str, sequence: Option<i64>, data: Value) {
     connection
         .execute_compat(
@@ -62,6 +63,7 @@ fn message(connection: &Connection, session: &str, id: &str, sequence: Option<i6
         .unwrap();
 }
 
+#[allow(clippy::needless_pass_by_value)] // keeps the call sites terse
 fn part(
     connection: &Connection,
     session: &str,
@@ -156,6 +158,7 @@ fn turn(connection: &Connection, session: &str, turn: &str, user: &str) {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn zcode_orders_visible_messages_and_parts_and_keeps_all_tool_states_without_private_payloads() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("db.sqlite");
@@ -240,7 +243,7 @@ fn zcode_orders_visible_messages_and_parts_and_keeps_all_tool_states_without_pri
             "ses/escaped",
             "a-answer",
             &format!("tool-{index}"),
-            Some(index as i64 + 1),
+            Some(i64::try_from(index).unwrap() + 1),
             json!({
                 "type":"tool", "callID":format!("call-{index}"), "tool":"Read",
                 "state":{"status":status, "input":{"file_path":"/project/main.rs"},
@@ -253,7 +256,7 @@ fn zcode_orders_visible_messages_and_parts_and_keeps_all_tool_states_without_pri
         json!({"type":"reasoning", "text":PRIVATE, "ignored":true}),
         json!({"type":"tool", "tool":PRIVATE, "synthetic":true}),
         json!({"type":"snapshot", "snapshot":PRIVATE}),
-        json!({"type":"step-finish", "tokens":{"input":999999,"output":999999}}),
+        json!({"type":"step-finish", "tokens":{"input":999_999,"output":999_999}}),
         json!({"type":"file", "filename":"shot.png", "mime":"image/png", "url":format!("data:image/png;base64,{PRIVATE}")}),
     ].into_iter().enumerate() {
         part(&connection, "ses/escaped", "a-answer", &format!("private-{index}"), Some(25), value);
@@ -387,7 +390,7 @@ fn zcode_rejects_opencode_and_unrecognized_schema_but_recognizes_sensitive_conta
     assert!(is_zcode_container(&private).unwrap());
     #[cfg(feature = "opencode")]
     {
-        let root = ScanRoot::remote(native.clone(), Origin::remote("fixture"), None);
+        let root = ScanRoot::remote(native, Origin::remote("fixture"), None);
         let ctx = ScanContext::with_roots(PathBuf::new(), vec![root], None);
         assert!(
             franken_agent_detection::OpenCodeConnector::new()

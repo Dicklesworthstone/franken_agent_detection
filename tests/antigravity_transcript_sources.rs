@@ -253,14 +253,10 @@ fn full_only_qualified_mirrors_preserve_ids_at_each_copy_depth() {
                 let prefix = if product == "antigravity" { "ide/" } else { "" };
                 for path in [&container, &full] {
                     let ctx = ScanContext::with_roots(
-                        path.to_path_buf(),
+                        path.clone(),
                         vec![
-                            ScanRoot::remote(
-                                path.to_path_buf(),
-                                Origin::remote("synthetic-host"),
-                                None,
-                            )
-                            .with_mirrored_source_path(&source),
+                            ScanRoot::remote(path.clone(), Origin::remote("synthetic-host"), None)
+                                .with_mirrored_source_path(&source),
                         ],
                         None,
                     );

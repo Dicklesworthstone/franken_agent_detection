@@ -387,8 +387,8 @@ fn excluding_either_durable_member_excludes_the_pair_without_losing_the_transcri
     modified(&db, NEW);
     modified(&wal, NEW);
     for (case, excluded) in [
-        ("db", db.clone()),
-        ("wal", wal.clone()),
+        ("db", db),
+        ("wal", wal),
         ("directory", temp.path().join("conversations")),
         ("control", temp.path().join("unrelated")),
     ] {

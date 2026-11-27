@@ -1,8 +1,8 @@
-//! Read-only ZCode CLI/Desktop history (`~/.zcode/cli/db/db.sqlite`).
+//! Read-only `ZCode` CLI/Desktop history (`~/.zcode/cli/db/db.sqlite`).
 //!
-//! The schema and JSON shapes were verified with ZCode CLI 0.17.1/Desktop
-//! 3.18.2 in cass #573. Shared OpenCode table names are not a format signature:
-//! admission also requires ZCode's identity, session-entry and turn-usage tables.
+//! The schema and JSON shapes were verified with `ZCode` CLI 0.17.1/Desktop
+//! 3.18.2 in cass #573. Shared `OpenCode` table names are not a format signature:
+//! admission also requires `ZCode`'s identity, session-entry and turn-usage tables.
 //! Runtime prompt snapshots, settings, rollout logs and desktop credentials are
 //! never queried. Hosts must exclude this mixed-content database from raw mirroring.
 
@@ -199,16 +199,18 @@ fn open_database(path: &Path) -> Result<Connection> {
     Ok(connection)
 }
 
-/// Schema-aware admission; no path or filename alone identifies ZCode.
+/// Schema-aware admission; no path or filename alone identifies `ZCode`.
 #[must_use]
 pub fn is_zcode_database(path: &Path) -> bool {
     path.is_file() && open_database(path).is_ok()
 }
 
 /// Recognize the mixed-content container even when its transcript schema is
-/// newer than this reader supports. Hosts use this before raw copying a source
-/// claimed by another connector. Errors mean safety could not be established
-/// and must not be interpreted as permission to copy the file.
+/// newer than this reader supports.
+///
+/// Hosts use this before raw copying a source claimed by another connector.
+/// Errors mean safety could not be established and must not be interpreted
+/// as permission to copy the file.
 pub fn is_zcode_container(path: &Path) -> Result<bool> {
     if forbidden_path(path)
         && path.components().any(|component| {
@@ -536,6 +538,7 @@ fn nonempty_string(value: Option<&Value>) -> Option<&str> {
         .filter(|value| !value.trim().is_empty())
 }
 
+#[allow(clippy::too_many_lines)]
 fn load_conversation(
     connection: &Connection,
     db_path: &Path,

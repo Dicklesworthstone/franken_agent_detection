@@ -9,6 +9,7 @@ use franken_agent_detection::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[allow(clippy::needless_pass_by_value)] // keeps the call sites terse
 fn scan_call(call: Value) -> NormalizedConversation {
     let temp = TempDir::new().unwrap();
     let path = temp
@@ -29,7 +30,7 @@ fn scan_call(call: Value) -> NormalizedConversation {
             "model": "gemini-test",
             "input_tokens": 5,
             "output_tokens": 2,
-            "tool_calls": [call.clone()]
+            "tool_calls": [call]
         }),
         json!({
             "step_index": 2,
@@ -107,7 +108,7 @@ fn placeholder_aliases_fall_through_input_and_nested_function_arguments() {
             "name": "run_command",
             "arguments": null,
             "args": " ",
-            "input": expected.clone()
+            "input": expected
         }),
         json!({
             "id": "call-1",

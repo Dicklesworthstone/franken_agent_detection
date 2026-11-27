@@ -114,8 +114,7 @@ impl AntigravityPathKeys {
             return fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         };
         self.directory_key(parent, missing)
-            .map(|directory| directory.join(name))
-            .unwrap_or_else(|| path.to_path_buf())
+            .map_or_else(|| path.to_path_buf(), |directory| directory.join(name))
     }
 
     fn directory_key(&mut self, directory: &Path, allow_missing: bool) -> Option<PathBuf> {
@@ -2025,12 +2024,14 @@ fn scan_antigravity_with_callback(
         }
     }
 
-    match first_read_error {
-        Some(error) => Err(error.context(format!(
-            "failed to read {read_failure_count} Antigravity transcript source(s)"
-        ))),
-        None => Ok(()),
-    }
+    first_read_error.map_or_else(
+        || Ok(()),
+        |error| {
+            Err(error.context(format!(
+                "failed to read {read_failure_count} Antigravity transcript source(s)"
+            )))
+        },
+    )
 }
 
 fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
@@ -3022,13 +3023,14 @@ mod tests {
     ))]
     #[test]
     fn conversation_summaries_db_provides_workspace_title_and_parent() {
+        use crate::connectors::sqlite_sync::{Connection, ConnectionExt};
+
         let tmp = TempDir::new().unwrap();
         let uuid = "33333333-4444-4555-8666-777777777777";
         let parent_uuid = "99999999-8888-4777-8666-555555555555";
         write_conversation(tmp.path(), uuid, "hello");
 
         let db_path = tmp.path().join("conversation_summaries.db");
-        use crate::connectors::sqlite_sync::{Connection, ConnectionExt};
         let conn = Connection::open(db_path.to_str().unwrap()).unwrap();
         conn.execute_batch(
             "CREATE TABLE conversation_summaries (
@@ -3409,7 +3411,10 @@ mod transcript_read_budget_tests {
         for bytes in [&b""[..], &b"xmore bytes"[..]] {
             let mut reader = Cursor::new(bytes);
             assert!(parse(&mut reader, 0).unwrap().is_empty());
-            assert_eq!(reader.position(), u64::try_from(bytes.len().min(1)).unwrap());
+            assert_eq!(
+                reader.position(),
+                u64::try_from(bytes.len().min(1)).unwrap()
+            );
         }
         let mut reader = Cursor::new(FIRST);
         let error = parse(&mut reader, u64::MAX).unwrap_err();
@@ -3430,7 +3435,11 @@ mod transcript_read_budget_tests {
         // The probe can finish valid JSON too; syntax is not proof of EOF.
         let bytes = b"{\"step_index\":0,\"content\":\"complete\"}";
         let mut reader = Cursor::new(bytes.as_slice());
-        assert!(parse(&mut reader, byte_count(bytes) - 1).unwrap().is_empty());
+        assert!(
+            parse(&mut reader, byte_count(bytes) - 1)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(reader.position(), byte_count(bytes));
     }
 

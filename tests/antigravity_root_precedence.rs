@@ -98,10 +98,7 @@ fn qualified_mirror_identity_and_provenance_win_over_an_overlapping_broad_root()
         Some(format!("ide/{CHILD}").as_str())
     );
 
-    for roots in [
-        vec![broad.clone(), specific.clone()],
-        vec![specific.clone(), broad.clone()],
-    ] {
+    for roots in [vec![broad.clone(), specific.clone()], vec![specific, broad]] {
         let ctx = context(temp.path(), roots, None);
         let conversations = connector.scan(&ctx).unwrap();
         assert_eq!(
@@ -157,7 +154,7 @@ fn qualified_context_wins_equal_resolved_paths_in_either_input_order() {
 
     for roots in [
         vec![structural.clone(), specific.clone()],
-        vec![specific.clone(), structural.clone()],
+        vec![specific, structural],
     ] {
         let ctx = context(temp.path(), roots, None);
         let conversations = connector.scan(&ctx).unwrap();
@@ -194,10 +191,7 @@ fn broader_fresh_metadata_cannot_replay_or_enrich_a_narrow_brain_copy() {
             .is_empty()
     );
 
-    for roots in [
-        vec![broad.clone(), narrow.clone()],
-        vec![narrow.clone(), broad.clone()],
-    ] {
+    for roots in [vec![broad.clone(), narrow.clone()], vec![narrow, broad]] {
         let full = context(temp.path(), roots.clone(), None);
         let conversations = connector.scan(&full).unwrap();
         assert_eq!(conversations.len(), 1);
@@ -354,7 +348,7 @@ fn structural_metadata_events_do_not_replace_containing_root_provenance() {
 
     for roots in [
         vec![directory.clone(), event.clone()],
-        vec![event.clone(), directory.clone()],
+        vec![event, directory],
     ] {
         let ctx = context(temp.path(), roots, Some(SINCE));
         let conversations = connector.scan(&ctx).unwrap();

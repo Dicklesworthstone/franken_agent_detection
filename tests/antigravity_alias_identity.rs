@@ -134,10 +134,7 @@ fn real_and_ancestor_symlink_roots_emit_one_history_and_preserve_exclusions() {
             ScanRoot::local(product.clone()),
             ScanRoot::local(alias.clone()),
         ],
-        vec![
-            ScanRoot::local(alias.clone()),
-            ScanRoot::local(product.clone()),
-        ],
+        vec![ScanRoot::local(alias.clone()), ScanRoot::local(product)],
     ] {
         let ctx = context(temp.path(), roots, None);
         let conversations = connector.scan(&ctx).unwrap();
@@ -155,7 +152,11 @@ fn real_and_ancestor_symlink_roots_emit_one_history_and_preserve_exclusions() {
         // should not rewrite the selected source's locator or provenance.
         assert_eq!(conversation.source_path, alias_primary);
         let sources = connector.discover_source_files(&ctx).unwrap();
-        assert_eq!(sources.len(), 3, "primary, optional full sibling, annotation");
+        assert_eq!(
+            sources.len(),
+            3,
+            "primary, optional full sibling, annotation"
+        );
         assert!(
             sources
                 .iter()
@@ -339,7 +340,11 @@ fn distinct_aliased_conversations_discover_each_shared_database_and_wal_once() {
                 .any(|conv| conv.source_path == alias_other)
         );
         let sources = connector.discover_source_files(&ctx).unwrap();
-        assert_eq!(sources.len(), 4, "two transcripts and one shared DB/WAL pair");
+        assert_eq!(
+            sources.len(),
+            4,
+            "two transcripts and one shared DB/WAL pair"
+        );
         assert_eq!(
             sources
                 .iter()
@@ -389,11 +394,7 @@ fn durable_wal_alias_events_preserve_selected_owner_even_after_parent_removal() 
         let narrow = qualified(&product.join("brain"), "~/.gemini/antigravity/brain/");
         let event = ScanRoot::remote(alias_wal, Origin::remote("event-host"), None);
         let connector = AntigravityConnector::new();
-        let stale = context(
-            temp.path(),
-            vec![whole.clone(), event.clone()],
-            Some(SINCE),
-        );
+        let stale = context(temp.path(), vec![whole.clone(), event.clone()], Some(SINCE));
         assert!(connector.scan(&stale).unwrap().is_empty());
         assert!(connector.discover_source_files(&stale).unwrap().is_empty());
 
