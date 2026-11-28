@@ -187,7 +187,7 @@ fn callback_yields_before_the_next_transcript_is_parsed() {
     let ctx = context(remote(container, "~/.factory/sessions"));
     let connector = FactoryConnector::new();
     assert!(connector.supports_streaming_scan());
-    assert!(connector.supports_source_boundaries());
+    assert!(!connector.supports_source_boundaries());
     let mut seen = Vec::new();
     connector
         .scan_with_callback(&ctx, &mut |conversation| {

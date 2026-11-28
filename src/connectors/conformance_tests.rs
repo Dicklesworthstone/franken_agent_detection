@@ -760,7 +760,9 @@ mod conformance {
                     "cline",
                     "copilot",
                     "cursor",
+                    "factory",
                     "opencode",
+                    "openhands",
                     "qwen",
                 ];
                 let expected_boundaries = !cross_source_connectors.contains(&slug);
@@ -1323,7 +1325,9 @@ mod conformance {
                     "cline",
                     "copilot",
                     "cursor",
+                    "factory",
                     "opencode",
+                    "openhands",
                     "qwen",
                 ];
                 let expected_boundaries = !cross_source_connectors.contains(&slug);

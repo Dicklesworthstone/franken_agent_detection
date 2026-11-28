@@ -13,6 +13,10 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_BUILD_JOBS: 1
+  RUSTFLAGS: "-Z threads=1"
+
 jobs:
   checks:
     name: Lint, Test, and Package
@@ -29,6 +33,11 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      # Cargo.lock is intentionally untracked for this library. Resolve once
+      # before the locked validation steps so they test the same dependency set.
+      - name: Resolve dependencies
+        run: cargo generate-lockfile
+
       - name: Format
         run: cargo fmt --all --check
 
@@ -37,6 +46,9 @@ jobs:
 
       - name: Check non-SQLite connectors
         run: cargo clippy --locked --all-targets --no-default-features --features connectors,codex-zstd,chatgpt -- -D warnings
+
+      - name: Test non-SQLite connectors
+        run: cargo test --locked --all-targets --no-default-features --features connectors,codex-zstd,chatgpt,codebuff,grok-bot
 
       - name: Clippy (all features)
         run: cargo clippy --locked --all-targets --all-features -- -D warnings

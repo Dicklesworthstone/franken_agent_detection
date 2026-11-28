@@ -22,10 +22,7 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use super::jsonl::JsonlLines;
-use super::scan::{
-    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
-    SourceScanHooks,
-};
+use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
 use super::utils::{
     dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, read_capped,
     unwrap_skill_invocations,
@@ -75,7 +72,7 @@ impl FactoryConnector {
     }
 
     fn append_factory_roots(roots: &mut Vec<PathBuf>, base: &Path) {
-        if looks_like_factory_storage(base) {
+        if Self::is_source_event(base) || looks_like_factory_storage(base) {
             roots.push(base.to_path_buf());
             return;
         }
@@ -98,7 +95,7 @@ impl FactoryConnector {
         let mut roots: Vec<ScanRoot> = Vec::new();
         if ctx.use_default_detection() {
             let data_dir_is_factory_storage =
-                looks_like_factory_storage(&ctx.data_dir) && ctx.data_dir.exists();
+                Self::is_source_event(&ctx.data_dir) || looks_like_factory_storage(&ctx.data_dir);
             if data_dir_is_factory_storage {
                 roots.push(ScanRoot::local(ctx.data_dir.clone()));
             } else if let Some(root) = Self::sessions_root()
@@ -119,17 +116,75 @@ impl FactoryConnector {
                 Self::append_factory_roots(&mut candidates, &scan_root.path);
                 roots.extend(candidates.into_iter().map(|path| scan_root.with_path(path)));
             }
-
-            if ctx.data_dir.exists() && !ctx.scan_roots.iter().any(|r| r.path == ctx.data_dir) {
-                let mut candidates = Vec::new();
-                Self::append_factory_roots(&mut candidates, &ctx.data_dir);
-                roots.extend(candidates.into_iter().map(ScanRoot::local));
-            }
         }
 
-        roots.sort_by(|a, b| a.path.cmp(&b.path));
+        // Exact events and narrower roots own overlapping sources before a
+        // broader directory can consume them with a different provenance.
+        roots.sort_by(|a, b| {
+            b.path
+                .components()
+                .count()
+                .cmp(&a.path.components().count())
+                .then_with(|| a.path.cmp(&b.path))
+        });
         roots.dedup_by(|a, b| a.path == b.path);
         roots
+    }
+
+    fn settings_event_transcript(path: &Path) -> Option<PathBuf> {
+        if path.is_dir() {
+            return None;
+        }
+        let stem = path.file_name()?.to_str()?.strip_suffix(".settings.json")?;
+        if stem.is_empty() {
+            return None;
+        }
+        Some(path.with_file_name(format!("{stem}.jsonl")))
+    }
+
+    fn is_source_event(path: &Path) -> bool {
+        !path.is_dir()
+            && (path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+                || Self::settings_event_transcript(path).is_some())
+    }
+
+    /// A settings-file event selects its transcript, including after deletion.
+    /// Directory roots still enumerate lazily so callbacks can stop a scan
+    /// before any later transcript is opened.
+    fn session_files(root: &Path) -> impl Iterator<Item = PathBuf> {
+        let target = Self::settings_event_transcript(root).unwrap_or_else(|| root.to_path_buf());
+        WalkDir::new(target)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry.file_type().is_file()
+                    && entry
+                        .path()
+                        .extension()
+                        .is_some_and(|extension| extension == "jsonl")
+            })
+            .map(walkdir::DirEntry::into_path)
+    }
+
+    fn selected_settings(path: &Path, excluded_paths: &[PathBuf]) -> Option<PathBuf> {
+        let settings = path.with_extension("settings.json");
+        (settings.is_file() && !path_is_excluded(&settings, excluded_paths)).then_some(settings)
+    }
+
+    fn source_modified_since(
+        root: &ScanRoot,
+        transcript: &Path,
+        settings: Option<&Path>,
+        since_ts: Option<i64>,
+    ) -> bool {
+        // An exact sidecar event is change evidence even if the sidecar was
+        // removed. Timestamp-only scans cannot observe a deleted file.
+        Self::settings_event_transcript(&root.path).is_some()
+            || file_modified_since(transcript, since_ts)
+            || settings.is_some_and(|path| file_modified_since(path, since_ts))
     }
 
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
@@ -137,42 +192,31 @@ impl FactoryConnector {
         let mut out = Vec::new();
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
         for root in Self::source_roots(ctx) {
-            if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
+            if path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
-            for entry in WalkDir::new(&root.path)
-                .sort_by_file_name()
-                .into_iter()
-                .flatten()
-            {
-                if !entry.file_type().is_file() {
+            for path in Self::session_files(&root.path) {
+                if path_is_excluded(&path, &excluded_paths) {
                     continue;
                 }
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                let settings = Self::selected_settings(&path, &excluded_paths);
+                if !Self::source_modified_since(&root, &path, settings.as_deref(), ctx.since_ts) {
                     continue;
                 }
-                if path_is_excluded(path, &excluded_paths) {
-                    continue;
-                }
-                if !seen_files.insert(dedupe_path_key(path)) {
-                    continue;
-                }
-                if !file_modified_since(path, ctx.since_ts) {
+                if !seen_files.insert(dedupe_path_key(&path)) {
                     continue;
                 }
                 out.push(
                     DiscoveredSourceFile::new(
                         "factory",
                         &root,
-                        path.to_path_buf(),
+                        path,
                         DiscoveredSourceRole::PrimarySessionLog,
                         true,
                     )
                     .with_fs_metadata(),
                 );
-                let settings = path.with_extension("settings.json");
-                if settings.exists() && !path_is_excluded(&settings, &excluded_paths) {
+                if let Some(settings) = settings {
                     out.push(
                         DiscoveredSourceFile::new(
                             "factory",
@@ -216,19 +260,6 @@ impl Connector for FactoryConnector {
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
-        self.scan_with_source_boundaries(ctx, &mut SourceScanHooks::default(), on_conversation)
-    }
-
-    fn supports_source_boundaries(&self) -> bool {
-        true
-    }
-
-    fn scan_with_source_boundaries(
-        &self,
-        ctx: &ScanContext,
-        hooks: &mut SourceScanHooks<'_>,
-        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
-    ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let roots = Self::source_roots(ctx);
         if roots.is_empty() {
@@ -238,62 +269,29 @@ impl Connector for FactoryConnector {
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
 
         for root in roots {
-            if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
+            if path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
 
-            for entry in WalkDir::new(&root.path)
-                .sort_by_file_name()
-                .into_iter()
-                .flatten()
-            {
-                if !entry.file_type().is_file() {
+            for path in Self::session_files(&root.path) {
+                if path_is_excluded(&path, &excluded_paths) {
                     continue;
                 }
 
-                // Only process .jsonl files (skip .settings.json)
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                let settings = Self::selected_settings(&path, &excluded_paths);
+                if !Self::source_modified_since(&root, &path, settings.as_deref(), ctx.since_ts) {
+                    continue;
+                }
+                if !seen_files.insert(dedupe_path_key(&path)) {
                     continue;
                 }
 
-                if path_is_excluded(path, &excluded_paths) {
-                    continue;
-                }
-
-                if !seen_files.insert(dedupe_path_key(path)) {
-                    continue;
-                }
-
-                // Skip files not modified since last scan (incremental indexing)
-                if !file_modified_since(path, ctx.since_ts) {
-                    continue;
-                }
-
-                let discovered = DiscoveredSourceFile::new(
-                    "factory",
-                    &root,
-                    path.to_path_buf(),
-                    DiscoveredSourceRole::PrimarySessionLog,
-                    true,
-                )
-                .with_fs_metadata();
-                if !hooks.should_scan(&discovered) {
-                    continue;
-                }
                 ctx.tick();
 
-                match parse_factory_session(path) {
+                match parse_factory_session(&path, settings.as_deref()) {
                     Ok(Some(mut conv)) => {
                         root.apply_workspace_rewrite(&mut conv);
                         on_conversation(conv)?;
-                        if !discovered.fs_metadata_changed() {
-                            hooks.complete(&SourceCompletion {
-                                source: discovered,
-                                required_sidecars: Vec::new(),
-                                conversations_emitted: 1,
-                            })?;
-                        }
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -304,6 +302,14 @@ impl Connector for FactoryConnector {
         }
 
         Ok(())
+    }
+
+    fn supports_source_boundaries(&self) -> bool {
+        // The optional settings file can be created after a transcript was
+        // indexed. A transcript-only receipt (or one naming only existing
+        // sidecars) cannot detect that change, so use the trait's streaming
+        // fallback without consulting an incomplete resume ledger.
+        false
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
@@ -343,16 +349,20 @@ fn update_time_bounds(started_at: &mut Option<i64>, ended_at: &mut Option<i64>, 
 }
 
 /// Parse a Factory session JSONL file into a `NormalizedConversation`.
-fn parse_factory_session(path: &Path) -> Result<Option<NormalizedConversation>> {
+fn parse_factory_session(
+    path: &Path,
+    settings: Option<&Path>,
+) -> Result<Option<NormalizedConversation>> {
     let file =
         fs::File::open(path).with_context(|| format!("open session file {}", path.display()))?;
-    parse_factory_session_reader(path, std::io::BufReader::new(file))
+    parse_factory_session_reader(path, std::io::BufReader::new(file), settings)
 }
 
 #[allow(clippy::too_many_lines)]
 fn parse_factory_session_reader(
     path: &Path,
     reader: impl BufRead,
+    settings: Option<&Path>,
 ) -> Result<Option<NormalizedConversation>> {
     let mut messages = Vec::new();
     let mut session_id: Option<String> = None;
@@ -494,17 +504,15 @@ fn parse_factory_session_reader(
             })
     });
 
-    // Load settings file if it exists for additional metadata
-    let settings_path = path.with_extension("settings.json");
-    let model_info = if settings_path.exists() {
-        read_capped(&settings_path)
+    // Consult only the sidecar admitted by the shared source selection. An
+    // excluded optional settings file must never be reopened by the parser.
+    let model_info = settings.and_then(|settings_path| {
+        read_capped(settings_path)
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
             .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
-    } else {
-        None
-    };
+    });
 
     Ok(Some(NormalizedConversation {
         agent_slug: "factory".into(),
@@ -551,7 +559,7 @@ mod tests {
             r#"{"type":"message","message":{"role":"user","content":"Complete prefix"}}"#,
             "\n",
         );
-        let complete = parse_factory_session_reader(&path, Cursor::new(prefix))
+        let complete = parse_factory_session_reader(&path, Cursor::new(prefix), None)
             .unwrap()
             .unwrap();
         assert_eq!(complete.messages.len(), 1);
@@ -559,7 +567,7 @@ mod tests {
 
         for kind in [io::ErrorKind::Other, io::ErrorKind::InvalidData] {
             let reader = BufReader::new(prefix.as_bytes().chain(FailingReader(kind)));
-            let error = parse_factory_session_reader(&path, reader).unwrap_err();
+            let error = parse_factory_session_reader(&path, reader, None).unwrap_err();
             assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), kind);
             assert!(error.to_string().contains("read-error.jsonl"));
         }

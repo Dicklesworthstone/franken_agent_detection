@@ -178,7 +178,7 @@ Beyond `scan`:
 |---|---|
 | `discover_source_files` | Pre-parse list of the files a scan will read (role, origin, size/mtime), so hosts can mirror sources before parsing |
 | `scan_with_callback` / `supports_streaming_scan` | Emit conversations incrementally instead of materializing the corpus (supported by all 34 connectors) |
-| `scan_with_source_boundaries` / `supports_source_boundaries` | Resumable ingestion: a pre-parse skip predicate and a per-source completion event (with required sidecars such as SQLite WALs), supported by 29 single-source connectors |
+| `scan_with_source_boundaries` / `supports_source_boundaries` | Resumable ingestion: a pre-parse skip predicate and a per-source completion event (with required sidecars such as SQLite WALs), supported by 26 connectors |
 | `ScanRoot::remote` + `Origin` + `with_mirrored_source_path` | Scan synced copies of remote machines across all 30 store-based connectors (`ScanRoot::mirrored_store`), keeping host provenance |
 | `ScanRoot::with_rewrite` / `with_agent_rewrite` / `with_mapping` (`apply_workspace_rewrite`) | Rewrite remote workspace prefixes (`from -> to`, optionally scoped to canonical agent slugs/aliases) and record `metadata.cass.workspace_original` across all 34 connectors |
 | `ScanContext::with_progress_tick` (`progress_tick`) | Host stall-watchdog liveness callback (`cass#373 Variant A`), invoked per scanned source/session across all 34 connectors |
@@ -256,12 +256,14 @@ return an error from all 34 connectors' scan and discovery methods before
 source hooks or parsing. All 34 connectors support streaming callback scans
 (`supports_streaming_scan() == true`), workspace path rewrites
 (`ScanRoot::with_rewrite`), and progress liveness ticks
-(`ScanContext::with_progress_tick`). Twenty-nine connectors expose per-source
+(`ScanContext::with_progress_tick`). Twenty-six connectors expose per-source
 lifecycle boundary hooks (`supports_source_boundaries() == true` via
-`scan_with_source_boundaries()`); the remaining 5 cross-source connectors
-(`cline`, `copilot`, `cursor`, `opencode`, and `qwen`) correlate, splice, or
-deduplicate sessions across multiple files/DBs before emitting conversations and
-therefore report `supports_source_boundaries() == false`. All 30 store-based
+`scan_with_source_boundaries()`). The cross-source connectors `cline`, `copilot`,
+`cursor`, `opencode`, and `qwen` correlate or deduplicate across files/DBs.
+`antigravity`, `factory`, and `openhands` also depend on metadata or event files
+that can appear after indexing. These eight connectors report
+`supports_source_boundaries() == false` and use the streaming fallback without
+consulting incomplete resume receipts. All 30 store-based
 connectors resolve remote mirror containers via `ScanRoot::mirrored_store`
 (the remaining 4 project/explicit-root connectors — `aider`, `chatgpt`,
 `grok_bot`, and `pi_durable` — scan project directories, single files, or OS
@@ -410,6 +412,22 @@ original I/O error. Failed sources emit no conversation or completion event.
 The collecting `scan()` API remains all-or-error, so its caller receives no
 partial vector. Conversation-callback and completion-callback errors stop
 traversal immediately, including when a source error was already deferred.
+
+Factory accepts exact session JSONL files and neighboring `*.settings.json`
+watch events, including settings deletion. Explicit roots stay scoped, and
+overlapping sources retain the more specific owner's provenance and workspace
+mapping. Settings-only changes refresh the conversation; excluded settings are
+neither discovered nor read. A newly created settings file cannot be missed by
+reusing a transcript-only resume receipt.
+
+OpenHands accepts conversation directories, `events` directories, individual
+event files, and `base_state.json` watch events. New events, metadata updates,
+directory membership changes, and targeted deletion events refresh the complete
+owning conversation. Each scan selects its event list once before parsing.
+Selected event I/O failures discard the incomplete conversation; healthy
+conversations continue streaming before the scan reports the original error.
+Callback errors stop immediately. Excluding an event or reconstruction metadata
+skips the entire conversation in both discovery and scanning.
 
 ### Feature flags
 

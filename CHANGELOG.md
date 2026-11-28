@@ -78,6 +78,15 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Factory and OpenHands: replay native file events without stale resume skips.**
+  Factory now admits exact transcript/settings roots, refreshes settings-only
+  changes and deletion events, honors settings exclusions during parsing, and
+  keeps explicit roots isolated. OpenHands admits event, events-directory and
+  metadata roots; tracks directory membership changes; selects each event set
+  once; and reports selected-event I/O failures after streaming healthy sessions.
+  Both connectors use the conservative streaming boundary fallback because the
+  existing receipt cannot represent a metadata/event file created later.
+
 - **Antigravity: retain tool-only turns and per-step API usage (#37).** Integrate
   [LPFchan's contributor fix](https://github.com/LPFchan/franken_agent_detection/commit/6ed8a2f4ba88475c8c197f8bf7303697620c3803):
   planner responses retain structured tool calls, model IDs, and token counts
