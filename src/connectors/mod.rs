@@ -52,6 +52,7 @@ pub mod shelley;
 #[cfg(any(
     feature = "openclaw-sqlite",
     feature = "hermes",
+    feature = "crush",
     feature = "pi-sqlite",
     feature = "opencode"
 ))]

@@ -89,6 +89,14 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Crush: ingest WAL updates and historical corrections.** Discover databases
+  with their WAL/SHM sidecars, enforce exclusions on the whole source, and
+  replay complete changed histories inside a read transaction. Exact DB/WAL
+  events stay scoped; overlapping roots preserve the narrowest provenance.
+  Use the conservative boundary fallback instead of stale database-only
+  receipts. Report real database failures after healthy delivery while keeping
+  unsupported schemas skippable and callback cancellation immediate.
+
 - **OpenClaw and Hermes: report native history read failures.** Stream healthy
   histories before returning selected database errors, including corruption and
   stores removed during traversal. Keep unsupported schemas skippable and

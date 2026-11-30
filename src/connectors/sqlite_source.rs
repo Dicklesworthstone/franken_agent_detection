@@ -82,6 +82,7 @@ impl SqliteSource {
         test,
         feature = "openclaw-sqlite",
         feature = "hermes",
+        feature = "crush",
         feature = "pi-sqlite"
     ))]
     pub(super) fn modified_since(&self, ctx: &super::scan::ScanContext) -> bool {
@@ -224,7 +225,9 @@ mod tests {
             sidecar_path(&alias, "-wal"),
             sidecar_path(&database, "-shm"),
         ] {
-            assert!(SqliteSource::new("fixture", root.clone(), alias.clone(), &[blocked]).is_none());
+            assert!(
+                SqliteSource::new("fixture", root.clone(), alias.clone(), &[blocked]).is_none()
+            );
         }
     }
 

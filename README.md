@@ -289,7 +289,7 @@ source hooks or parsing. All 34 connectors support streaming callback scans
 reconstruction sources expose per-source lifecycle boundary hooks (`supports_source_boundaries() == true` via
 `scan_with_source_boundaries()`). The cross-source connectors `cline`, `copilot`,
 `cursor`, `opencode`, and `qwen` correlate or deduplicate across files/DBs.
-`antigravity`, `factory`, `grok`, `hermes`, `kimi`, `kiro`, and `openhands`
+`antigravity`, `crush`, `factory`, `grok`, `hermes`, `kimi`, `kiro`, and `openhands`
 also depend on metadata, WAL, or event files that can appear after indexing. These connectors report
 `supports_source_boundaries() == false` and use the streaming fallback without
 consulting incomplete resume receipts. OpenClaw also uses this fallback when
@@ -579,6 +579,16 @@ OpenClaw and Hermes continue streaming healthy histories before returning a
 native-store read error. Unsupported schemas remain skippable; corrupt stores
 and stores that disappear during traversal are reported to the caller.
 Errors returned by the conversation callback still stop scanning immediately.
+
+Crush also selects complete histories by database and WAL freshness. Edits to
+old replies, session titles and usage counters refresh the conversation even
+when message timestamps stay unchanged. Discovery includes required WALs and
+optional SHM files, and excluding either sidecar excludes the whole source.
+Exact database and WAL events retain their selected scope and provenance;
+overlapping roots read each physical database once. Reads use one transaction,
+report database failures after healthy histories, and honor callback errors
+immediately. Crush uses the streaming boundary fallback because a later WAL
+cannot be covered by an earlier database-only receipt.
 
 ### Feature flags
 
