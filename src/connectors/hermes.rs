@@ -28,12 +28,10 @@ use frankensqlite::params;
 
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
 
-use super::scan::{
-    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
-    SourceScanHooks,
-};
+use super::scan::{DiscoveredSourceFile, ScanContext, ScanRoot};
+use super::sqlite_source::{SqliteSource, database_for_wal};
 use super::utils::{
-    env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded, unwrap_skill_invocations,
+    dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, unwrap_skill_invocations,
 };
 use super::{Connector, franken_detection_for_connector};
 use crate::types::{
@@ -87,20 +85,26 @@ impl HermesConnector {
         None
     }
 
-    fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
+    fn database_sources(ctx: &ScanContext) -> Result<Vec<SqliteSource>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut candidates: Vec<(ScanRoot, PathBuf)> = Vec::new();
-        if ctx.data_dir.extension().is_some_and(|ext| ext == "db") {
-            let root = ScanRoot::local(ctx.data_dir.clone());
-            candidates.push((root, ctx.data_dir.clone()));
-        } else if ctx.use_default_detection() {
+        if ctx.use_default_detection() {
             // Mirrors scan(): a state.db under data_dir scopes discovery to
             // it; only otherwise probe the system store.
             // HERMES_SQLITE_DB keeps precedence.
             let candidate = (!ctx.data_dir.as_os_str().is_empty())
                 .then(|| ctx.data_dir.join("state.db"))
                 .filter(|p| p.is_file());
-            if let Some(db) = candidate.filter(|_| env_path_nonempty("HERMES_SQLITE_DB").is_none())
+            let explicit = database_for_wal(&ctx.data_dir).or_else(|| {
+                ctx.data_dir
+                    .extension()
+                    .is_some_and(|ext| ext == "db")
+                    .then(|| ctx.data_dir.clone())
+            });
+            if let Some(db) = explicit {
+                candidates.push((ScanRoot::local(db.clone()), db));
+            } else if let Some(db) =
+                candidate.filter(|_| env_path_nonempty("HERMES_SQLITE_DB").is_none())
             {
                 candidates.push((ScanRoot::local(db.clone()), db));
             } else if let Some(db) = Self::sqlite_db_path() {
@@ -108,14 +112,14 @@ impl HermesConnector {
                 candidates.push((root, db));
             }
         } else {
-            if !ctx.data_dir.as_os_str().is_empty() {
-                let root = ScanRoot::local(ctx.data_dir.clone());
-                let db_path = root.path.join("state.db");
-                candidates.push((root, db_path));
-            }
             for scan_root in &ctx.scan_roots {
+                if let Some(db) = database_for_wal(&scan_root.path) {
+                    candidates.push((scan_root.clone(), db));
+                    continue;
+                }
                 if scan_root.path.extension().is_some_and(|ext| ext == "db") {
                     candidates.push((scan_root.clone(), scan_root.path.clone()));
+                    continue;
                 }
                 if let Some(mirrored) = scan_root.mirrored_store(&[".hermes"]) {
                     candidates.push((scan_root.clone(), mirrored.join("state.db")));
@@ -128,30 +132,26 @@ impl HermesConnector {
         let mut seen = HashSet::new();
         Ok(candidates
             .into_iter()
-            .filter(|(root, db_path)| {
-                db_path.is_file()
-                    && !path_is_excluded(&root.path, &excluded_paths)
-                    && !path_is_excluded(db_path, &excluded_paths)
-            })
-            .filter(|(_, db_path)| seen.insert(db_path.clone()))
-            .map(|(root, db_path)| {
-                DiscoveredSourceFile::new(
-                    "hermes",
-                    &root,
-                    db_path,
-                    DiscoveredSourceRole::SqliteDatabase,
-                    true,
-                )
-                .with_fs_metadata()
+            .filter_map(|(root, db_path)| {
+                let source = SqliteSource::new("hermes", root, db_path, &excluded_paths)?;
+                (seen.insert(dedupe_path_key(&source.database.source_path))
+                    && source.modified_since(ctx))
+                .then_some(source)
             })
             .collect())
     }
 
-    /// Extract sessions from the Hermes SQLite database.
-    fn extract_from_sqlite(
-        db_path: &Path,
-        since_ts: Option<i64>,
-    ) -> Result<Vec<NormalizedConversation>> {
+    fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
+        Ok(Self::database_sources(ctx)?
+            .iter()
+            .flat_map(|source| source.files().cloned())
+            .collect())
+    }
+
+    /// Read complete sessions from one coherent database snapshot. Provider
+    /// activity timestamps are not commit clocks: an active session can keep
+    /// its original start time while receiving new messages indefinitely.
+    fn extract_from_sqlite(db_path: &Path) -> Result<Vec<NormalizedConversation>> {
         let conn = open_with_flags(
             db_path.to_string_lossy().as_ref(),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -161,96 +161,91 @@ impl HermesConnector {
         conn.execute("PRAGMA busy_timeout = 5000;")
             .with_context(|| "failed to set busy_timeout")?;
 
-        let sessions: Vec<HermesSession> = conn
-            .query_map_collect(
-                "SELECT id, source, model, title, parent_session_id, \
+        conn.read_transaction(|conn| {
+            let sessions: Vec<HermesSession> = conn
+                .query_map_collect(
+                    "SELECT id, source, model, title, parent_session_id, \
                         started_at, ended_at, end_reason, \
                         message_count, tool_call_count, input_tokens, output_tokens \
                  FROM sessions",
-                params![],
-                |row| {
-                    Ok(HermesSession {
-                        id: row.get_typed(0)?,
-                        source: row.get_typed(1)?,
-                        model: row.get_typed(2)?,
-                        title: row.get_typed(3)?,
-                        parent_session_id: row.get_typed(4)?,
-                        started_at: row.get_typed(5)?,
-                        ended_at: row.get_typed(6)?,
-                        end_reason: row.get_typed(7)?,
-                        message_count: row.get_typed(8)?,
-                        tool_call_count: row.get_typed(9)?,
-                        input_tokens: row.get_typed(10)?,
-                        output_tokens: row.get_typed(11)?,
-                    })
-                },
-            )
-            .with_context(|| "failed to query Hermes sessions")?;
+                    params![],
+                    |row| {
+                        Ok(HermesSession {
+                            id: row.get_typed(0)?,
+                            source: row.get_typed(1)?,
+                            model: row.get_typed(2)?,
+                            title: row.get_typed(3)?,
+                            parent_session_id: row.get_typed(4)?,
+                            started_at: row.get_typed(5)?,
+                            ended_at: row.get_typed(6)?,
+                            end_reason: row.get_typed(7)?,
+                            message_count: row.get_typed(8)?,
+                            tool_call_count: row.get_typed(9)?,
+                            input_tokens: row.get_typed(10)?,
+                            output_tokens: row.get_typed(11)?,
+                        })
+                    },
+                )
+                .with_context(|| "failed to query Hermes sessions")?;
 
-        let mut convs = Vec::new();
-        let mut seen_ids = HashSet::new();
+            let mut convs = Vec::new();
+            let mut seen_ids = HashSet::new();
 
-        for session in sessions {
-            if !seen_ids.insert(session.id.clone()) {
-                continue;
-            }
-
-            let started_ms = session.started_at.and_then(real_to_millis);
-            let ended_ms = session.ended_at.and_then(real_to_millis);
-
-            if let Some(since) = since_ts {
-                let latest = ended_ms.or(started_ms).unwrap_or(0);
-                if latest < since {
+            for session in sessions {
+                if !seen_ids.insert(session.id.clone()) {
                     continue;
                 }
+
+                let started_ms = session.started_at.and_then(real_to_millis);
+                let ended_ms = session.ended_at.and_then(real_to_millis);
+
+                let messages = Self::load_messages(conn, &session.id, session.model.as_deref())?;
+                if messages.is_empty() {
+                    continue;
+                }
+
+                let msg_started = messages.iter().filter_map(|m| m.created_at).min();
+                let msg_ended = messages.iter().filter_map(|m| m.created_at).max();
+
+                let started_at = started_ms.or(msg_started);
+                let ended_at = ended_ms.or(msg_ended).or(started_at);
+
+                // Infer workspace from tool calls (terminal workdir, file paths)
+                let workspace = Self::infer_workspace(&messages);
+
+                let title = session.title.or_else(|| {
+                    messages
+                        .first()
+                        .filter(|m| m.role == "user")
+                        .and_then(|m| m.content.lines().next())
+                        .map(|s| s.chars().take(100).collect())
+                });
+
+                convs.push(NormalizedConversation {
+                    agent_slug: "hermes".into(),
+                    external_id: Some(session.id.clone()),
+                    title,
+                    workspace,
+                    source_path: db_path.join(urlencoding::encode(&session.id).as_ref()),
+                    started_at,
+                    ended_at,
+                    metadata: serde_json::json!({
+                        "session_id": session.id,
+                        "source": session.source,
+                        "model": session.model,
+                        "parent_session_id": session.parent_session_id,
+                        "end_reason": session.end_reason,
+                        "message_count": session.message_count,
+                        "tool_call_count": session.tool_call_count,
+                        "input_tokens": session.input_tokens,
+                        "output_tokens": session.output_tokens,
+                    }),
+                    messages,
+                });
             }
 
-            let messages = Self::load_messages(&conn, &session.id, session.model.as_deref())?;
-            if messages.is_empty() {
-                continue;
-            }
-
-            let msg_started = messages.iter().filter_map(|m| m.created_at).min();
-            let msg_ended = messages.iter().filter_map(|m| m.created_at).max();
-
-            let started_at = started_ms.or(msg_started);
-            let ended_at = ended_ms.or(msg_ended).or(started_at);
-
-            // Infer workspace from tool calls (terminal workdir, file paths)
-            let workspace = Self::infer_workspace(&messages);
-
-            let title = session.title.or_else(|| {
-                messages
-                    .first()
-                    .filter(|m| m.role == "user")
-                    .and_then(|m| m.content.lines().next())
-                    .map(|s| s.chars().take(100).collect())
-            });
-
-            convs.push(NormalizedConversation {
-                agent_slug: "hermes".into(),
-                external_id: Some(session.id.clone()),
-                title,
-                workspace,
-                source_path: db_path.join(urlencoding::encode(&session.id).as_ref()),
-                started_at,
-                ended_at,
-                metadata: serde_json::json!({
-                    "session_id": session.id,
-                    "source": session.source,
-                    "model": session.model,
-                    "parent_session_id": session.parent_session_id,
-                    "end_reason": session.end_reason,
-                    "message_count": session.message_count,
-                    "tool_call_count": session.tool_call_count,
-                    "input_tokens": session.input_tokens,
-                    "output_tokens": session.output_tokens,
-                }),
-                messages,
-            });
-        }
-
-        Ok(convs)
+            Ok(convs)
+        })
     }
 
     /// Load and normalize messages for a session.
@@ -395,55 +390,33 @@ impl Connector for HermesConnector {
         true
     }
 
-    fn supports_source_boundaries(&self) -> bool {
-        true
-    }
-
     fn scan_with_callback(
         &self,
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
-        self.scan_with_source_boundaries(ctx, &mut SourceScanHooks::default(), on_conversation)
-    }
-
-    fn scan_with_source_boundaries(
-        &self,
-        ctx: &ScanContext,
-        hooks: &mut SourceScanHooks<'_>,
-        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
-    ) -> Result<()> {
-        let sources = Self::discover_sources(ctx)?;
+        // A WAL can appear after a prior database-only scan. The current
+        // receipt format cannot certify its absence, so use the streaming
+        // fallback and select complete stores by their DB/WAL freshness.
+        let sources = Self::database_sources(ctx)?;
         for source in sources {
-            if !hooks.should_scan(&source) {
-                continue;
-            }
             ctx.tick();
-            match Self::extract_from_sqlite(&source.source_path, ctx.since_ts) {
+            match Self::extract_from_sqlite(&source.database.source_path) {
                 Ok(db_convs) => {
                     tracing::debug!(
                         "hermes sqlite: found {} sessions in {}",
                         db_convs.len(),
-                        source.source_path.display()
+                        source.database.source_path.display()
                     );
-                    let mut conversations_emitted = 0usize;
                     for mut conv in db_convs {
-                        ctx.apply_workspace_rewrite_for_path(&source.scan_root, &mut conv);
+                        source.root.apply_workspace_rewrite(&mut conv);
                         on_conversation(conv)?;
-                        conversations_emitted += 1;
-                    }
-                    if conversations_emitted > 0 && !source.fs_metadata_changed() {
-                        hooks.complete(&SourceCompletion {
-                            source,
-                            required_sidecars: Vec::new(),
-                            conversations_emitted,
-                        })?;
                     }
                 }
                 Err(e) => {
                     tracing::debug!(
                         "hermes sqlite: failed to read {}: {e}",
-                        source.source_path.display()
+                        source.database.source_path.display()
                     );
                 }
             }
@@ -547,6 +520,7 @@ fn parse_tool_calls(json_str: Option<&str>) -> Vec<NormalizedInvocation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connectors::scan::DiscoveredSourceRole;
 
     #[test]
     fn default_detection_scopes_sqlite_to_data_dir() {

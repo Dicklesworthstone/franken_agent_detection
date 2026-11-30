@@ -289,8 +289,8 @@ source hooks or parsing. All 34 connectors support streaming callback scans
 reconstruction sources expose per-source lifecycle boundary hooks (`supports_source_boundaries() == true` via
 `scan_with_source_boundaries()`). The cross-source connectors `cline`, `copilot`,
 `cursor`, `opencode`, and `qwen` correlate or deduplicate across files/DBs.
-`antigravity`, `factory`, `grok`, `kimi`, `kiro`, and `openhands` also depend on
-metadata or event files that can appear after indexing. These connectors report
+`antigravity`, `factory`, `grok`, `hermes`, `kimi`, `kiro`, and `openhands`
+also depend on metadata, WAL, or event files that can appear after indexing. These connectors report
 `supports_source_boundaries() == false` and use the streaming fallback without
 consulting incomplete resume receipts. OpenClaw also uses this fallback when
 `openclaw-sqlite` is enabled: native session ownership spans SQLite and migrated
@@ -552,6 +552,15 @@ Missing selected native files cannot fall back to unrelated live stores.
 Unchanged native stores still establish ownership before incremental filtering,
 so a freshly copied legacy transcript cannot replace authoritative SQLite
 history merely because its filesystem timestamp is newer.
+
+Hermes incremental scans use database and WAL freshness, then reconstruct all
+sessions inside one read transaction. New activity in an open session is no
+longer hidden by its original start time, and corrections to old sessions are
+included even when their saved activity timestamps do not change. Exact WAL
+events resolve only their owning database; explicit roots do not import an
+unrelated context data directory. Database/sidecar exclusions apply to the
+whole source. Hermes uses the streaming boundary fallback because a later WAL
+cannot be certified by an earlier database-only completion receipt.
 
 ### Feature flags
 

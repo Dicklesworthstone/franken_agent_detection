@@ -97,6 +97,13 @@ window is since `v0.4.1` (2026-11-21).
   preserves legacy JSON wrappers and dotted aliases. Event reads enforce the
   existing source budget while reading, with regression coverage across scan APIs.
 
+- **Hermes: keep active sessions and historical corrections current.** Select
+  changed databases using DB/WAL freshness and reconstruct complete sessions
+  in one read transaction, rather than filtering by old session timestamps.
+  Share discovery, scoped DB/WAL routing and paired exclusions. Preserve
+  callback cancellation and workspace provenance, and use the conservative
+  streaming boundary fallback for WALs created after indexing.
+
 - **OpenClaw: ingest committed WAL changes and preserve native ownership.**
   Native databases and WALs share source discovery, freshness and exclusions.
   Exact DB/WAL events remain scoped even after removal, and unchanged native
