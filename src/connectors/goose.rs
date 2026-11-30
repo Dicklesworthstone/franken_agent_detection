@@ -27,13 +27,13 @@ use frankensqlite::compat::{OpenFlags, RowExt};
 use frankensqlite::{Row, SqliteValue, params};
 
 use super::jsonl::JsonlLines;
+use super::sqlite_source::{SqliteSource, database_for_wal};
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
 use serde::Deserialize;
 use walkdir::WalkDir;
 
 use super::scan::{
-    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
-    SourceScanHooks,
+    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot,
 };
 use super::utils::{
     MAX_SCAN_FILE_BYTES, dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env,
@@ -163,6 +163,13 @@ impl GooseConnector {
     }
 
     fn append_db_candidates(db_paths: &mut Vec<PathBuf>, base: &Path) {
+        if let Some(database) = Self::selected_database(base) {
+            db_paths.push(database);
+            return;
+        }
+        if Self::is_history_file(base) {
+            return;
+        }
         let file_name = base.file_name().and_then(|n| n.to_str());
         let is_local = file_name.is_some_and(|n| n == ".local");
         let is_share = file_name.is_some_and(|n| n == "share")
@@ -170,10 +177,6 @@ impl GooseConnector {
                 .parent()
                 .is_some_and(|p| p.file_name().is_some_and(|n| n == ".local"));
         let is_goose_root = file_name.is_some_and(|n| n == ".goose");
-
-        if base.extension().is_some_and(|ext| ext == "db") {
-            db_paths.push(base.to_path_buf());
-        }
 
         db_paths.push(base.join("sessions.db"));
         db_paths.push(base.join("sessions").join("sessions.db"));
@@ -195,6 +198,13 @@ impl GooseConnector {
     }
 
     fn append_session_roots(session_roots: &mut Vec<PathBuf>, base: &Path) {
+        if base.extension().is_some_and(|ext| ext == "jsonl") {
+            session_roots.push(base.to_path_buf());
+            return;
+        }
+        if Self::is_history_file(base) {
+            return;
+        }
         let file_name = base.file_name().and_then(|n| n.to_str());
         let is_local = file_name.is_some_and(|n| n == ".local");
         let is_share = file_name.is_some_and(|n| n == "share")
@@ -231,47 +241,107 @@ impl GooseConnector {
         }
     }
 
-    fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
+    /// Exact history events keep their file boundary even after deletion.
+    fn selected_database(path: &Path) -> Option<PathBuf> {
+        database_for_wal(path)
+            .filter(|database| database.extension().is_some_and(|ext| ext == "db"))
+            .or_else(|| {
+                path.extension()
+                    .is_some_and(|ext| ext == "db")
+                    .then(|| path.to_path_buf())
+            })
+    }
+
+    fn is_history_file(path: &Path) -> bool {
+        path.is_file()
+            || path.extension().is_some_and(|ext| {
+                ext == "db" || ext == "db-wal" || ext == "db-shm" || ext == "jsonl"
+            })
+    }
+
+    fn source_scope(source: &DiscoveredSourceFile) -> (String, PathBuf) {
+        let path = dedupe_path_key(&source.source_path);
+        (
+            source.origin.source_id.clone(),
+            path.parent().map_or_else(PathBuf::new, Path::to_path_buf),
+        )
+    }
+
+    // Native migration owns only colocated histories from the same origin.
+    // Different profiles or mirrors can reuse a native session ID.
+    fn session_identity(
+        source: &DiscoveredSourceFile,
+        session_id: String,
+    ) -> (String, PathBuf, String) {
+        let (origin, directory) = Self::source_scope(source);
+        (origin, directory, session_id)
+    }
+
+    fn selected_sources(
+        ctx: &ScanContext,
+    ) -> Result<(Vec<SqliteSource>, Vec<DiscoveredSourceFile>)> {
         let excluded_paths = excluded_scan_paths_from_env()?;
-        let mut sources = Vec::new();
-        Self::discover_sqlite_sources(ctx, &excluded_paths, &mut sources);
-        Self::discover_jsonl_sources(ctx, &excluded_paths, &mut sources);
-        Ok(sources)
+        let mut databases = Self::discover_sqlite_sources(ctx, &excluded_paths);
+        let mut transcripts = Vec::new();
+        Self::discover_jsonl_sources(ctx, &excluded_paths, &mut transcripts);
+        // An unchanged native store still owns its migrated sessions. Read its
+        // session IDs only when a selected legacy transcript shares that origin
+        // and physical store; unrelated profiles must not reopen one another.
+        let transcript_scopes: HashSet<_> =
+            transcripts.iter().map(Self::source_scope).collect();
+        databases.retain(|source| {
+            source.modified_since(ctx)
+                || transcript_scopes.contains(&Self::source_scope(&source.database))
+        });
+        Ok((databases, transcripts))
+    }
+
+    fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
+        let (databases, transcripts) = Self::selected_sources(ctx)?;
+        Ok(databases
+            .iter()
+            .flat_map(|source| source.files().cloned())
+            .chain(transcripts)
+            .collect())
     }
 
     fn discover_sqlite_sources(
         ctx: &ScanContext,
         excluded_paths: &[PathBuf],
-        sources: &mut Vec<DiscoveredSourceFile>,
-    ) {
+    ) -> Vec<SqliteSource> {
         let mut candidates: Vec<(ScanRoot, PathBuf)> = Vec::new();
-        if ctx.data_dir.extension().is_some_and(|ext| ext == "db") {
-            let root = ScanRoot::local(ctx.data_dir.clone());
-            candidates.push((root, ctx.data_dir.clone()));
-        } else if ctx.use_default_detection() {
+        if ctx.use_default_detection() {
             // Mirrors scan(): a sessions.db under data_dir scopes discovery
             // to it; only otherwise probe the system store.
             // GOOSE_SQLITE_DB keeps precedence.
             let candidate = (!ctx.data_dir.as_os_str().is_empty())
                 .then(|| ctx.data_dir.join("sessions.db"))
                 .filter(|p| p.is_file());
-            if let Some(db) = candidate.filter(|_| env_path_nonempty("GOOSE_SQLITE_DB").is_none()) {
+            if let Some(db) = Self::selected_database(&ctx.data_dir) {
+                candidates.push((ScanRoot::local(ctx.data_dir.clone()), db));
+            } else if Self::is_history_file(&ctx.data_dir) {
+                // Selecting a JSONL (or SHM) file never selects a live database.
+            } else if let Some(db) =
+                candidate.filter(|_| env_path_nonempty("GOOSE_SQLITE_DB").is_none())
+            {
                 candidates.push((ScanRoot::local(db.clone()), db));
             } else if let Some(db) = Self::sqlite_db_path() {
                 let root = ScanRoot::local(db.clone());
                 candidates.push((root, db));
             }
         } else {
-            if !ctx.data_dir.as_os_str().is_empty() {
-                let root = ScanRoot::local(ctx.data_dir.clone());
-                let db_path = root.path.join("sessions.db");
-                candidates.push((root, db_path));
-            }
             for scan_root in &ctx.scan_roots {
                 if path_is_excluded(&scan_root.path, excluded_paths) {
                     continue;
                 }
                 let mut db_paths = Vec::new();
+                if let Some(database) = Self::selected_database(&scan_root.path) {
+                    candidates.push((scan_root.clone(), database));
+                    continue;
+                }
+                if Self::is_history_file(&scan_root.path) {
+                    continue;
+                }
                 for store in [
                     &[".local", "share", "goose", "sessions"][..],
                     &[".goose", "sessions"][..],
@@ -290,26 +360,17 @@ impl GooseConnector {
         }
 
         let mut seen = HashSet::new();
-        sources.extend(
-            candidates
-                .into_iter()
-                .filter(|(root, db_path)| {
-                    !path_is_excluded(&root.path, excluded_paths)
-                        && !path_is_excluded(db_path, excluded_paths)
-                })
-                .filter(|(_, db_path)| db_path.is_file())
-                .filter(|(_, db_path)| seen.insert(db_path.clone()))
-                .map(|(root, db_path)| {
-                    DiscoveredSourceFile::new(
-                        "goose",
-                        &root,
-                        db_path,
-                        DiscoveredSourceRole::SqliteDatabase,
-                        true,
-                    )
-                    .with_fs_metadata()
-                }),
-        );
+        candidates
+            .into_iter()
+            .filter_map(|(root, db_path)| {
+                let source = SqliteSource::new("goose", root, db_path, excluded_paths)?;
+                seen.insert((
+                    source.database.origin.source_id.clone(),
+                    dedupe_path_key(&source.database.source_path),
+                ))
+                .then_some(source)
+            })
+            .collect()
     }
 
     fn discover_jsonl_sources(
@@ -319,7 +380,12 @@ impl GooseConnector {
     ) {
         let mut session_roots: Vec<(ScanRoot, PathBuf)> = Vec::new();
         if ctx.use_default_detection() {
-            if ctx.data_dir.exists() && looks_like_goose_sessions(&ctx.data_dir) {
+            if ctx.data_dir.extension().is_some_and(|ext| ext == "jsonl") {
+                let root = ScanRoot::local(ctx.data_dir.clone());
+                session_roots.push((root, ctx.data_dir.clone()));
+            } else if Self::is_history_file(&ctx.data_dir) {
+                // Exact database/WAL selections never widen to legacy history.
+            } else if ctx.data_dir.exists() && looks_like_goose_sessions(&ctx.data_dir) {
                 let root = ScanRoot::local(ctx.data_dir.clone());
                 session_roots.push((root, ctx.data_dir.clone()));
             } else if let Some(dir) = Self::sessions_dir() {
@@ -327,29 +393,21 @@ impl GooseConnector {
                 session_roots.push((root, dir));
             }
         } else {
-            if ctx.data_dir.exists() && !path_is_excluded(&ctx.data_dir, excluded_paths) {
-                let root = ScanRoot::local(ctx.data_dir.clone());
-                let mut roots = Vec::new();
-                Self::append_session_roots(&mut roots, &ctx.data_dir);
-                session_roots.extend(
-                    roots
-                        .into_iter()
-                        .map(|session_root| (root.clone(), session_root)),
-                );
-            }
             for scan_root in &ctx.scan_roots {
                 if path_is_excluded(&scan_root.path, excluded_paths) {
                     continue;
                 }
                 let mut roots = Vec::new();
-                for store in [
-                    &[".local", "share", "goose", "sessions"][..],
-                    &[".goose", "sessions"][..],
-                ] {
-                    if let Some(mirrored) = scan_root.mirrored_store(store)
-                        && looks_like_goose_sessions(&mirrored)
-                    {
-                        roots.push(mirrored);
+                if !Self::is_history_file(&scan_root.path) {
+                    for store in [
+                        &[".local", "share", "goose", "sessions"][..],
+                        &[".goose", "sessions"][..],
+                    ] {
+                        if let Some(mirrored) = scan_root.mirrored_store(store)
+                            && looks_like_goose_sessions(&mirrored)
+                        {
+                            roots.push(mirrored);
+                        }
                     }
                 }
                 Self::append_session_roots(&mut roots, &scan_root.path);
@@ -365,12 +423,14 @@ impl GooseConnector {
             !path_is_excluded(&root.path, excluded_paths)
                 && !path_is_excluded(sessions_dir, excluded_paths)
         });
-        session_roots.sort_by(|left, right| left.1.cmp(&right.1));
-        session_roots.dedup_by(|left, right| left.1 == right.1);
+        let mut seen_roots = HashSet::new();
+        session_roots.retain(|(root, path)| {
+            seen_roots.insert((root.origin.source_id.clone(), dedupe_path_key(path)))
+        });
 
-        let mut seen_files: HashSet<PathBuf> = HashSet::new();
+        let mut seen_files = HashSet::new();
         for (root, sessions_dir) in session_roots {
-            let jsonl_files: Vec<PathBuf> = WalkDir::new(&sessions_dir)
+            let mut jsonl_files: Vec<PathBuf> = WalkDir::new(&sessions_dir)
                 .max_depth(2)
                 .into_iter()
                 .filter_entry(|e| !path_is_excluded(e.path(), excluded_paths))
@@ -380,9 +440,13 @@ impl GooseConnector {
                 .filter(|e| e.path().extension().is_some_and(|ext| ext == "jsonl"))
                 .map(|e| e.path().to_path_buf())
                 .collect();
+            jsonl_files.sort();
 
             for jsonl_file in jsonl_files {
-                if !seen_files.insert(dedupe_path_key(&jsonl_file)) {
+                if !seen_files.insert((
+                    root.origin.source_id.clone(),
+                    dedupe_path_key(&jsonl_file),
+                )) {
                     continue;
                 }
                 if !file_modified_since(&jsonl_file, ctx.since_ts) {
@@ -402,17 +466,76 @@ impl GooseConnector {
         }
     }
 
-    /// Extract sessions from Goose's SQLite database (v1.20+).
-    ///
-    /// Schema:
-    ///   `sessions`: id, description, working_dir, created_at, updated_at,
-    ///               provider_name, model_config_json, session_type
-    ///   `messages`: session_id, role, content_json, created_timestamp,
-    ///               tokens, metadata_json, message_id
-    fn extract_from_sqlite(
+    /// Reject readable foreign schemas without hiding native read failures.
+    fn supports_schema(conn: &Connection) -> Result<bool> {
+        const TABLES: &[(&str, &str, &[&str])] = &[
+            (
+                "sessions",
+                "PRAGMA table_info(sessions)",
+                &[
+                    "id", "description", "working_dir", "created_at", "updated_at",
+                    "provider_name", "model_config_json", "session_type",
+                ],
+            ),
+            (
+                "messages",
+                "PRAGMA table_info(messages)",
+                &[
+                    "session_id", "role", "content_json", "created_timestamp",
+                    "tokens", "metadata_json", "message_id",
+                ],
+            ),
+        ];
+        let tables: Vec<(String, String)> = conn
+            .query_map_collect("SELECT name, type FROM sqlite_master", &[], |row| {
+                Ok((row.get_typed(0)?, row.get_typed(1)?))
+            })
+            .context("failed to inspect Goose SQLite schema")?;
+        for &(table, pragma, required_columns) in TABLES {
+            if !tables.iter().any(|(name, kind)| name.eq_ignore_ascii_case(table) && kind == "table") {
+                tracing::debug!(table, "goose sqlite: unsupported table schema");
+                return Ok(false);
+            }
+            let columns: Vec<String> = conn
+                .query_map_collect(pragma, &[], |row| row.get_typed(1))
+                .with_context(|| format!("failed to inspect Goose {table} columns"))?;
+            if required_columns.iter().any(|required| {
+                !columns.iter().any(|column| column.eq_ignore_ascii_case(required))
+            }) {
+                tracing::debug!(table, "goose sqlite: unsupported column schema");
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    fn extract_from_sqlite(db_path: &Path) -> Result<Vec<NormalizedConversation>> {
+        let mut conversations = Vec::new();
+        Self::stream_from_sqlite(
+            db_path,
+            &ScanContext::local_default(db_path.to_path_buf(), None),
+            true,
+            &mut HashSet::new(),
+            &mut |conversation| {
+                conversations.push(conversation);
+                Ok(())
+            },
+        )?;
+        Ok(conversations)
+    }
+
+    /// Read one coherent snapshot. A session's activity time is not a commit
+    /// clock: corrections and new messages can retain old saved timestamps.
+    /// Unchanged databases are queried only for migration ownership when a
+    /// selected legacy transcript must be reconciled with the native store.
+    fn stream_from_sqlite(
         db_path: &Path,
-        since_ts: Option<i64>,
-    ) -> Result<Vec<NormalizedConversation>> {
+        ctx: &ScanContext,
+        emit_conversations: bool,
+        owned_ids: &mut HashSet<String>,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
         let conn = open_with_flags(
             db_path.to_string_lossy().as_ref(),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -422,110 +545,112 @@ impl GooseConnector {
         conn.execute("PRAGMA busy_timeout = 5000;")
             .with_context(|| "failed to set busy_timeout")?;
 
-        // Query all sessions
-        let sessions: Vec<GooseSqliteSession> = conn
-            .query_map_collect(
-                "SELECT id, description, working_dir, created_at, updated_at, \
-                        provider_name, model_config_json, session_type \
-                 FROM sessions",
-                params![],
-                |row| {
-                    Ok(GooseSqliteSession {
-                        id: row.get_typed(0)?,
-                        description: row.get_typed(1)?,
-                        working_dir: row.get_typed(2)?,
-                        created_at: optional_sqlite_value(row, 3),
-                        updated_at: optional_sqlite_value(row, 4),
-                        provider_name: row.get_typed(5)?,
-                        model_config_json: row.get_typed(6)?,
-                        session_type: row.get_typed(7)?,
-                    })
-                },
-            )
-            .with_context(|| "failed to query Goose sessions")?;
-
-        let mut convs = Vec::new();
-        let mut seen_ids = HashSet::new();
-
-        for session in sessions {
-            if !seen_ids.insert(session.id.clone()) {
-                continue;
+        conn.read_transaction(|conn| {
+            if !Self::supports_schema(conn)? {
+                return Ok(());
             }
 
-            let session_created_ms = session
-                .created_at
-                .as_ref()
-                .and_then(normalize_goose_ts_value);
-            let session_updated_ms = session
-                .updated_at
-                .as_ref()
-                .and_then(normalize_goose_ts_value);
+            // Enumerate session metadata once, then stream one complete history at a time.
+            let sessions: Vec<GooseSqliteSession> = conn
+                .query_map_collect(
+                    "SELECT id, description, working_dir, created_at, updated_at, \
+                            provider_name, model_config_json, session_type \
+                     FROM sessions",
+                    params![],
+                    |row| {
+                        Ok(GooseSqliteSession {
+                            id: row.get_typed(0)?,
+                            description: row.get_typed(1)?,
+                            working_dir: row.get_typed(2)?,
+                            created_at: optional_sqlite_value(row, 3),
+                            updated_at: optional_sqlite_value(row, 4),
+                            provider_name: row.get_typed(5)?,
+                            model_config_json: row.get_typed(6)?,
+                            session_type: row.get_typed(7)?,
+                        })
+                    },
+                )
+                .with_context(|| "failed to query Goose sessions")?;
 
-            // Filter by since_ts
-            if let Some(since) = since_ts {
-                let latest = session_updated_ms.or(session_created_ms).unwrap_or(0);
-                if latest < since {
+            owned_ids.extend(sessions.iter().map(|session| session.id.clone()));
+            let mut seen_in_store = HashSet::new();
+
+            for session in sessions {
+                if !seen_in_store.insert(session.id.clone()) {
                     continue;
                 }
-            }
+                if !emit_conversations {
+                    continue;
+                }
+                ctx.tick();
 
-            // Parse model info from model_config_json if available
-            let model_name = session
-                .model_config_json
-                .as_deref()
-                .and_then(|json_str| serde_json::from_str::<serde_json::Value>(json_str).ok())
-                .and_then(|v| {
-                    v.get("model")
-                        .or_else(|| v.get("model_name"))
-                        .and_then(|m| m.as_str())
-                        .map(std::string::ToString::to_string)
+                let session_created_ms = session
+                    .created_at
+                    .as_ref()
+                    .and_then(normalize_goose_ts_value);
+                let session_updated_ms = session
+                    .updated_at
+                    .as_ref()
+                    .and_then(normalize_goose_ts_value);
+
+                // Parse model info from model_config_json if available
+                let model_name = session
+                    .model_config_json
+                    .as_deref()
+                    .and_then(|json_str| serde_json::from_str::<serde_json::Value>(json_str).ok())
+                    .and_then(|v| {
+                        v.get("model")
+                            .or_else(|| v.get("model_name"))
+                            .and_then(|m| m.as_str())
+                            .map(std::string::ToString::to_string)
+                    });
+
+                // Load messages for this session
+                let messages = Self::load_messages_sqlite(
+                    conn,
+                    &session.id,
+                    model_name.as_deref(),
+                    session.provider_name.as_deref(),
+                )?;
+                if messages.is_empty() {
+                    continue;
+                }
+
+                let msg_started_at = messages.iter().filter_map(|m| m.created_at).min();
+                let msg_ended_at = messages.iter().filter_map(|m| m.created_at).max();
+
+                let started_at = session_created_ms.or(msg_started_at);
+                let ended_at = session_updated_ms.max(msg_ended_at).or(started_at);
+
+                let workspace = session.working_dir.map(PathBuf::from);
+                let title = session.description.or_else(|| {
+                    messages
+                        .first()
+                        .and_then(|m| m.content.lines().next())
+                        .map(|s| s.chars().take(100).collect())
                 });
 
-            // Load messages for this session
-            let messages = Self::load_messages_sqlite(
-                &conn,
-                &session.id,
-                model_name.as_deref(),
-                session.provider_name.as_deref(),
-            )?;
-            if messages.is_empty() {
-                continue;
+                on_conversation(NormalizedConversation {
+                    agent_slug: "goose".into(),
+                    external_id: Some(session.id.clone()),
+                    title,
+                    workspace,
+                    source_path: db_path.join(urlencoding::encode(&session.id).as_ref()),
+                    started_at,
+                    ended_at,
+                    metadata: serde_json::json!({
+                        "session_id": session.id,
+                        "provider_name": session.provider_name,
+                        "model_name": model_name,
+                        "session_type": session.session_type,
+                        "source": "sqlite",
+                    }),
+                    messages,
+                })?;
             }
 
-            let msg_started_at = messages.iter().filter_map(|m| m.created_at).min();
-            let msg_ended_at = messages.iter().filter_map(|m| m.created_at).max();
-
-            let started_at = session_created_ms.or(msg_started_at);
-            let ended_at = session_updated_ms.or(msg_ended_at).or(started_at);
-
-            let workspace = session.working_dir.map(PathBuf::from);
-            let title = session.description.or_else(|| {
-                messages
-                    .first()
-                    .and_then(|m| m.content.lines().next())
-                    .map(|s| s.chars().take(100).collect())
-            });
-
-            convs.push(NormalizedConversation {
-                agent_slug: "goose".into(),
-                external_id: Some(session.id.clone()),
-                title,
-                workspace,
-                source_path: db_path.join(urlencoding::encode(&session.id).as_ref()),
-                started_at,
-                ended_at,
-                metadata: serde_json::json!({
-                    "session_id": session.id,
-                    "provider_name": session.provider_name,
-                    "model_name": model_name,
-                    "session_type": session.session_type,
-                    "source": "sqlite",
-                }),
-                messages,
-            });
-        }
-
-        Ok(convs)
+            Ok(())
+        })
     }
 
     /// Load messages for a session from SQLite.
@@ -714,10 +839,6 @@ impl Connector for GooseConnector {
         true
     }
 
-    fn supports_source_boundaries(&self) -> bool {
-        true
-    }
-
     fn scan(&self, ctx: &ScanContext) -> Result<Vec<NormalizedConversation>> {
         let mut convs = Vec::new();
         self.scan_with_callback(ctx, &mut |conv| {
@@ -732,100 +853,105 @@ impl Connector for GooseConnector {
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
-        let mut hooks = SourceScanHooks::default();
-        self.scan_with_source_boundaries(ctx, &mut hooks, on_conversation)
-    }
+        // A later WAL and SQLite/JSONL migration ownership cannot be certified
+        // by a per-file receipt. The trait's boundary fallback calls this
+        // streaming path without applying incomplete skip/completion hooks.
+        let (databases, transcripts) = Self::selected_sources(ctx)?;
+        let mut owned_sessions = HashSet::new();
+        let mut first_read_error: Option<anyhow::Error> = None;
+        let mut read_failure_count = 0usize;
 
-    fn scan_with_source_boundaries(
-        &self,
-        ctx: &ScanContext,
-        hooks: &mut SourceScanHooks<'_>,
-        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
-    ) -> Result<()> {
-        let sources = Self::discover_sources(ctx)?;
-        let mut seen_ids: HashSet<String> = HashSet::new();
-
-        for source in sources {
-            if !hooks.should_scan(&source) {
-                continue;
-            }
+        for source in databases {
+            let emit_conversations = source.modified_since(ctx);
             ctx.tick();
-            match source.role {
-                DiscoveredSourceRole::SqliteDatabase => {
-                    let mut emitted = 0usize;
-                    match Self::extract_from_sqlite(&source.source_path, ctx.since_ts) {
-                        Ok(sqlite_convs) => {
-                            tracing::debug!(
-                                "goose sqlite: found {} sessions in {}",
-                                sqlite_convs.len(),
-                                source.source_path.display()
-                            );
-                            for mut conv in sqlite_convs {
-                                ctx.apply_workspace_rewrite_for_path(&source.scan_root, &mut conv);
-                                if let Some(ext_id) = &conv.external_id {
-                                    seen_ids.insert(ext_id.clone());
-                                }
-                                on_conversation(conv)?;
-                                emitted += 1;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::debug!(
-                                "goose sqlite: failed to read {}: {e}",
-                                source.source_path.display()
-                            );
-                        }
-                    }
-                    if emitted > 0 && !source.fs_metadata_changed() {
-                        hooks.complete(&SourceCompletion {
-                            source,
-                            required_sidecars: Vec::new(),
-                            conversations_emitted: emitted,
-                        })?;
-                    }
+            let mut callback_failed = false;
+            let mut native_ids = HashSet::new();
+            let result = Self::stream_from_sqlite(
+                &source.database.source_path,
+                ctx,
+                emit_conversations,
+                &mut native_ids,
+                &mut |mut conversation| {
+                    conversation.metadata["origin"] = serde_json::json!(source.database.origin);
+                    source.root.apply_workspace_rewrite(&mut conversation);
+                    let delivered = on_conversation(conversation);
+                    callback_failed = delivered.is_err();
+                    delivered
+                },
+            );
+            if callback_failed {
+                return result;
+            }
+            owned_sessions.extend(
+                native_ids
+                    .into_iter()
+                    .map(|id| Self::session_identity(&source.database, id)),
+            );
+            if let Err(error) = result {
+                read_failure_count += 1;
+                tracing::debug!(
+                    path = %source.database.source_path.display(),
+                    %error,
+                    "goose sqlite: failed to read selected store"
+                );
+                if first_read_error.is_none() {
+                    first_read_error = Some(error.context(format!(
+                        "failed to read Goose SQLite store: {}",
+                        source.database.source_path.display()
+                    )));
                 }
-                DiscoveredSourceRole::PrimarySessionLog => {
-                    let session_id = source
-                        .source_path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("unknown")
-                        .to_string();
-
-                    if seen_ids.contains(&session_id) {
-                        continue;
-                    }
-
-                    let mut emitted = 0usize;
-                    match parse_goose_jsonl(&source.source_path, &session_id) {
-                        Ok(mut conv) => {
-                            if !conv.messages.is_empty() {
-                                ctx.apply_workspace_rewrite_for_path(&source.scan_root, &mut conv);
-                                seen_ids.insert(session_id);
-                                on_conversation(conv)?;
-                                emitted = 1;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::debug!(
-                                "goose jsonl: failed to parse {}: {e}",
-                                source.source_path.display()
-                            );
-                        }
-                    }
-                    if emitted > 0 && !source.fs_metadata_changed() {
-                        hooks.complete(&SourceCompletion {
-                            source,
-                            required_sidecars: Vec::new(),
-                            conversations_emitted: emitted,
-                        })?;
-                    }
-                }
-                DiscoveredSourceRole::MetadataSidecar => {}
             }
         }
 
-        Ok(())
+        for source in transcripts {
+            let session_id = source
+                .source_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let identity = Self::session_identity(&source, session_id.clone());
+            if owned_sessions.contains(&identity) {
+                continue;
+            }
+            ctx.tick();
+            match parse_goose_jsonl(&source.source_path, &session_id) {
+                Ok(mut conversation) => {
+                    if !conversation.messages.is_empty() {
+                        conversation.metadata["origin"] = serde_json::json!(source.origin);
+                        if let Some(root) = ctx.scan_roots.iter().find(|root| {
+                            root.path == source.scan_root && root.origin == source.origin
+                        }) {
+                            root.apply_workspace_rewrite(&mut conversation);
+                        } else {
+                            ctx.apply_workspace_rewrite_for_path(&source.scan_root, &mut conversation);
+                        }
+                        owned_sessions.insert(identity);
+                        on_conversation(conversation)?;
+                    }
+                }
+                Err(error) => {
+                    read_failure_count += 1;
+                    tracing::debug!(
+                        path = %source.source_path.display(),
+                        %error,
+                        "goose jsonl: failed to read selected history"
+                    );
+                    if first_read_error.is_none() {
+                        first_read_error = Some(error.context(format!(
+                            "failed to read Goose JSONL history: {}",
+                            source.source_path.display()
+                        )));
+                    }
+                }
+            }
+        }
+
+        first_read_error.map_or(Ok(()), |error| {
+            Err(error.context(format!(
+                "goose: failed to read {read_failure_count} selected source(s)"
+            )))
+        })
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
@@ -1615,7 +1741,7 @@ mod tests {
 
         drop(conn);
 
-        let convs = GooseConnector::extract_from_sqlite(&db_path, None).unwrap();
+        let convs = GooseConnector::extract_from_sqlite(&db_path).unwrap();
         assert_eq!(convs.len(), 1);
         assert_eq!(convs[0].agent_slug, "goose");
         assert_eq!(convs[0].external_id.as_deref(), Some("sess1"));
@@ -1765,7 +1891,7 @@ mod tests {
 
         drop(conn);
 
-        let convs = GooseConnector::extract_from_sqlite(&db_path, None).unwrap();
+        let convs = GooseConnector::extract_from_sqlite(&db_path).unwrap();
         assert_eq!(convs.len(), 1);
         let msg = &convs[0].messages[0];
         assert_eq!(msg.invocations.len(), 1);
@@ -1774,7 +1900,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_sqlite_since_filter() {
+    fn extract_sqlite_reads_complete_snapshot_including_old_sessions() {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("sessions.db");
 
@@ -1842,11 +1968,13 @@ mod tests {
 
         drop(conn);
 
-        // Since timestamp that excludes the old session (converted to millis)
-        let since = 1_650_000_000_000;
-        let convs = GooseConnector::extract_from_sqlite(&db_path, Some(since)).unwrap();
-        assert_eq!(convs.len(), 1);
+        // Filesystem commit freshness selects the store, so old activity
+        // timestamps cannot hide a corrected or migrated session within it.
+        let mut convs = GooseConnector::extract_from_sqlite(&db_path).unwrap();
+        convs.sort_by(|left, right| left.external_id.cmp(&right.external_id));
+        assert_eq!(convs.len(), 2);
         assert_eq!(convs[0].external_id.as_deref(), Some("new"));
+        assert_eq!(convs[1].external_id.as_deref(), Some("old"));
     }
 
     #[test]
@@ -1887,7 +2015,7 @@ mod tests {
 
         drop(conn);
 
-        let convs = GooseConnector::extract_from_sqlite(&db_path, None).unwrap();
+        let convs = GooseConnector::extract_from_sqlite(&db_path).unwrap();
         assert!(convs.is_empty());
     }
 

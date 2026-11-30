@@ -83,6 +83,7 @@ impl SqliteSource {
         feature = "openclaw-sqlite",
         feature = "hermes",
         feature = "crush",
+        feature = "goose",
         feature = "pi-sqlite"
     ))]
     pub(super) fn modified_since(&self, ctx: &super::scan::ScanContext) -> bool {

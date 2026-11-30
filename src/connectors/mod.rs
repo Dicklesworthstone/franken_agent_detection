@@ -53,6 +53,7 @@ pub mod shelley;
     feature = "openclaw-sqlite",
     feature = "hermes",
     feature = "crush",
+    feature = "goose",
     feature = "pi-sqlite",
     feature = "opencode"
 ))]

@@ -89,6 +89,15 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Goose: keep native and migrated histories current and isolated.** Read
+  complete changed sessions from a coherent database/WAL snapshot and stream
+  them individually. Retain native ownership during incremental reconciliation
+  within the same origin/store; equal IDs in other profiles or remote sources
+  remain independent. Isolate exact DB/WAL/JSONL events, retain origin metadata,
+  enforce paired sidecar exclusions, and replace unsafe resume receipts with
+  the streaming fallback. Preserve callback cancellation and report real
+  selected-source errors after healthy delivery.
+
 - **Codebuff / Freebuff: preserve whole-home SSH mirrors.** Restore native
   histories inside explicitly selected Linux, macOS, Windows and tilde home
   copies while keeping retained basenames and contents-only copies scoped.

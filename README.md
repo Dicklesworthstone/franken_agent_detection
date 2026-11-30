@@ -297,8 +297,8 @@ source hooks or parsing. All 34 connectors support streaming callback scans
 reconstruction sources expose per-source lifecycle boundary hooks (`supports_source_boundaries() == true` via
 `scan_with_source_boundaries()`). The cross-source connectors `cline`, `copilot`,
 `cursor`, `opencode`, and `qwen` correlate or deduplicate across files/DBs.
-`antigravity`, `codebuff`, `crush`, `factory`, `grok`, `hermes`, `kimi`, `kiro`, and `openhands`
-also depend on metadata, WAL, or event files that can appear after indexing. These connectors report
+`antigravity`, `codebuff`, `crush`, `factory`, `goose`, `grok`, `hermes`,
+`kimi`, `kiro`, and `openhands` also depend on metadata, WAL, or event files that can appear after indexing. These connectors report
 `supports_source_boundaries() == false` and use the streaming fallback without
 consulting incomplete resume receipts. OpenClaw also uses this fallback when
 `openclaw-sqlite` is enabled: native session ownership spans SQLite and migrated
@@ -612,6 +612,18 @@ OpenClaw and Hermes continue streaming healthy histories before returning a
 native-store read error. Unsupported schemas remain skippable; corrupt stores
 and stores that disappear during traversal are reported to the caller.
 Errors returned by the conversation callback still stop scanning immediately.
+
+Goose selects native database/WAL changes and replays complete sessions from
+one read transaction, emitting each session without retaining the normalized
+database corpus. Unchanged native databases still establish ownership when
+selected legacy JSONL files must be reconciled within the same store.
+Ownership and legacy deduplication are scoped by source origin and canonical
+store directory, so equal session IDs in different profiles or remote sources
+stay independent. Native and legacy conversations retain their origin metadata.
+Exact database, WAL and JSONL roots remain scoped, including missing file
+events. Database/sidecar exclusions apply to the whole source. Read failures
+are returned after healthy delivery, callback errors stop immediately, and
+the boundary API uses the streaming fallback instead of incomplete receipts.
 
 Crush also selects complete histories by database and WAL freshness. Edits to
 old replies, session titles and usage counters refresh the conversation even
