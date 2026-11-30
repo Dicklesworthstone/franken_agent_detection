@@ -36,8 +36,8 @@ use super::scan::{
     SourceScanHooks,
 };
 use super::utils::{
-    dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded,
-    unwrap_skill_invocations,
+    MAX_SCAN_FILE_BYTES, dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env,
+    path_is_excluded, unwrap_skill_invocations,
 };
 use super::{Connector, file_modified_since, franken_detection_for_connector};
 use crate::types::{
@@ -1015,7 +1015,7 @@ fn parse_goose_content_json(json_str: &str) -> (String, Vec<NormalizedInvocation
 /// Parse a legacy Goose JSONL session file.
 fn parse_goose_jsonl(path: &Path, session_id: &str) -> Result<NormalizedConversation> {
     if let Ok(meta) = fs::metadata(path)
-        && meta.len() > 100 * 1024 * 1024
+        && meta.len() > MAX_SCAN_FILE_BYTES
     {
         anyhow::bail!(
             "Goose JSONL file exceeds scan size cap ({} bytes): {}",
@@ -1035,7 +1035,9 @@ fn parse_goose_jsonl_reader(
 ) -> Result<NormalizedConversation> {
     let mut pending: Vec<(Option<i64>, String, NormalizedMessage)> = Vec::new();
 
-    for (line_idx, line_res) in JsonlLines::new(reader).enumerate() {
+    for (line_idx, line_res) in
+        JsonlLines::with_byte_limit(reader, MAX_SCAN_FILE_BYTES).enumerate()
+    {
         let line = line_res.with_context(|| format!("read Goose JSONL file {}", path.display()))?;
         let line = line.trim_start_matches('\u{feff}').trim();
         if line.is_empty() {

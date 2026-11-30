@@ -28,8 +28,8 @@
 
 use super::jsonl::{JsonlLines, parse_jsonl_line};
 use super::utils::{
-    dedupe_path_key, excluded_scan_paths_from_env, open_capped_reader, path_is_excluded,
-    unwrap_skill_invocations,
+    MAX_SCAN_FILE_BYTES, dedupe_path_key, excluded_scan_paths_from_env, open_capped_reader,
+    path_is_excluded, unwrap_skill_invocations,
 };
 use crate::types::{NormalizedConversation, NormalizedMessage};
 use anyhow::Result;
@@ -850,7 +850,7 @@ fn parse_session_file_reader(
     agent_slug: &str,
 ) -> Option<NormalizedConversation> {
     parse_session_records(
-        JsonlLines::new(reader),
+        JsonlLines::with_byte_limit(reader, MAX_SCAN_FILE_BYTES),
         source_path,
         external_id,
         agent_slug,

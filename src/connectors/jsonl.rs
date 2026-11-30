@@ -206,28 +206,74 @@ pub fn parse_jsonl_line(line: &str) -> impl Iterator<Item = Value> + use<> {
     intact.into_iter().chain(recovered)
 }
 
+/// Default maximum physical JSONL line, including its LF/CRLF terminator (100 MiB).
+pub const MAX_JSONL_LINE_BYTES: u64 = super::utils::MAX_SCAN_FILE_BYTES;
+
 /// Read UTF-8 lines, skipping corrupt records but stopping at reader failures.
+///
+/// The default bounds each physical line, preserving large histories composed
+/// of smaller records. Use [`Self::with_byte_limit`] when the caller also has a
+/// maximum source size: metadata checks alone do not bound a growing file.
 ///
 /// UTF-8 is checked only after a complete physical line was read successfully.
 /// An I/O error, including an underlying `InvalidData`, is returned unchanged
-/// exactly once. Further iteration never reads again, so a failing source
-/// cannot cause an unbounded error-and-retry loop. Callers must discard any
-/// accumulated conversation when an error occurs.
+/// exactly once. Exceeding the configured byte limit also yields `InvalidData`,
+/// without returning the unfinished line or draining the rest of the source.
+/// Further iteration never reads again. Callers must discard any accumulated
+/// conversation when an error occurs.
 #[derive(Debug)]
 pub struct JsonlLines<R> {
     reader: R,
+    byte_limit: u64,
+    remaining_bytes: u64,
+    limit_per_line: bool,
     done: bool,
 }
 
 impl<R: BufRead> JsonlLines<R> {
+    /// Bound each physical line to [`MAX_JSONL_LINE_BYTES`].
+    ///
+    /// The total source may be larger than this limit.
     pub const fn new(reader: R) -> Self {
+        Self::with_line_byte_limit(reader, MAX_JSONL_LINE_BYTES)
+    }
+
+    /// Bound each physical line, including its LF/CRLF terminator.
+    ///
+    /// The budget resets after every physical line, including invalid UTF-8
+    /// records that are skipped. A final unterminated line exactly at the limit
+    /// is accepted only after observing EOF.
+    pub const fn with_line_byte_limit(reader: R, byte_limit: u64) -> Self {
         Self {
             reader,
+            byte_limit,
+            remaining_bytes: byte_limit,
+            limit_per_line: true,
+            done: false,
+        }
+    }
+
+    /// Bound the entire source to `byte_limit` raw bytes.
+    ///
+    /// All bytes count, including line terminators and skipped invalid UTF-8.
+    /// An exact-limit source is accepted; one additional byte proves overflow.
+    /// At most `byte_limit + 1` bytes are consumed, without arithmetic overflow
+    /// when the limit is `u64::MAX`. The supplied `BufRead` may itself prefetch;
+    /// wrap its underlying reader in `Read::take` to bound that prefetch too.
+    pub const fn with_byte_limit(reader: R, byte_limit: u64) -> Self {
+        Self {
+            reader,
+            byte_limit,
+            remaining_bytes: byte_limit,
+            limit_per_line: false,
             done: false,
         }
     }
 
     fn read_line_bytes(&mut self, bytes: &mut Vec<u8>) -> io::Result<usize> {
+        if self.limit_per_line {
+            self.remaining_bytes = self.byte_limit;
+        }
         loop {
             // Read bytes directly: read_line() conflates invalid UTF-8 with an
             // underlying InvalidData error. Do not retry an actual I/O error,
@@ -237,10 +283,25 @@ impl<R: BufRead> JsonlLines<R> {
                 self.done = true;
                 return Ok(bytes.len());
             }
-            let newline = available.iter().position(|&byte| byte == b'\n');
-            let consumed = newline.map_or(available.len(), |index| index + 1);
-            bytes.extend_from_slice(&available[..consumed]);
+
+            // Inspect only the remaining budget and one probe byte, even when
+            // a Cursor exposes the whole source in a single buffer. Never copy
+            // an oversized suffix or drain to its eventual newline.
+            let remaining = usize::try_from(self.remaining_bytes).unwrap_or(usize::MAX);
+            let inspected = &available[..available.len().min(remaining.saturating_add(1))];
+            let newline = inspected.iter().position(|&byte| byte == b'\n');
+            let consumed = newline.map_or(inspected.len(), |index| index + 1);
+            if consumed > remaining {
+                self.reader.consume(consumed);
+                let scope = if self.limit_per_line { "line" } else { "source" };
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("JSONL {scope} exceeds the {} byte read limit", self.byte_limit),
+                ));
+            }
+            bytes.extend_from_slice(&inspected[..consumed]);
             self.reader.consume(consumed);
+            self.remaining_bytes -= consumed as u64;
             if newline.is_some() {
                 return Ok(bytes.len());
             }
@@ -591,5 +652,222 @@ mod tests {
             }
             assert_eq!(polls.get(), if prefix.is_empty() { 1 } else { 2 });
         }
+    }
+
+    struct RepeatingReader {
+        block: Vec<u8>,
+        offset: usize,
+        remaining: Option<u64>,
+        consumed: Rc<Cell<u64>>,
+        polls: Rc<Cell<usize>>,
+    }
+
+    impl RepeatingReader {
+        fn new(block: Vec<u8>, remaining: Option<u64>) -> Self {
+            assert!(!block.is_empty());
+            Self {
+                block,
+                offset: 0,
+                remaining,
+                consumed: Rc::new(Cell::new(0)),
+                polls: Rc::new(Cell::new(0)),
+            }
+        }
+    }
+
+    impl Read for RepeatingReader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            unreachable!("the iterator uses BufRead directly")
+        }
+    }
+
+    impl BufRead for RepeatingReader {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            self.polls.set(self.polls.get() + 1);
+            let available = &self.block[self.offset..];
+            let len = self
+                .remaining
+                .and_then(|remaining| usize::try_from(remaining).ok())
+                .map_or(available.len(), |remaining| available.len().min(remaining));
+            Ok(&available[..len])
+        }
+
+        fn consume(&mut self, amount: usize) {
+            assert!(amount <= self.block.len() - self.offset);
+            self.offset = (self.offset + amount) % self.block.len();
+            self.consumed.set(self.consumed.get() + amount as u64);
+            if let Some(remaining) = &mut self.remaining {
+                *remaining -= amount as u64;
+            }
+        }
+    }
+
+    #[test]
+    fn physical_line_overflow_stops_an_endless_reader_without_draining() {
+        let reader = RepeatingReader::new(vec![b'x'; 7], None);
+        let consumed = Rc::clone(&reader.consumed);
+        let polls = Rc::clone(&reader.polls);
+        let mut lines = JsonlLines::with_line_byte_limit(reader, 31);
+
+        let error = lines.next().unwrap().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "JSONL line exceeds the 31 byte read limit");
+        assert_eq!(consumed.get(), 32, "read only the budget and one probe byte");
+        let polls_after_error = polls.get();
+        for _ in 0..3 {
+            assert!(lines.next().is_none());
+        }
+        assert_eq!(polls.get(), polls_after_error, "overflow must be terminal");
+        assert_eq!(consumed.get(), 32);
+    }
+
+    #[test]
+    fn total_budget_bounds_endless_corrupt_records_even_when_no_line_is_returned() {
+        let reader = RepeatingReader::new(vec![0xff, b'\n'], None);
+        let consumed = Rc::clone(&reader.consumed);
+        let polls = Rc::clone(&reader.polls);
+        let mut lines = JsonlLines::with_byte_limit(reader, 17);
+
+        assert_eq!(
+            lines.next().unwrap().unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(consumed.get(), 18);
+        let polls_after_error = polls.get();
+        assert!(lines.next().is_none());
+        assert_eq!(polls.get(), polls_after_error);
+    }
+
+    #[test]
+    fn budgets_count_raw_utf8_bom_and_line_terminator_bytes() {
+        for input in [
+            b"".as_slice(),
+            b"a",
+            b"a\n",
+            b"\r\n",
+            "\u{feff}é\r\n".as_bytes(),
+        ] {
+            let limit = input.len() as u64;
+            let expected = Cursor::new(input)
+                .lines()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            for total_limit in [false, true] {
+                let lines = if total_limit {
+                    JsonlLines::with_byte_limit(Cursor::new(input), limit)
+                } else {
+                    JsonlLines::with_line_byte_limit(Cursor::new(input), limit)
+                };
+                assert_eq!(lines.collect::<io::Result<Vec<_>>>().unwrap(), expected);
+
+                if limit > 0 {
+                    let mut lines = if total_limit {
+                        JsonlLines::with_byte_limit(Cursor::new(input), limit - 1)
+                    } else {
+                        JsonlLines::with_line_byte_limit(Cursor::new(input), limit - 1)
+                    };
+                    assert_eq!(
+                        lines.next().unwrap().unwrap_err().kind(),
+                        ErrorKind::InvalidData,
+                        "a physical line must not be returned without its last byte"
+                    );
+                    assert!(lines.next().is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn total_budget_includes_preceding_lines_and_skipped_invalid_utf8() {
+        let mut reader = Cursor::new(b"a\n\xff\nnext\nunread".as_slice());
+        {
+            let mut lines = JsonlLines::with_byte_limit(&mut reader, 4);
+            assert_eq!(lines.next().unwrap().unwrap(), "a");
+            assert_eq!(
+                lines.next().unwrap().unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert!(lines.next().is_none());
+        }
+        assert_eq!(reader.position(), 5, "do not drain the oversized source");
+    }
+
+    #[test]
+    fn physical_line_budget_resets_after_valid_and_corrupt_records() {
+        let lines = JsonlLines::with_line_byte_limit(Cursor::new(b"a\n\xff\nbb\ncc"), 3)
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(lines, ["a", "bb", "cc"]);
+    }
+
+    #[test]
+    fn exact_total_budget_accepts_final_line_with_or_without_a_terminator() {
+        for input in [b"one\ntwo".as_slice(), b"one\ntwo\n"] {
+            let lines = JsonlLines::with_byte_limit(Cursor::new(input), input.len() as u64)
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(lines, ["one", "two"]);
+        }
+        let mut lines = JsonlLines::with_byte_limit(Cursor::new(b"ok\nx"), 3);
+        assert_eq!(lines.next().unwrap().unwrap(), "ok");
+        assert_eq!(
+            lines.next().unwrap().unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn source_error_at_the_budget_boundary_is_preserved() {
+        for prefix in [b"done".as_slice(), b"done\n"] {
+            for kind in [
+                ErrorKind::Other,
+                ErrorKind::InvalidData,
+                ErrorKind::Interrupted,
+            ] {
+                let attempts = Rc::new(Cell::new(0));
+                let reader = FailingReader {
+                    prefix: Cursor::new(prefix.to_vec()),
+                    kind,
+                    attempts: Rc::clone(&attempts),
+                };
+                let mut lines = JsonlLines::with_byte_limit(reader, prefix.len() as u64);
+                if prefix.ends_with(b"\n") {
+                    assert_eq!(lines.next().unwrap().unwrap(), "done");
+                }
+                let error = lines.next().unwrap().unwrap_err();
+                assert_eq!(error.kind(), kind);
+                assert_eq!(error.to_string(), "persistent source failure");
+                assert!(lines.next().is_none());
+                assert_eq!(attempts.get(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn maximum_limit_does_not_overflow_the_probe_budget() {
+        let lines = JsonlLines::with_byte_limit(Cursor::new(b"first\nlast"), u64::MAX)
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(lines, ["first", "last"]);
+    }
+
+    #[test]
+    fn default_reader_preserves_finite_histories_larger_than_one_line_limit() {
+        // Exercise >100 MiB of input without allocating a giant fixture or
+        // retaining prior lines. Claude deliberately supports such histories.
+        let mut block = vec![b'x'; 1024];
+        *block.last_mut().unwrap() = b'\n';
+        let record_count = MAX_JSONL_LINE_BYTES / block.len() as u64 + 1;
+        let byte_count = record_count * block.len() as u64;
+        let reader = RepeatingReader::new(block, Some(byte_count));
+        let consumed = Rc::clone(&reader.consumed);
+        let mut observed = 0_u64;
+        for line in JsonlLines::new(reader) {
+            assert_eq!(line.unwrap().len(), 1023);
+            observed += 1;
+        }
+        assert_eq!(observed, record_count);
+        assert_eq!(consumed.get(), byte_count);
+        assert!(byte_count > MAX_JSONL_LINE_BYTES);
     }
 }

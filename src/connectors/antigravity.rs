@@ -941,7 +941,9 @@ impl AntigravityConnector {
         // One probe byte distinguishes an exact-limit source from overflow.
         let mut limited = reader.take(probe_limit);
         let mut records = Vec::new();
-        for (lineno, line_res) in JsonlLines::new(BufReader::new(&mut limited)).enumerate() {
+        for (lineno, line_res) in
+            JsonlLines::with_byte_limit(BufReader::new(&mut limited), probe_limit).enumerate()
+        {
             let line = match line_res {
                 Ok(line) => line,
                 Err(err) => {

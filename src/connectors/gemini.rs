@@ -519,10 +519,20 @@ impl GeminiConnector {
     /// Malformed physical records are skipped; a real reader failure discards
     /// the whole source so an incomplete history cannot be marked complete.
     fn replay_jsonl_session(reader: impl BufRead, file: &Path) -> io::Result<Value> {
+        Self::replay_jsonl_session_with_limit(reader, file, MAX_SCAN_FILE_BYTES)
+    }
+
+    fn replay_jsonl_session_with_limit(
+        reader: impl BufRead,
+        file: &Path,
+        byte_limit: u64,
+    ) -> io::Result<Value> {
         let mut session = Map::new();
         let mut messages = ReplayedMessages::default();
 
-        for (line_index, line_result) in JsonlLines::new(reader).enumerate() {
+        for (line_index, line_result) in
+            JsonlLines::with_byte_limit(reader, byte_limit).enumerate()
+        {
             let line_number = line_index + 1;
             let line = line_result?;
             let trimmed = line.trim().trim_start_matches('\u{feff}');
@@ -1081,6 +1091,43 @@ mod tests {
             let error = GeminiConnector::replay_jsonl_session(reader, path).unwrap_err();
             assert_eq!(error.kind(), kind);
             assert_eq!(error.to_string(), "simulated Gemini source failure");
+        }
+    }
+
+    #[test]
+    fn jsonl_byte_limit_discards_a_valid_prefix_instead_of_returning_partial_history() {
+        use std::io::Cursor;
+
+        let path = Path::new("session-growing.jsonl");
+        let prefix = concat!(
+            r#"{"sessionId":"session","projectHash":"project"}"#,
+            "\n",
+            r#"{"id":"reply","type":"gemini","content":"valid prefix"}"#,
+            "\n",
+        );
+        let byte_limit = prefix.len() as u64;
+        let complete = GeminiConnector::replay_jsonl_session_with_limit(
+            Cursor::new(prefix),
+            path,
+            byte_limit,
+        )
+        .unwrap();
+        assert_eq!(complete["messages"][0]["content"], "valid prefix");
+
+        // Blank and corrupt records still consume the source budget. A file
+        // can grow by any of these after an initial metadata size check.
+        for suffix in [b"\n".as_slice(), b"\xff\n", b"unfinished"] {
+            let mut bytes = prefix.as_bytes().to_vec();
+            bytes.extend_from_slice(suffix);
+            let mut reader = Cursor::new(bytes);
+            let error = GeminiConnector::replay_jsonl_session_with_limit(
+                &mut reader,
+                path,
+                byte_limit,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(reader.position(), byte_limit + 1);
         }
     }
 

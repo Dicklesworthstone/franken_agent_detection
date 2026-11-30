@@ -78,6 +78,13 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **JSONL: enforce read budgets before unbounded line allocation.** The shared
+  reader bounds each physical line while preserving large finite histories made
+  of smaller records. Explicit source budgets enforce existing caps in VS Code
+  Copilot, Cursor, Gemini, Goose and Pi-family readers, including bytes skipped
+  as invalid UTF-8. Overflow is terminal, discards partial histories and prevents
+  completion receipts; Antigravity retains its existing bounded oversize policy.
+
 - **Workspace attribution: keep cached and direct rewrites consistent.** The
   prefix trie now uses the literal `PathMapping` contract, distinguishes
   absolute/relative/drive-relative/UNC paths, preserves the unmatched suffix,

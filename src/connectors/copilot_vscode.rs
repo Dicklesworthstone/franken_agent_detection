@@ -74,7 +74,7 @@ use serde_json::{Map, Value};
 
 use super::jsonl::JsonlLines;
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanRoot};
-use super::utils::{open_capped_reader, path_is_excluded, read_capped};
+use super::utils::{MAX_SCAN_FILE_BYTES, open_capped_reader, path_is_excluded, read_capped};
 use super::{file_modified_since, parse_timestamp};
 use crate::types::{
     NormalizedConversation, NormalizedInvocation, NormalizedMessage, reindex_messages,
@@ -538,7 +538,7 @@ pub fn replay_append_log(content: &str, path: &Path) -> Option<Value> {
 
 pub fn replay_append_log_reader(reader: impl BufRead, path: &Path) -> Option<Value> {
     let mut lines: Vec<String> = Vec::new();
-    for line_res in JsonlLines::new(reader) {
+    for line_res in JsonlLines::with_byte_limit(reader, MAX_SCAN_FILE_BYTES) {
         let line = match line_res {
             Ok(line) => line,
             Err(err) => {

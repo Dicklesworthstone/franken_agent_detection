@@ -42,8 +42,8 @@ use walkdir::WalkDir;
 
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
 use super::utils::{
-    dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded,
-    read_capped, unwrap_skill_invocations,
+    MAX_SCAN_FILE_BYTES, dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env,
+    path_is_excluded, read_capped, unwrap_skill_invocations,
 };
 use super::{
     Connector, extract_invocations_from_content_blocks, file_modified_since, flatten_content,
@@ -1260,7 +1260,7 @@ impl CursorConnector {
     /// discarding incomplete transcripts on mid-stream I/O errors.
     fn read_agent_transcript_records(transcript: &Path) -> Vec<Value> {
         if let Ok(meta) = std::fs::metadata(transcript)
-            && meta.len() > 100 * 1024 * 1024
+            && meta.len() > MAX_SCAN_FILE_BYTES
         {
             tracing::warn!(
                 transcript = %transcript.display(),
@@ -1288,7 +1288,9 @@ impl CursorConnector {
         reader: impl BufRead,
     ) -> io::Result<Vec<Value>> {
         let mut records = Vec::new();
-        for (lineno, line_res) in JsonlLines::new(reader).enumerate() {
+        for (lineno, line_res) in
+            JsonlLines::with_byte_limit(reader, MAX_SCAN_FILE_BYTES).enumerate()
+        {
             let line = match line_res {
                 Ok(line) => line,
                 Err(err) => {

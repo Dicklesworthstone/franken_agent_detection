@@ -284,7 +284,17 @@ Gemini stop reading a transcript after an underlying I/O error and discard its
 incomplete contents.
 Their JSONL readers still skip individual malformed JSON or invalid UTF-8
 records and retain later valid records. The shared line reader buffers only
-the current line and adds no full-transcript copy.
+the current line and adds no full-transcript copy. `JsonlLines::new` limits each
+physical line to 100 MiB, including its line terminator, while accepting larger
+finite histories made of smaller records. An oversized line returns a terminal
+`InvalidData` error and discards the incomplete conversation.
+
+`JsonlLines::with_byte_limit` also supports a whole-source raw-byte budget.
+VS Code Copilot append logs, Cursor transcripts, Gemini, Goose and Pi-family
+JSONL readers enforce their existing 100 MiB source limit during reading, so a
+file growing after its metadata check cannot bypass the cap. Skipped invalid
+UTF-8 records consume this budget too. Overflow consumes at most one probe byte
+and stops without draining the source or issuing a successful completion receipt.
 
 Vibe retains native assistant turns containing only reasoning or tool calls,
 as well as ordinary text. Tool names and call IDs are exposed through
