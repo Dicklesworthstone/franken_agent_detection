@@ -460,6 +460,15 @@ sessions, then return the original error with a failure count. Callback errors
 stop immediately. Grok uses the conservative streaming boundary fallback
 because optional source files can appear after indexing.
 
+ChatGPT accepts exact `.json` and `.data` files inside native
+`conversations-*` directories as scan roots, retaining the owning directory's
+plaintext or encrypted storage version. Overlapping app, profile and exact-file
+roots select each canonical source once; the most specific root supplies its
+discovery provenance. Missing native sources stay scoped, and exclusions apply
+before source hooks or parsing. Completion receipts follow successful delivery
+and are suppressed if the file changed during the scan. Plain and encrypted
+files enforce the 100 MiB limit during the read, before decryption.
+
 ### Feature flags
 
 | Feature | Enables |

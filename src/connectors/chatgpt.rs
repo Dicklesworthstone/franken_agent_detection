@@ -43,6 +43,7 @@
     clippy::unreadable_literal
 )]
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -59,7 +60,9 @@ use super::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks,
 };
-use super::utils::{excluded_scan_paths_from_env, path_is_excluded, unwrap_skill_invocations};
+use super::utils::{
+    excluded_scan_paths_from_env, path_is_excluded, read_capped_bytes, unwrap_skill_invocations,
+};
 use super::{
     Connector, extract_invocations_from_content_blocks, file_modified_since,
     franken_detection_for_connector, parse_timestamp,
@@ -249,6 +252,26 @@ impl ChatGptConnector {
         }
     }
 
+    /// Native files keep their directory's storage version when selected by a
+    /// watcher. Do not claim arbitrary JSON files from other providers.
+    fn native_file_encryption(path: &Path) -> Option<bool> {
+        if path.is_dir()
+            || !matches!(
+                path.extension().and_then(|extension| extension.to_str()),
+                Some("json" | "data")
+            )
+        {
+            return None;
+        }
+        Self::conversation_dir_encryption(path.parent()?)
+    }
+
+    fn conversation_dir_encryption(path: &Path) -> Option<bool> {
+        let name = path.file_name()?.to_str()?;
+        name.starts_with("conversations-")
+            .then(|| name.contains("-v2-") || name.contains("-v3-"))
+    }
+
     /// Find conversation directories (both encrypted and unencrypted)
     fn find_conversation_dirs(base: &PathBuf) -> Vec<(PathBuf, bool)> {
         let mut dirs = Vec::new();
@@ -259,10 +282,8 @@ impl ChatGptConnector {
 
         // 1. Check if base itself is a conversation dir
         if base.is_dir()
-            && let Some(name) = base.file_name().and_then(|n| n.to_str())
-            && name.starts_with("conversations-")
+            && let Some(is_encrypted) = Self::conversation_dir_encryption(base)
         {
-            let is_encrypted = name.contains("-v2-") || name.contains("-v3-");
             dirs.push((base.clone(), is_encrypted));
             return dirs;
         }
@@ -274,12 +295,7 @@ impl ChatGptConnector {
                 continue;
             }
 
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-
-            // Check for conversation directories
-            if name.starts_with("conversations-") {
-                // v1 (unencrypted) or v2/v3 (encrypted)
-                let is_encrypted = name.contains("-v2-") || name.contains("-v3-");
+            if let Some(is_encrypted) = Self::conversation_dir_encryption(&path) {
                 dirs.push((path, is_encrypted));
             }
         }
@@ -290,16 +306,15 @@ impl ChatGptConnector {
     }
 
     fn looks_like_base(path: &Path) -> bool {
-        if !path.is_dir() {
-            return false;
-        }
-
-        if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| name.starts_with("conversations-"))
+        // Recognizable missing or empty stores remain scoped rather than
+        // falling back to another live profile on macOS.
+        if path.file_name().is_some_and(|name| name == "com.openai.chat")
+            || Self::conversation_dir_encryption(path).is_some()
         {
             return true;
+        }
+        if !path.is_dir() {
+            return false;
         }
 
         fs::read_dir(path)
@@ -314,6 +329,10 @@ impl ChatGptConnector {
     }
 
     fn append_explicit_roots(roots: &mut Vec<PathBuf>, base: &Path) {
+        if Self::native_file_encryption(base).is_some() {
+            roots.push(base.to_path_buf());
+            return;
+        }
         if Self::looks_like_base(base) {
             roots.push(base.to_path_buf());
         }
@@ -325,7 +344,7 @@ impl ChatGptConnector {
         ];
 
         for candidate in candidates {
-            if Self::looks_like_base(&candidate) {
+            if candidate.is_dir() && Self::looks_like_base(&candidate) {
                 roots.push(candidate);
             }
         }
@@ -350,7 +369,9 @@ impl ChatGptConnector {
 
     fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let mut roots: Vec<ScanRoot> = if ctx.use_default_detection() {
-            if Self::looks_like_base(&ctx.data_dir) {
+            if Self::native_file_encryption(&ctx.data_dir).is_some()
+                || Self::looks_like_base(&ctx.data_dir)
+            {
                 vec![ScanRoot::local(ctx.data_dir.clone())]
             } else if let Some(default_base) = Self::app_support_dir() {
                 vec![ScanRoot::local(default_base)]
@@ -367,45 +388,89 @@ impl ChatGptConnector {
             explicit
         };
 
-        roots.sort_by(|a, b| a.path.cmp(&b.path));
+        // Exact files and narrower stores own overlapping sources before
+        // freshness filtering. A long directory alias must not steal ownership.
+        roots.sort_by_cached_key(|root| {
+            (
+                std::cmp::Reverse(Self::source_identity(&root.path).components().count()),
+                root.path.clone(),
+            )
+        });
         roots.dedup_by(|a, b| a.path == b.path);
         roots
+    }
+
+    fn source_identity(path: &Path) -> PathBuf {
+        fs::canonicalize(path).unwrap_or_else(|_| {
+            path.parent()
+                .and_then(|parent| fs::canonicalize(parent).ok())
+                .zip(path.file_name())
+                .map_or_else(|| path.to_path_buf(), |(parent, name)| parent.join(name))
+        })
+    }
+
+    /// Visit the same admitted files for discovery and every scan entry point.
+    /// Enumerate one conversation directory at a time so sink errors stop
+    /// before later directories or transcripts are read.
+    fn visit_sources(
+        &self,
+        ctx: &ScanContext,
+        excluded_paths: &[PathBuf],
+        on_source: &mut dyn FnMut(&ScanRoot, PathBuf, bool) -> Result<()>,
+    ) -> Result<()> {
+        let mut seen_files = HashSet::new();
+        let mut visit_file = |root: &ScanRoot, path: PathBuf, is_encrypted: bool| {
+            if (is_encrypted && self.encryption_key.is_none())
+                || path_is_excluded(&path, excluded_paths)
+                || !seen_files.insert(Self::source_identity(&path))
+                || !file_modified_since(&path, ctx.since_ts)
+            {
+                return Ok(());
+            }
+            on_source(root, path, is_encrypted)
+        };
+
+        for root in Self::source_roots(ctx) {
+            if !root.path.exists() || path_is_excluded(&root.path, excluded_paths) {
+                continue;
+            }
+            if let Some(is_encrypted) = Self::native_file_encryption(&root.path) {
+                if root.path.is_file() {
+                    visit_file(&root, root.path.clone(), is_encrypted)?;
+                }
+                continue;
+            }
+
+            for (dir_path, is_encrypted) in Self::find_conversation_dirs(&root.path) {
+                if path_is_excluded(&dir_path, excluded_paths)
+                    || (is_encrypted && self.encryption_key.is_none())
+                {
+                    continue;
+                }
+                for path in Self::conversation_files(&dir_path) {
+                    visit_file(&root, path, is_encrypted)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn discover_sources(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut out = Vec::new();
-        for root in Self::source_roots(ctx) {
-            if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
-                continue;
-            }
-            let conv_dirs = Self::find_conversation_dirs(&root.path);
-            for (dir_path, is_encrypted) in conv_dirs {
-                if path_is_excluded(&dir_path, &excluded_paths) {
-                    continue;
-                }
-                if is_encrypted && self.encryption_key.is_none() {
-                    continue;
-                }
-                for path in Self::conversation_files(&dir_path) {
-                    if path_is_excluded(&path, &excluded_paths)
-                        || !file_modified_since(&path, ctx.since_ts)
-                    {
-                        continue;
-                    }
-                    out.push(
-                        DiscoveredSourceFile::new(
-                            "chatgpt",
-                            &root,
-                            path,
-                            DiscoveredSourceRole::PrimarySessionLog,
-                            true,
-                        )
-                        .with_fs_metadata(),
-                    );
-                }
-            }
-        }
+        self.visit_sources(ctx, &excluded_paths, &mut |root, path, _| {
+            out.push(
+                DiscoveredSourceFile::new(
+                    "chatgpt",
+                    root,
+                    path,
+                    DiscoveredSourceRole::PrimarySessionLog,
+                    true,
+                )
+                .with_fs_metadata(),
+            );
+            Ok(())
+        })?;
         Ok(out)
     }
 
@@ -448,32 +513,12 @@ impl ChatGptConnector {
         _since_ts: Option<i64>,
         is_encrypted: bool,
     ) -> Result<Option<NormalizedConversation>> {
-        // Safety check: Don't read files larger than 100MB to avoid OOM
-        const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
-        if let Ok(metadata) = fs::metadata(path)
-            && metadata.len() > MAX_FILE_BYTES
-        {
-            tracing::warn!(
-                path = %path.display(),
-                size_bytes = metadata.len(),
-                "skipping large file (>100MB)"
-            );
+        let Some(content_bytes) =
+            read_capped_bytes(path).with_context(|| format!("read {}", path.display()))?
+        else {
+            tracing::warn!(path = %path.display(), "skipping large file (>100MB)");
             return Ok(None);
-        }
-
-        let content_bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-        // Post-read backstop: when fs::metadata errored above (ancestor
-        // perms, TOCTOU unlink), the pre-read guard was skipped — enforce
-        // the cap on the buffer we actually hold so a metadata failure can
-        // never turn into an unbounded read + decrypt double-buffer.
-        if content_bytes.len() as u64 > MAX_FILE_BYTES {
-            tracing::warn!(
-                path = %path.display(),
-                size_bytes = content_bytes.len(),
-                "skipping large file (>100MB, post-read check)"
-            );
-            return Ok(None);
-        }
+        };
 
         // Decrypt if necessary
         let content = if is_encrypted {
@@ -924,94 +969,55 @@ impl Connector for ChatGptConnector {
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
-        let roots = Self::source_roots(ctx);
-
-        for root in roots {
-            if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
-                continue;
+        self.visit_sources(ctx, &excluded_paths, &mut |root, path, is_encrypted| {
+            let discovered = DiscoveredSourceFile::new(
+                "chatgpt",
+                root,
+                path.clone(),
+                DiscoveredSourceRole::PrimarySessionLog,
+                true,
+            )
+            .with_fs_metadata();
+            if !hooks.should_scan(&discovered) {
+                return Ok(());
             }
+            ctx.tick();
 
-            let conv_dirs = Self::find_conversation_dirs(&root.path);
-
-            for (dir_path, is_encrypted) in conv_dirs {
-                if path_is_excluded(&dir_path, &excluded_paths) {
-                    continue;
-                }
-                // Skip encrypted directories if we don't have a key
-                if is_encrypted && self.encryption_key.is_none() {
+            match self.parse_conversation_file(&path, ctx.since_ts, is_encrypted) {
+                Ok(Some(mut conversation)) => {
+                    root.apply_workspace_rewrite(&mut conversation);
                     tracing::debug!(
-                        path = %dir_path.display(),
-                        "chatgpt skipping encrypted directory (no decryption key)"
+                        path = %path.display(),
+                        messages = conversation.messages.len(),
+                        encrypted = is_encrypted,
+                        "chatgpt extracted conversation"
                     );
-                    continue;
+                    on_conversation(conversation)?;
+                    if !discovered.fs_metadata_changed() {
+                        hooks.complete(&SourceCompletion {
+                            source: discovered,
+                            required_sidecars: Vec::new(),
+                            conversations_emitted: 1,
+                        })?;
+                    }
                 }
-
-                // Walk through conversation files
-                for path in Self::conversation_files(&dir_path) {
-                    if path_is_excluded(&path, &excluded_paths)
-                        || !file_modified_since(&path, ctx.since_ts)
-                    {
-                        continue;
-                    }
-
-                    let discovered = DiscoveredSourceFile::new(
-                        "chatgpt",
-                        &root,
-                        path.clone(),
-                        DiscoveredSourceRole::PrimarySessionLog,
-                        true,
-                    )
-                    .with_fs_metadata();
-                    if !hooks.should_scan(&discovered) {
-                        continue;
-                    }
-                    ctx.tick();
-
-                    match self.parse_conversation_file(&path, ctx.since_ts, is_encrypted) {
-                        Ok(Some(mut conv)) => {
-                            root.apply_workspace_rewrite(&mut conv);
-                            tracing::debug!(
-                                path = %path.display(),
-                                messages = conv.messages.len(),
-                                encrypted = is_encrypted,
-                                "chatgpt extracted conversation"
-                            );
-                            on_conversation(conv)?;
-                            if !discovered.fs_metadata_changed() {
-                                hooks.complete(&SourceCompletion {
-                                    source: discovered,
-                                    required_sidecars: Vec::new(),
-                                    conversations_emitted: 1,
-                                })?;
-                            }
-                        }
-                        Ok(None) => {
-                            tracing::debug!(
-                                path = %path.display(),
-                                "chatgpt no messages in conversation"
-                            );
-                        }
-                        Err(e) => {
-                            if is_encrypted {
-                                tracing::warn!(
-                                    path = %path.display(),
-                                    error = %e,
-                                    "chatgpt failed to decrypt/parse conversation (key might be wrong)"
-                                );
-                            } else {
-                                tracing::warn!(
-                                    path = %path.display(),
-                                    error = %e,
-                                    "chatgpt failed to parse conversation"
-                                );
-                            }
-                        }
-                    }
+                Ok(None) => {
+                    tracing::debug!(
+                        path = %path.display(),
+                        "chatgpt no messages in conversation"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        encrypted = is_encrypted,
+                        error = %error,
+                        "chatgpt failed to read, decrypt, or parse conversation"
+                    );
                 }
             }
-        }
-
-        Ok(())
+            Ok(())
+        })
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
@@ -1927,6 +1933,21 @@ mod tests {
     // =========================================================================
     // Scan tests
     // =========================================================================
+
+    #[test]
+    fn missing_native_sources_and_empty_stores_keep_default_context_scope() {
+        let temp = TempDir::new().unwrap();
+        for path in [
+            temp.path().join("conversations-v3-profile/missing.data"),
+            temp.path().join("conversations-missing"),
+            temp.path().join("com.openai.chat"),
+        ] {
+            let ctx = ScanContext::local_default(path.clone(), None);
+            let roots = ChatGptConnector::source_roots(&ctx);
+            assert_eq!(roots.len(), 1);
+            assert_eq!(roots[0].path, path);
+        }
+    }
 
     #[test]
     fn scan_empty_directory_returns_empty() {

@@ -7,6 +7,17 @@ use std::path::Path;
 use super::MAX_SCAN_FILE_BYTES;
 
 pub(super) fn read_capped(path: &Path) -> io::Result<Option<String>> {
+    // Validate UTF-8 only after the complete bounded read. An overflow probe
+    // may end within a multibyte character without making the source corrupt.
+    read_capped_bytes(path)?
+        .map(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.utf8_error()))
+        })
+        .transpose()
+}
+
+pub(super) fn read_capped_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let file = File::open(path)?;
     // Inspect the opened object, not a potentially replaced pathname. Metadata
     // is only an optimization: the reader below enforces the limit even when
@@ -20,7 +31,7 @@ pub(super) fn read_capped(path: &Path) -> io::Result<Option<String>> {
     read_limited(file, MAX_SCAN_FILE_BYTES)
 }
 
-fn read_limited(reader: impl Read, limit: u64) -> io::Result<Option<String>> {
+fn read_limited(reader: impl Read, limit: u64) -> io::Result<Option<Vec<u8>>> {
     let probe_limit = limit
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read limit overflow"))?;
@@ -29,11 +40,7 @@ fn read_limited(reader: impl Read, limit: u64) -> io::Result<Option<String>> {
     if bytes.len() as u64 > limit {
         return Ok(None);
     }
-    // Test the byte budget before UTF-8: a probe ending within a multibyte
-    // character is an oversized source, not a corrupt accepted source.
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.utf8_error()))
+    Ok(Some(bytes))
 }
 
 #[cfg(test)]
@@ -66,7 +73,7 @@ mod tests {
         for text in ["", "plain text", "日本語\r\n", "\u{feff}hello"] {
             assert_eq!(
                 read_limited(text.as_bytes(), text.len() as u64).unwrap(),
-                Some(text.to_string())
+                Some(text.as_bytes().to_vec())
             );
         }
         assert!(read_limited("é".as_bytes(), 1).unwrap().is_none());
@@ -74,10 +81,29 @@ mod tests {
     }
 
     #[test]
-    fn capped_read_rejects_invalid_utf8_only_when_within_budget() {
-        let error = read_limited(&b"\xff"[..], 1).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    fn capped_byte_reads_preserve_binary_payloads() {
+        let bytes = b"\xff\x00\x80\r\n";
+        assert_eq!(
+            read_limited(&bytes[..], bytes.len() as u64).unwrap(),
+            Some(bytes.to_vec())
+        );
         assert!(read_limited(&b"\xffx"[..], 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn capped_file_reads_preserve_ciphertext_and_validate_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("conversation.data");
+        let ciphertext = b"\xff\x00\x80encrypted";
+        std::fs::write(&path, ciphertext).unwrap();
+        assert_eq!(read_capped_bytes(&path).unwrap(), Some(ciphertext.to_vec()));
+        let error = read_capped(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        for text in ["", "plain text", "日本語\r\n", "\u{feff}hello"] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(read_capped(&path).unwrap(), Some(text.to_string()));
+        }
     }
 
     #[test]
@@ -109,8 +135,8 @@ mod tests {
                 }
             }
         }
-        let text = read_limited(Interrupted(true), 8).unwrap();
-        assert_eq!(text, Some(String::new()));
+        let bytes = read_limited(Interrupted(true), 8).unwrap();
+        assert_eq!(bytes, Some(Vec::new()));
     }
 
     #[test]

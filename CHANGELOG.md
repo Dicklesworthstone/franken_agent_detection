@@ -78,6 +78,13 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **ChatGPT: replay exact native sources without duplicate conversations.**
+  Exact plaintext and encrypted file roots preserve their storage version,
+  exclusions and source receipts. Canonical ownership deduplicates overlapping
+  app, profile and exact-file roots while retaining the narrowest provenance.
+  Missing native sources remain scoped. Binary reads enforce the existing
+  100 MiB limit before decryption instead of checking an unbounded buffer.
+
 - **Grok: select complete source sets for file events and incremental scans.**
   Exact transcript, summary and group workspace events, including deletion,
   refresh only their owning sessions. Discovery and parsing share exclusions
