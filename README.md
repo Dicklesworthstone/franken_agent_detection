@@ -178,7 +178,7 @@ Beyond `scan`:
 |---|---|
 | `discover_source_files` | Pre-parse list of the files a scan will read (role, origin, size/mtime), so hosts can mirror sources before parsing |
 | `scan_with_callback` / `supports_streaming_scan` | Emit conversations incrementally instead of materializing the corpus (supported by all 34 connectors) |
-| `scan_with_source_boundaries` / `supports_source_boundaries` | Resumable ingestion: a pre-parse skip predicate and a per-source completion event (with required sidecars such as SQLite WALs), supported by 24 connectors |
+| `scan_with_source_boundaries` / `supports_source_boundaries` | Resumable ingestion: a pre-parse skip predicate and a per-source completion event (with required sidecars such as SQLite WALs), supported by 23 connectors |
 | `ScanRoot::remote` + `Origin` + `with_mirrored_source_path` | Scan synced copies of remote machines across all 30 store-based connectors (`ScanRoot::mirrored_store`), keeping host provenance |
 | `ScanRoot::with_rewrite` / `with_agent_rewrite` / `with_mapping` (`apply_workspace_rewrite`) | Rewrite remote workspace prefixes (`from -> to`, optionally scoped to canonical agent slugs/aliases) and record `metadata.cass.workspace_original` across all 34 connectors |
 | `ScanContext::with_progress_tick` (`progress_tick`) | Host stall-watchdog liveness callback (`cass#373 Variant A`), invoked per scanned source/session across all 34 connectors |
@@ -256,12 +256,12 @@ return an error from all 34 connectors' scan and discovery methods before
 source hooks or parsing. All 34 connectors support streaming callback scans
 (`supports_streaming_scan() == true`), workspace path rewrites
 (`ScanRoot::with_rewrite`), and progress liveness ticks
-(`ScanContext::with_progress_tick`). Twenty-four connectors expose per-source
+(`ScanContext::with_progress_tick`). Twenty-three connectors expose per-source
 lifecycle boundary hooks (`supports_source_boundaries() == true` via
 `scan_with_source_boundaries()`). The cross-source connectors `cline`, `copilot`,
 `cursor`, `opencode`, and `qwen` correlate or deduplicate across files/DBs.
-`antigravity`, `factory`, `kimi`, `kiro`, and `openhands` also depend on metadata
-or event files that can appear after indexing. These connectors report
+`antigravity`, `factory`, `grok`, `kimi`, `kiro`, and `openhands` also depend on
+metadata or event files that can appear after indexing. These connectors report
 `supports_source_boundaries() == false` and use the streaming fallback without
 consulting incomplete resume receipts. All 30 store-based
 connectors resolve remote mirror containers via `ScanRoot::mirrored_store`
@@ -350,7 +350,8 @@ in the context's data directory. Excluded state files are neither discovered
 nor read and do not affect incremental freshness. Overlapping roots retain the
 most specific source's provenance and workspace mappings, including directory
 aliases. Qualified agent-subtree mirrors cannot borrow state metadata from
-outside the copied scope.
+outside the copied scope. Metadata-file events skip nested symlinked transcripts
+and agent directories, matching ordinary directory scans.
 
 Kiro's supported v2 JSONL store follows `KIRO_HOME/sessions/cli`, including
 renamed profile copies, their session directories and exact transcript files.
@@ -446,6 +447,18 @@ Selected event I/O failures discard the incomplete conversation; healthy
 conversations continue streaming before the scan reports the original error.
 Callback errors stop immediately. Excluding an event or reconstruction metadata
 skips the entire conversation in both discovery and scanning.
+
+Grok accepts exact `updates.jsonl`, `chat_history.jsonl`, and `summary.json`
+events for one session, and group `.cwd` events for that group's immediate
+sessions. Deletion events refresh the surviving history. Discovery and parsing
+use the same admitted file set; excluded fallback transcripts and metadata are
+never reopened by the parser. Incremental scans consider existing admitted
+files only, so absent optional files do not cause repeated unchanged scans.
+Qualified mirrors keep workspace metadata inside their copied scope. Selected
+transcript I/O failures discard the incomplete session, stream healthy
+sessions, then return the original error with a failure count. Callback errors
+stop immediately. Grok uses the conservative streaming boundary fallback
+because optional source files can appear after indexing.
 
 ### Feature flags
 

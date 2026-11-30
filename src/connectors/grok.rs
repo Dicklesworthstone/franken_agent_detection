@@ -52,13 +52,10 @@ use serde_json::{Map, Value};
 
 use super::flatten_content;
 use super::jsonl::JsonlLines;
-use super::scan::{
-    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
-    SourceScanHooks,
-};
+use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
 use super::utils::{
-    dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded,
-    read_capped, unwrap_skill_invocations,
+    env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded, read_capped,
+    unwrap_skill_invocations,
 };
 use super::{Connector, file_modified_since, franken_detection_for_connector, parse_timestamp};
 use crate::types::{
@@ -104,79 +101,94 @@ impl GrokConnector {
         path.join("updates.jsonl").is_file() || path.join("chat_history.jsonl").is_file()
     }
 
-    fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
+    fn source_roots(ctx: &ScanContext) -> Vec<GrokRoot> {
         let mut roots = if ctx.use_default_detection() {
-            // Mirror the explicit-root acceptance: a default-detection
-            // data_dir that itself resolves as Grok storage (a `$GROK_HOME`
-            // base with `sessions/`, the `sessions/` tree, or one session
-            // dir) scopes the scan to it, so fixture/mirror scans stay
-            // hermetic; otherwise probe the system base. `GROK_HOME` keeps
-            // precedence so CI redirection is unaffected.
-            let d = &ctx.data_dir;
-            let env_override = env_path_nonempty("GROK_HOME").is_some();
-            if !env_override && (d.join("sessions").is_dir() || Self::is_session_dir(d)) {
-                vec![ScanRoot::local(d.clone())]
+            let path = &ctx.data_dir;
+            let scoped = Self::file_event_scope(path).is_some()
+                || Self::is_session_dir(path)
+                || path.join("sessions").is_dir()
+                || path
+                    .file_name()
+                    .is_some_and(|name| name == "sessions" || name == ".grok");
+            if env_path_nonempty("GROK_HOME").is_none() && scoped {
+                vec![GrokRoot::local(path.clone())]
             } else {
-                vec![ScanRoot::local(Self::base_root())]
+                vec![GrokRoot::local(Self::base_root())]
             }
         } else {
             ctx.scan_roots
                 .iter()
-                .map(|scan_root| {
-                    scan_root
-                        .mirrored_store(&[".grok", "sessions"])
-                        .map_or_else(|| scan_root.clone(), |path| scan_root.with_path(path))
-                })
+                .filter_map(GrokRoot::from_scan_root)
                 .collect()
         };
-        roots.sort_by(|a, b| a.path.cmp(&b.path));
-        roots.dedup_by(|a, b| a.path == b.path);
+        roots.sort_by(|a, b| a.root.path.cmp(&b.root.path));
+        roots.dedup_by(|a, b| a.root.path == b.root.path);
         roots
     }
 
-    /// Resolve every session directory reachable from a scan target. The
-    /// target may be a session directory itself, a cwd group directory, the
-    /// `sessions/` root, or the `$GROK_HOME` base.
+    /// Recognize an exact native source event even after that file was removed.
+    /// A group .cwd event refreshes its immediate sessions; other events belong
+    /// to one session. Names of unrelated files never broaden the scan.
+    fn file_event_scope(path: &Path) -> Option<(&Path, bool)> {
+        if path.is_dir() {
+            return None;
+        }
+        match path.file_name()?.to_str()? {
+            "updates.jsonl" | "chat_history.jsonl" | "summary.json" => {
+                Some((path.parent()?, false))
+            }
+            ".cwd" => Some((path.parent()?, true)),
+            _ => None,
+        }
+    }
+
+    /// Resolve directories, exact transcript/metadata files, and deletion
+    /// events without leaving the supplied provider scope.
     fn session_dirs(scan_target: &Path) -> Vec<PathBuf> {
+        if let Some((directory, group_event)) = Self::file_event_scope(scan_target) {
+            if !group_event {
+                return Self::is_session_dir(directory)
+                    .then(|| directory.to_path_buf())
+                    .into_iter()
+                    .collect();
+            }
+            let mut sessions: Vec<_> = fs::read_dir(directory)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir() && Self::is_session_dir(path))
+                .collect();
+            sessions.sort();
+            return sessions;
+        }
         if Self::is_session_dir(scan_target) {
             return vec![scan_target.to_path_buf()];
         }
 
         let mut candidates: Vec<PathBuf> = Vec::new();
         let sessions_root = Self::sessions_root_of(scan_target);
-        let group_roots: Vec<PathBuf> = if sessions_root.is_dir() {
-            // scan target is $GROK_HOME
-            vec![sessions_root]
-        } else if scan_target
-            .file_name()
-            .is_some_and(|name| name == "sessions")
-            && scan_target.is_dir()
-        {
-            vec![scan_target.to_path_buf()]
+        let group_root = if sessions_root.is_dir() {
+            sessions_root
         } else if scan_target.is_dir() {
-            // Could be a cwd group directory containing session dirs directly.
-            vec![scan_target.to_path_buf()]
+            scan_target.to_path_buf()
         } else {
-            Vec::new()
+            return candidates;
         };
 
-        for root in group_roots {
-            for group in fs::read_dir(&root).into_iter().flatten().flatten() {
-                let group_path = group.path();
-                if !group_path.is_dir() {
-                    continue; // session_search.sqlite, prompt_history.jsonl, …
-                }
-                if Self::is_session_dir(&group_path) {
-                    // The "group" was itself a session dir (scan root was a
-                    // cwd group directory).
-                    candidates.push(group_path);
-                    continue;
-                }
-                for session in fs::read_dir(&group_path).into_iter().flatten().flatten() {
-                    let session_dir = session.path();
-                    if session_dir.is_dir() && Self::is_session_dir(&session_dir) {
-                        candidates.push(session_dir);
-                    }
+        for group in fs::read_dir(&group_root).into_iter().flatten().flatten() {
+            let group_path = group.path();
+            if !group_path.is_dir() {
+                continue;
+            }
+            if Self::is_session_dir(&group_path) {
+                candidates.push(group_path);
+                continue;
+            }
+            for session in fs::read_dir(&group_path).into_iter().flatten().flatten() {
+                let session_dir = session.path();
+                if session_dir.is_dir() && Self::is_session_dir(&session_dir) {
+                    candidates.push(session_dir);
                 }
             }
         }
@@ -185,34 +197,220 @@ impl GrokConnector {
         candidates.dedup();
         candidates
     }
+}
 
-    /// True when any of the session's readable transcript files is newer than
-    /// `since_ts`.
-    fn session_modified_since(session_dir: &Path, since_ts: Option<i64>) -> bool {
-        if since_ts.is_none() {
-            return true;
+fn source_identity(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// A qualified copy cannot borrow .cwd from outside its copied subtree.
+struct GrokRoot {
+    root: ScanRoot,
+    metadata_boundary: Option<PathBuf>,
+    original_group: Option<String>,
+}
+
+impl GrokRoot {
+    fn local(path: PathBuf) -> Self {
+        Self {
+            root: ScanRoot::local(path),
+            metadata_boundary: None,
+            original_group: None,
         }
-        file_modified_since(&session_dir.join("updates.jsonl"), since_ts)
-            || file_modified_since(&session_dir.join("chat_history.jsonl"), since_ts)
-            || file_modified_since(&session_dir.join("summary.json"), since_ts)
+    }
+
+    fn from_scan_root(root: &ScanRoot) -> Option<Self> {
+        if root.origin.is_remote()
+            && let Some(source) = root.mirrored_source_path.as_deref()
+        {
+            let path = root.mirrored_store(&[".grok", "sessions"])?;
+            let parts: Vec<_> = source
+                .split(['/', '\\'])
+                .filter(|part| !part.is_empty())
+                .collect();
+            let original_group = parts
+                .windows(2)
+                .position(|pair| pair == [".grok", "sessions"])
+                .and_then(|index| parts.get(index + 2))
+                .map(|group| (*group).to_string());
+            return Some(Self {
+                root: root.with_path(path.clone()),
+                metadata_boundary: Some(source_identity(&path)),
+                original_group,
+            });
+        }
+        Some(Self {
+            root: root.clone(),
+            metadata_boundary: None,
+            original_group: None,
+        })
     }
 }
 
-/// Decode a percent-encoded cwd group directory name back to a path.
-///
-/// Prefers a `.cwd` file inside the group directory (written by the CLI when
-/// the encoded name would exceed 255 bytes), then percent-decoding the name.
-fn decode_group_cwd(group_dir: &Path) -> Option<PathBuf> {
-    let cwd_file = group_dir.join(".cwd");
-    if cwd_file.is_file()
-        && let Ok(Some(content)) = read_capped(&cwd_file)
+/// Select allowed files once, before callbacks can change the source directory.
+/// Missing optional metadata stays absent until a later scan.
+struct SessionFiles {
+    updates: Option<PathBuf>,
+    history: Option<PathBuf>,
+    summary: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    original_group: Option<String>,
+}
+
+impl SessionFiles {
+    fn select(directory: &Path, root: &GrokRoot, excluded: &[PathBuf]) -> Option<Self> {
+        let updates = directory.join("updates.jsonl");
+        if path_is_excluded(directory, excluded) || path_is_excluded(&updates, excluded) {
+            return None;
+        }
+        let admitted = |path: PathBuf| {
+            (path.is_file() && !path_is_excluded(&path, excluded)).then_some(path)
+        };
+        let updates = admitted(updates);
+        let history = admitted(directory.join("chat_history.jsonl"));
+        if updates.is_none() && history.is_none() {
+            return None;
+        }
+        let cwd = directory.parent().and_then(|group| {
+            let path = group.join(".cwd");
+            if root
+                .metadata_boundary
+                .as_ref()
+                .is_some_and(|boundary| !source_identity(group).starts_with(boundary))
+            {
+                return None;
+            }
+            admitted(path)
+        });
+        Some(Self {
+            updates,
+            history,
+            summary: admitted(directory.join("summary.json")),
+            cwd,
+            original_group: root.original_group.clone(),
+        })
+    }
+
+    fn paths(&self) -> impl Iterator<Item = &Path> {
+        [
+            self.updates.as_deref(),
+            self.history.as_deref(),
+            self.summary.as_deref(),
+            self.cwd.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn modified_since(&self, since_ts: Option<i64>) -> bool {
+        since_ts.is_none() || self.paths().any(|path| file_modified_since(path, since_ts))
+    }
+
+    fn discovered(&self, root: &ScanRoot) -> Vec<DiscoveredSourceFile> {
+        [
+            (
+                self.updates.as_ref(),
+                DiscoveredSourceRole::PrimarySessionLog,
+                true,
+            ),
+            (
+                self.history.as_ref(),
+                DiscoveredSourceRole::PrimarySessionLog,
+                false,
+            ),
+            (
+                self.summary.as_ref(),
+                DiscoveredSourceRole::MetadataSidecar,
+                false,
+            ),
+            (
+                self.cwd.as_ref(),
+                DiscoveredSourceRole::MetadataSidecar,
+                false,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(path, role, required)| {
+            path.map(|path| {
+                DiscoveredSourceFile::new(AGENT_SLUG, root, path.clone(), role, required)
+                    .with_fs_metadata()
+            })
+        })
+        .collect()
+    }
+}
+
+struct SelectedSession {
+    root: ScanRoot,
+    directory: PathBuf,
+    files: SessionFiles,
+    priority: (usize, bool),
+    targeted: bool,
+}
+
+/// Choose the most specific owner before freshness filtering. A broad root
+/// cannot consume an exact watch event or replace its provenance and mappings.
+fn selected_sessions(ctx: &ScanContext) -> Result<Vec<SelectedSession>> {
+    let excluded = excluded_scan_paths_from_env()?;
+    let mut sessions: HashMap<PathBuf, SelectedSession> = HashMap::new();
+    for root in GrokConnector::source_roots(ctx) {
+        if path_is_excluded(&root.root.path, &excluded) {
+            continue;
+        }
+        let event = GrokConnector::file_event_scope(&root.root.path);
+        let scope = event.map_or(root.root.path.as_path(), |(scope, _)| scope);
+        let priority = (source_identity(scope).components().count(), event.is_some());
+        for directory in GrokConnector::session_dirs(&root.root.path) {
+            let Some(files) = SessionFiles::select(&directory, &root, &excluded) else {
+                continue;
+            };
+            let key = source_identity(&directory);
+            let selected = SelectedSession {
+                root: root.root.clone(),
+                directory,
+                files,
+                priority,
+                targeted: event.is_some(),
+            };
+            match sessions.entry(key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(selected);
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let targeted = entry.get().targeted || selected.targeted;
+                    if selected.priority > entry.get().priority {
+                        entry.insert(selected);
+                    }
+                    entry.get_mut().targeted = targeted;
+                }
+            }
+        }
+    }
+    let mut sessions: Vec<_> = sessions
+        .into_values()
+        .filter(|session| session.targeted || session.files.modified_since(ctx.since_ts))
+        .collect();
+    sessions.sort_by(|a, b| a.directory.cmp(&b.directory));
+    Ok(sessions)
+}
+
+/// Decode a percent-encoded cwd group, consulting only an admitted .cwd file.
+fn decode_group_cwd(group_dir: &Path, files: &SessionFiles) -> Option<PathBuf> {
+    if let Some(path) = files.cwd.as_deref()
+        && let Ok(Some(content)) = read_capped(path)
     {
         let trimmed = content.trim();
         if !trimmed.is_empty() {
             return Some(PathBuf::from(trimmed));
         }
     }
-    let name = group_dir.file_name()?.to_str()?;
+    // A directory alias must not replace the provider's encoded group name
+    // with the alias basename. Qualified mirrors keep their original identity.
+    let group_identity = source_identity(group_dir);
+    let name = files
+        .original_group
+        .as_deref()
+        .or_else(|| group_identity.file_name()?.to_str())?;
     let decoded = percent_decode(name)?;
     if decoded.is_empty() {
         return None;
@@ -675,8 +873,19 @@ fn parse_chat_history_fallback(
     Ok(messages)
 }
 
+#[cfg(test)]
 fn parse_session(session_dir: &Path) -> Result<Option<NormalizedConversation>> {
-    parse_session_with_readers(session_dir, &mut |path| {
+    let root = GrokRoot::local(session_dir.to_path_buf());
+    let Some(files) = SessionFiles::select(session_dir, &root, &[]) else {
+        return Ok(None);
+    };
+    parse_session_with_readers(session_dir, &files, &mut |path| {
+        fs::File::open(path).map(BufReader::new)
+    })
+}
+
+fn parse_selected_session(session: &SelectedSession) -> Result<Option<NormalizedConversation>> {
+    parse_session_with_readers(&session.directory, &session.files, &mut |path| {
         fs::File::open(path).map(BufReader::new)
     })
 }
@@ -684,14 +893,13 @@ fn parse_session(session_dir: &Path) -> Result<Option<NormalizedConversation>> {
 #[allow(clippy::too_many_lines)]
 fn parse_session_with_readers<R: BufRead>(
     session_dir: &Path,
+    files: &SessionFiles,
     open_reader: &mut impl FnMut(&Path) -> std::io::Result<R>,
 ) -> Result<Option<NormalizedConversation>> {
-    let updates_path = session_dir.join("updates.jsonl");
-    let chat_history_path = session_dir.join("chat_history.jsonl");
-
-    let summary: Option<Value> = read_capped(&session_dir.join("summary.json"))
-        .ok()
-        .flatten()
+    let summary: Option<Value> = files
+        .summary
+        .as_deref()
+        .and_then(|path| read_capped(path).ok().flatten())
         .and_then(|content| serde_json::from_str(content.trim_start_matches('\u{feff}')).ok());
 
     let external_id = summary
@@ -711,7 +919,7 @@ fn parse_session_with_readers<R: BufRead>(
         .and_then(|s| s.pointer("/info/cwd"))
         .and_then(Value::as_str)
         .map(PathBuf::from)
-        .or_else(|| session_dir.parent().and_then(decode_group_cwd));
+        .or_else(|| session_dir.parent().and_then(|group| decode_group_cwd(group, files)));
 
     let model_name = summary
         .as_ref()
@@ -719,23 +927,26 @@ fn parse_session_with_readers<R: BufRead>(
         .and_then(Value::as_str)
         .map(String::from);
 
-    let (mut messages, mut started_at, mut ended_at) = if updates_path.is_file() {
-        let reader = open_reader(&updates_path)
-            .with_context(|| format!("open Grok updates {}", updates_path.display()))?;
-        parse_updates(&updates_path, model_name.as_deref(), reader)?
+    let (mut messages, mut started_at, mut ended_at) =
+        if let Some(path) = files.updates.as_deref() {
+            let reader = open_reader(path)
+                .with_context(|| format!("open Grok updates {}", path.display()))?;
+            parse_updates(path, model_name.as_deref(), reader)?
+        } else {
+            (Vec::new(), None, None)
+        };
+    let source_path = if messages.is_empty()
+        && let Some(path) = files.history.as_deref()
+    {
+        let reader = open_reader(path)
+            .with_context(|| format!("open Grok chat history {}", path.display()))?;
+        messages = parse_chat_history_fallback(path, reader)?;
+        path.to_path_buf()
     } else {
-        (Vec::new(), None, None)
-    };
-    let source_path = if messages.is_empty() && chat_history_path.is_file() {
-        let reader = open_reader(&chat_history_path)
-            .with_context(|| format!("open Grok chat history {}", chat_history_path.display()))?;
-        messages = parse_chat_history_fallback(&chat_history_path, reader)?;
-        // The normalized messages came from the fallback history, so preserve
-        // that exact provenance even when an update stream exists but contains
-        // only non-message telemetry (for example a failed model turn).
-        chat_history_path
-    } else {
-        updates_path
+        files
+            .updates
+            .clone()
+            .unwrap_or_else(|| session_dir.join("updates.jsonl"))
     };
     if messages.is_empty() {
         // An un-run or content-less session; nothing to index.
@@ -807,214 +1018,56 @@ fn scan_grok_with_callback(
     ctx: &ScanContext,
     on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
 ) -> Result<()> {
-    scan_grok_with_hooks(ctx, &mut SourceScanHooks::default(), on_conversation)
+    scan_grok_with_parser(ctx, on_conversation, &mut parse_selected_session)
 }
 
-fn scan_grok_with_hooks(
-    ctx: &ScanContext,
-    hooks: &mut SourceScanHooks<'_>,
-    on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
-) -> Result<()> {
-    scan_grok_with_parser(ctx, hooks, on_conversation, &mut parse_session)
-}
-
-#[allow(clippy::too_many_lines)]
 fn scan_grok_with_parser(
     ctx: &ScanContext,
-    hooks: &mut SourceScanHooks<'_>,
     on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
-    parse: &mut impl FnMut(&Path) -> Result<Option<NormalizedConversation>>,
+    parse: &mut impl FnMut(&SelectedSession) -> Result<Option<NormalizedConversation>>,
 ) -> Result<()> {
-    let excluded_paths = excluded_scan_paths_from_env()?;
-    let roots = GrokConnector::source_roots(ctx);
-    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-
-    for root in roots {
-        if !root.path.exists() {
-            continue;
-        }
-        for session_dir in GrokConnector::session_dirs(&root.path) {
-            if !seen.insert(dedupe_path_key(&session_dir)) {
+    let mut failures = 0usize;
+    let mut first_error = None;
+    for session in selected_sessions(ctx)? {
+        ctx.tick();
+        let conversation = match parse(&session) {
+            Ok(conversation) => conversation,
+            Err(error) => {
+                tracing::warn!(
+                    path = %session.directory.display(),
+                    error = %format_args!("{error:#}"),
+                    "grok: skipping unreadable session"
+                );
+                failures += 1;
+                first_error.get_or_insert(error);
                 continue;
             }
-            let updates = session_dir.join("updates.jsonl");
-            let chat_history = session_dir.join("chat_history.jsonl");
-            if path_is_excluded(&session_dir, &excluded_paths)
-                || (updates.is_file() && path_is_excluded(&updates, &excluded_paths))
-                || (!updates.is_file()
-                    && chat_history.is_file()
-                    && path_is_excluded(&chat_history, &excluded_paths))
-            {
-                continue;
-            }
-            if !GrokConnector::session_modified_since(&session_dir, ctx.since_ts) {
-                continue;
-            }
-            // Pre-parse identity for the session's file set, mirrored from
-            // discover_sources() (FAD#22). The authoritative updates.jsonl is
-            // the completion's primary; chat_history.jsonl (fallback read
-            // path) and summary.json ride as sidecar fingerprints because
-            // parse_session() consults them. A session dir with NEITHER
-            // stream present has no trustworthy boundary and never completes.
-            let summary = session_dir.join("summary.json");
-            let primary = if updates.is_file() {
-                Some((updates, true))
-            } else if chat_history.is_file() {
-                Some((chat_history.clone(), false))
-            } else {
-                None
-            }
-            .map(|(path, required)| {
-                DiscoveredSourceFile::new(
-                    AGENT_SLUG,
-                    &root,
-                    path,
-                    DiscoveredSourceRole::PrimarySessionLog,
-                    required,
-                )
-                .with_fs_metadata()
-            });
-            let mut sidecars: Vec<DiscoveredSourceFile> = Vec::new();
-            if let Some(primary) = primary.as_ref() {
-                if chat_history.is_file() && primary.source_path != chat_history {
-                    sidecars.push(
-                        DiscoveredSourceFile::new(
-                            AGENT_SLUG,
-                            &root,
-                            chat_history.clone(),
-                            DiscoveredSourceRole::PrimarySessionLog,
-                            false,
-                        )
-                        .with_fs_metadata(),
-                    );
-                }
-                if summary.is_file() {
-                    sidecars.push(
-                        DiscoveredSourceFile::new(
-                            AGENT_SLUG,
-                            &root,
-                            summary,
-                            DiscoveredSourceRole::MetadataSidecar,
-                            false,
-                        )
-                        .with_fs_metadata(),
-                    );
-                }
-                if !hooks.should_scan(primary) {
-                    continue;
-                }
-            }
-            ctx.tick();
-            let conversation = match parse(&session_dir) {
-                Ok(conversation) => conversation,
-                Err(error) => {
-                    tracing::warn!(
-                        path = %session_dir.display(),
-                        error = %format_args!("{error:#}"),
-                        "grok: skipping unreadable session"
-                    );
-                    continue;
-                }
-            };
-            if let Some(mut conversation) = conversation {
-                root.apply_workspace_rewrite(&mut conversation);
-                on_conversation(conversation)
-                    .with_context(|| format!("emit grok conversation {}", session_dir.display()))?;
-                if let Some(primary) = primary {
-                    let changed = primary.fs_metadata_changed()
-                        || sidecars
-                            .iter()
-                            .any(DiscoveredSourceFile::fs_metadata_changed);
-                    if !changed {
-                        hooks.complete(&SourceCompletion {
-                            source: primary,
-                            required_sidecars: sidecars,
-                            conversations_emitted: 1,
-                        })?;
-                    }
-                }
-            }
+        };
+        if let Some(mut conversation) = conversation {
+            session.root.apply_workspace_rewrite(&mut conversation);
+            on_conversation(conversation).with_context(|| {
+                format!("emit grok conversation {}", session.directory.display())
+            })?;
         }
     }
-
+    if let Some(error) = first_error {
+        let message = format!("grok: {failures} selected session(s) could not be read");
+        return Err(error.context(message));
+    }
     Ok(())
 }
 
 fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
-    let excluded_paths = excluded_scan_paths_from_env()?;
-    let roots = GrokConnector::source_roots(ctx);
-    let mut out = Vec::new();
-    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-
-    for root in roots {
-        if !root.path.exists() {
-            continue;
-        }
-        for session_dir in GrokConnector::session_dirs(&root.path) {
-            if path_is_excluded(&session_dir, &excluded_paths) {
-                continue;
-            }
-            if !GrokConnector::session_modified_since(&session_dir, ctx.since_ts) {
-                continue;
-            }
-
-            // The authoritative update stream we parse.
-            let updates = session_dir.join("updates.jsonl");
-            if updates.is_file()
-                && !path_is_excluded(&updates, &excluded_paths)
-                && seen.insert(dedupe_path_key(&updates))
-            {
-                out.push(
-                    DiscoveredSourceFile::new(
-                        AGENT_SLUG,
-                        &root,
-                        updates,
-                        DiscoveredSourceRole::PrimarySessionLog,
-                        true,
-                    )
-                    .with_fs_metadata(),
-                );
-            }
-
-            // The raw model-facing history (fallback read path).
-            let chat_history = session_dir.join("chat_history.jsonl");
-            if chat_history.is_file()
-                && !path_is_excluded(&chat_history, &excluded_paths)
-                && seen.insert(dedupe_path_key(&chat_history))
-            {
-                out.push(
-                    DiscoveredSourceFile::new(
-                        AGENT_SLUG,
-                        &root,
-                        chat_history,
-                        DiscoveredSourceRole::PrimarySessionLog,
-                        false,
-                    )
-                    .with_fs_metadata(),
-                );
-            }
-
-            // Session metadata sidecar.
-            let summary = session_dir.join("summary.json");
-            if summary.is_file()
-                && !path_is_excluded(&summary, &excluded_paths)
-                && seen.insert(dedupe_path_key(&summary))
-            {
-                out.push(
-                    DiscoveredSourceFile::new(
-                        AGENT_SLUG,
-                        &root,
-                        summary,
-                        DiscoveredSourceRole::MetadataSidecar,
-                        false,
-                    )
-                    .with_fs_metadata(),
-                );
+    let mut sources = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for session in selected_sessions(ctx)? {
+        for source in session.files.discovered(&session.root) {
+            if seen.insert(source_identity(&source.source_path)) {
+                sources.push(source);
             }
         }
     }
-
-    Ok(out)
+    Ok(sources)
 }
 
 impl Connector for GrokConnector {
@@ -1047,17 +1100,11 @@ impl Connector for GrokConnector {
         scan_grok_with_callback(ctx, on_conversation)
     }
 
+    // A summary, fallback history or group .cwd may appear after indexing.
+    // Existing receipts cannot fingerprint an absent file, so use the trait's
+    // streaming fallback without accepting incomplete source receipts.
     fn supports_source_boundaries(&self) -> bool {
-        true
-    }
-
-    fn scan_with_source_boundaries(
-        &self,
-        ctx: &ScanContext,
-        hooks: &mut SourceScanHooks<'_>,
-        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
-    ) -> Result<()> {
-        scan_grok_with_hooks(ctx, hooks, on_conversation)
+        false
     }
 }
 
@@ -1065,6 +1112,7 @@ impl Connector for GrokConnector {
 mod tests {
     use super::*;
     use crate::connectors::assert_discovery_covers_scan_sources;
+    use crate::connectors::scan::{SourceCompletion, SourceScanHooks};
     use serde_json::json;
     use std::io::{self, Cursor, Read};
     use tempfile::TempDir;
@@ -1146,7 +1194,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_utf8_records_preserve_later_history_and_complete_only_after_delivery() {
+    fn invalid_utf8_records_preserve_later_history_without_incomplete_receipts() {
         for fallback in [false, true] {
             let tmp = TempDir::new().unwrap();
             let session_dir = write_session(tmp.path(), &[]);
@@ -1198,17 +1246,8 @@ mod tests {
                     .collect::<Vec<_>>(),
                 ["before", "after"]
             );
-            assert_eq!(completions.len(), 1);
-            assert_eq!(completions[0].conversations_emitted, 1);
-            assert!(discovered.contains(&completions[0].source));
-            if fallback {
-                assert!(
-                    completions[0]
-                        .required_sidecars
-                        .iter()
-                        .any(|source| source.source_path == path)
-                );
-            }
+            assert!(completions.is_empty());
+            assert!(discovered.iter().any(|source| source.source_path == path));
             assert_eq!(fs::read(path).unwrap(), bytes);
         }
     }
@@ -1292,9 +1331,10 @@ mod tests {
                 None,
             );
             let mut opened = Vec::new();
-            let mut parse = |session_dir: &Path| {
+            let mut parse = |session: &SelectedSession| {
                 parse_session_with_readers(
-                    session_dir,
+                    &session.directory,
+                    &session.files,
                     &mut |path| -> io::Result<Box<dyn BufRead>> {
                         opened.push(path.to_path_buf());
                         if path == failed_path {
@@ -1309,28 +1349,22 @@ mod tests {
                 )
             };
             let mut delivered = Vec::new();
-            let mut completed = Vec::new();
-            let mut on_complete = |completion: &SourceCompletion| {
-                completed.push(completion.source.source_path.clone());
-                Ok(())
-            };
-            let mut hooks = SourceScanHooks {
-                on_source_complete: Some(&mut on_complete),
-                ..SourceScanHooks::default()
-            };
-            scan_grok_with_parser(
+            let error = scan_grok_with_parser(
                 &ctx,
-                &mut hooks,
                 &mut |conversation| {
                     delivered.push(conversation.source_path);
                     Ok(())
                 },
                 &mut parse,
             )
-            .unwrap();
+            .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::Other
+            );
+            assert!(error.to_string().contains("1 selected session"));
             let healthy_path = healthy_session.join("updates.jsonl");
             assert_eq!(delivered.as_slice(), std::slice::from_ref(&healthy_path));
-            assert_eq!(completed, [healthy_path]);
             assert!(opened.contains(&failed_path));
             if !fallback {
                 assert!(!opened.contains(&failed_session.join("chat_history.jsonl")));

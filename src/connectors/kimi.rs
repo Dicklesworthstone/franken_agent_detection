@@ -201,19 +201,26 @@ impl KimiConnector {
         let Some(session) = path.parent() else {
             return Vec::new();
         };
+        // Match normal WalkDir traversal: an explicitly selected session
+        // alias is usable, but nested symlink files/directories are not followed.
+        let is_regular_file = |path: &Path| {
+            fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+        };
         let mut out = Vec::new();
         let legacy = session.join("wire.jsonl");
-        if legacy.is_file() {
+        if is_regular_file(&legacy) {
             out.push(legacy);
         }
-        for agent in fs::read_dir(session.join("agents"))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let wire = agent.path().join("wire.jsonl");
-            if wire.is_file() {
-                out.push(wire);
+        let agents = session.join("agents");
+        if fs::symlink_metadata(&agents).is_ok_and(|metadata| metadata.is_dir()) {
+            for agent in fs::read_dir(agents).into_iter().flatten().flatten() {
+                if !agent.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+                    continue;
+                }
+                let wire = agent.path().join("wire.jsonl");
+                if is_regular_file(&wire) {
+                    out.push(wire);
+                }
             }
         }
         let state_identity = source_identity(path);

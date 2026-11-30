@@ -78,6 +78,15 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Grok: select complete source sets for file events and incremental scans.**
+  Exact transcript, summary and group workspace events, including deletion,
+  refresh only their owning sessions. Discovery and parsing share exclusions
+  for fallback history and metadata, while absent optional files no longer
+  force unchanged sessions to reparse. Canonical ownership and copied-scope
+  workspace metadata preserve remote provenance. Failed selected transcript
+  reads are reported after healthy streaming, with immediate callback-error
+  precedence. Grok uses the conservative streaming boundary fallback.
+
 - **Kiro: refresh session metadata and enforce its exclusions.** Exact JSON
   metadata events, including deletion, select only their matching transcript.
   Metadata-only changes participate in discovery and incremental scans;
@@ -93,6 +102,8 @@ window is since `v0.4.1` (2026-11-21).
   transcript roots stay narrow, and explicit roots do not import the context's
   unrelated data directory. Canonical source ownership preserves provenance and
   workspace mappings; qualified mirror metadata remains inside copied scope.
+  Metadata events skip nested symlinked transcripts and agent directories just
+  as ordinary directory scans do.
   Kimi uses the conservative streaming boundary fallback because existing
   receipts cannot represent state files created after indexing.
 

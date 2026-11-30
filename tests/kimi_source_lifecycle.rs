@@ -565,3 +565,74 @@ fn deep_alias_of_a_broad_store_cannot_take_the_exact_event_ownership() {
         source.scan_root == state && source.origin == exact.origin
     }));
 }
+
+#[cfg(unix)]
+#[test]
+fn state_events_skip_the_nested_links_ignored_by_normal_session_scans() {
+    let temp = tempfile::tempdir().unwrap();
+    let connector = KimiConnector::new();
+    for kind in [
+        "legacy-wire",
+        "agent-wire",
+        "agent-directory",
+        "agents-directory",
+    ] {
+        let fixture = temp.path().join(kind);
+        let store = fixture.join(".kimi-code/sessions");
+        let healthy = if kind == "legacy-wire" {
+            modern(&store, "selected", "healthy")
+        } else {
+            legacy(&store, "selected")
+        };
+        let session = store.join("selected");
+        let state = session.join("state.json");
+        write_state(&state, "Selected session", OLD);
+        let outside = fixture.join("outside/sessions");
+        match kind {
+            "legacy-wire" => {
+                let wire = legacy(&outside, "outside");
+                std::os::unix::fs::symlink(wire, session.join("wire.jsonl")).unwrap();
+            }
+            "agent-wire" => {
+                let wire = modern(&outside, "outside", "main");
+                let agent = session.join("agents/linked");
+                fs::create_dir_all(&agent).unwrap();
+                std::os::unix::fs::symlink(wire, agent.join("wire.jsonl")).unwrap();
+            }
+            "agent-directory" => {
+                let wire = modern(&outside, "outside", "main");
+                fs::create_dir_all(session.join("agents")).unwrap();
+                std::os::unix::fs::symlink(
+                    wire.parent().unwrap(),
+                    session.join("agents/linked"),
+                )
+                .unwrap();
+            }
+            "agents-directory" => {
+                let wire = modern(&outside, "outside", "main");
+                std::os::unix::fs::symlink(
+                    wire.parent().unwrap().parent().unwrap(),
+                    session.join("agents"),
+                )
+                .unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        let ordinary = connector.scan(&context(&session, None)).unwrap();
+        assert_eq!(ordinary.len(), 1, "{kind}");
+        assert_eq!(ordinary[0].source_path, healthy);
+        let event_ctx = context(&state, None);
+        let replay = connector.scan(&event_ctx).unwrap();
+        assert_eq!(
+            serde_json::to_value(&replay).unwrap(),
+            serde_json::to_value(&ordinary).unwrap(),
+            "{kind}"
+        );
+        let sources = connector.discover_source_files(&event_ctx).unwrap();
+        assert_eq!(sources.len(), 2, "{kind}");
+        assert!(sources.iter().all(|source| {
+            source.source_path == healthy || source.source_path == state
+        }));
+    }
+}
