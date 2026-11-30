@@ -89,6 +89,15 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Codebuff / Freebuff: honor metadata events and exclusions.** Select each
+  transcript with its admitted optional run state before parsing. Excluded
+  state cannot supply workspace/context estimates or trigger freshness.
+  Exact state creation, update and deletion events refresh only their owning
+  chat; native project/chat subtrees and aliased overlapping roots retain
+  scope, identity and provenance. Use the streaming boundary fallback so
+  newly created state cannot be hidden by a transcript-only receipt, while
+  preserving deferred transcript errors and immediate callback cancellation.
+
 - **Codex: keep healthy histories moving after rollout read failures.** Source
   open, admission, decoding and snapshot errors no longer prevent later healthy
   sessions from reaching streaming consumers. Failed sources remain private and

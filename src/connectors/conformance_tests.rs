@@ -758,6 +758,7 @@ mod conformance {
                 let cross_source_connectors: &[&str] = &[
                     "antigravity",
                     "cline",
+                    "codebuff",
                     "copilot",
                     "crush",
                     "cursor",
@@ -1330,6 +1331,7 @@ mod conformance {
                 let cross_source_connectors: &[&str] = &[
                     "antigravity",
                     "cline",
+                    "codebuff",
                     "copilot",
                     "crush",
                     "cursor",

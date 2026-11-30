@@ -289,7 +289,7 @@ source hooks or parsing. All 34 connectors support streaming callback scans
 reconstruction sources expose per-source lifecycle boundary hooks (`supports_source_boundaries() == true` via
 `scan_with_source_boundaries()`). The cross-source connectors `cline`, `copilot`,
 `cursor`, `opencode`, and `qwen` correlate or deduplicate across files/DBs.
-`antigravity`, `crush`, `factory`, `grok`, `hermes`, `kimi`, `kiro`, and `openhands`
+`antigravity`, `codebuff`, `crush`, `factory`, `grok`, `hermes`, `kimi`, `kiro`, and `openhands`
 also depend on metadata, WAL, or event files that can appear after indexing. These connectors report
 `supports_source_boundaries() == false` and use the streaming fallback without
 consulting incomplete resume receipts. OpenClaw also uses this fallback when
@@ -355,6 +355,17 @@ blocks. Aider and Grok Bot also extract structured `NormalizedInvocation`
 entries (such as Aider `#### /run` / `#### /git` / `#### /test` commands and
 Grok Bot `tool_calls` / `tool_use` / `function_call` blocks) alongside
 per-message model and `cass.tool_call_count` metadata.
+
+Codebuff / Freebuff selects each `chat-messages.json` together with its admitted
+optional `run-state.json`. Metadata-only changes refresh the complete chat;
+exact state creation, update and deletion events remain scoped to that chat.
+Native project, chats and individual chat directories are valid selections.
+Overlapping and aliased roots share a physical chat identity and keep the most
+specific event's provenance and workspace mappings. Excluded state is neither
+read nor used as a freshness signal, so it cannot supply workspace or context
+token estimates. State created after source selection is picked up by the next
+scan. This connector uses the streaming boundary fallback because a
+transcript-only receipt cannot certify optional metadata that appears later.
 
 Continue reads IDE and CLI snapshots from
 `~/.continue/sessions/<sessionId>.json`, or `CONTINUE_GLOBAL_DIR/sessions`.

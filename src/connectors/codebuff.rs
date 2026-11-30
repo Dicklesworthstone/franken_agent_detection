@@ -14,7 +14,6 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use walkdir::WalkDir;
 
-use super::scan::{SourceCompletion, SourceScanHooks};
 use super::utils::{
     env_var_nonempty, excluded_scan_paths_from_env, path_is_excluded, read_capped,
     unwrap_skill_invocations,
@@ -34,6 +33,12 @@ const RUN_STATE: &str = "run-state.json";
 #[derive(Default)]
 pub struct CodebuffConnector;
 
+struct SelectedSource {
+    root: ScanRoot,
+    transcript: DiscoveredSourceFile,
+    state: Option<DiscoveredSourceFile>,
+}
+
 impl CodebuffConnector {
     #[must_use]
     pub const fn new() -> Self {
@@ -41,19 +46,116 @@ impl CodebuffConnector {
     }
 
     fn roots(ctx: &ScanContext) -> Vec<ScanRoot> {
-        if !ctx.use_default_detection() {
-            return ctx.scan_roots.clone();
-        }
-        env_var_nonempty("CASS_CODEBUFF_DATA_ROOT")
-            .map(|raw| crate::expand_leading_tilde(&raw, dirs::home_dir().as_deref()))
-            .or_else(|| crate::codebuff_env_config_dir().map(|dir| dir.join("projects")))
-            .or_else(|| dirs::home_dir().map(|home| home.join(".config/manicode/projects")))
-            .into_iter()
-            .map(ScanRoot::local)
-            .collect()
+        let mut roots = if ctx.use_default_detection() {
+            env_var_nonempty("CASS_CODEBUFF_DATA_ROOT")
+                .map(|raw| crate::expand_leading_tilde(&raw, dirs::home_dir().as_deref()))
+                .or_else(|| crate::codebuff_env_config_dir().map(|dir| dir.join("projects")))
+                .or_else(|| dirs::home_dir().map(|home| home.join(".config/manicode/projects")))
+                .into_iter()
+                .map(ScanRoot::local)
+                .collect()
+        } else {
+            ctx.scan_roots.clone()
+        };
+        // An exact state event is change evidence even after deletion. Choose
+        // it before a broad root can consume the same transcript as unchanged.
+        // Canonical parent depth also keeps a shorter directory alias specific.
+        roots.sort_by_key(|root| {
+            let resolved = root.path.canonicalize().ok().or_else(|| {
+                Some(
+                    root.path
+                        .parent()?
+                        .canonicalize()
+                        .ok()?
+                        .join(root.path.file_name()?),
+                )
+            });
+            std::cmp::Reverse((
+                Self::is_state_event(&root.path),
+                Self::transcript_event(&root.path).is_some(),
+                resolved
+                    .as_deref()
+                    .unwrap_or(&root.path)
+                    .components()
+                    .count(),
+            ))
+        });
+        roots
     }
 
-    fn discover(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
+    fn is_state_event(path: &Path) -> bool {
+        !path.is_dir() && path.file_name().is_some_and(|name| name == RUN_STATE)
+    }
+
+    fn transcript_event(path: &Path) -> Option<PathBuf> {
+        if path.is_dir() {
+            return None;
+        }
+        match path.file_name()?.to_str()? {
+            MESSAGES => Some(path.to_path_buf()),
+            RUN_STATE => Some(path.with_file_name(MESSAGES)),
+            _ => None,
+        }
+    }
+
+    fn native_subtree_depth(path: &Path) -> Option<usize> {
+        let canonical = path.canonicalize().ok()?;
+        if session_key(&canonical.join(MESSAGES)).is_some() {
+            Some(1)
+        } else if canonical.file_name().is_some_and(|name| name == "chats")
+            && canonical.parent()?.parent()?.file_name()? == "projects"
+        {
+            Some(2)
+        } else if canonical.parent()?.file_name()? == "projects" {
+            Some(3)
+        } else {
+            None
+        }
+    }
+
+    fn transcript_paths(root: &ScanRoot, excluded_paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        if let Some(path) = Self::transcript_event(&root.path) {
+            return Ok(path.is_file().then_some(path).into_iter().collect());
+        }
+        if root.path.is_file() {
+            return Ok(Vec::new());
+        }
+        // A qualified transport container must resolve its selected store;
+        // rejection must not fall through to another local-looking child.
+        let (directory, depth) = if root.origin.is_remote() && root.mirrored_source_path.is_some() {
+            let Some(projects) = root.mirrored_store(&[".config", "manicode", "projects"]) else {
+                return Ok(Vec::new());
+            };
+            (projects, 4)
+        } else if root.path.file_name().is_some_and(|name| name == "projects") {
+            (root.path.clone(), 4)
+        } else if root.path.join("projects").is_dir() {
+            (root.path.join("projects"), 4)
+        } else if let Some(depth) = Self::native_subtree_depth(&root.path) {
+            (root.path.clone(), depth)
+        } else {
+            (root.path.join(".config/manicode/projects"), 4)
+        };
+        if !directory.is_dir() || path_is_excluded(&directory, excluded_paths) {
+            return Ok(Vec::new());
+        }
+        let mut paths = Vec::new();
+        for entry in WalkDir::new(directory)
+            .min_depth(depth)
+            .max_depth(depth)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|entry| !path_is_excluded(entry.path(), excluded_paths))
+        {
+            let entry = entry.context("cannot enumerate Codebuff / Freebuff history")?;
+            if entry.file_type().is_file() && entry.file_name() == MESSAGES {
+                paths.push(entry.into_path());
+            }
+        }
+        Ok(paths)
+    }
+
+    fn sources(ctx: &ScanContext) -> Result<Vec<SelectedSource>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut sources = Vec::new();
         let mut seen = HashSet::new();
@@ -61,53 +163,30 @@ impl CodebuffConnector {
             if path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
-            // Only the shared projects tree or an explicitly named transcript
-            // is eligible. Do not walk arbitrary sibling-product directories.
-            let candidates = if root.path.is_file() {
-                vec![root.path.clone()]
-            } else {
-                let projects = if let Some(mirrored) =
-                    root.mirrored_store(&[".config", "manicode", "projects"])
-                {
-                    mirrored
-                } else if root.path.file_name().is_some_and(|name| name == "projects") {
-                    root.path.clone()
-                } else if root.path.join("projects").is_dir() {
-                    root.path.join("projects")
-                } else {
-                    root.path.join(".config/manicode/projects")
-                };
-                if !projects.exists() || path_is_excluded(&projects, &excluded_paths) {
-                    continue;
-                }
-                let mut candidates = Vec::new();
-                for entry in WalkDir::new(projects).min_depth(4).max_depth(4) {
-                    let entry = entry.context("cannot enumerate Codebuff / Freebuff history")?;
-                    if entry.file_type().is_file() {
-                        candidates.push(entry.into_path());
-                    }
-                }
-                candidates
-            };
-            for path in candidates {
+            for path in Self::transcript_paths(&root, &excluded_paths)? {
                 if path_is_excluded(&path, &excluded_paths) {
                     continue;
                 }
                 let Some(key) = session_key(&path) else {
                     continue;
                 };
-                if !seen.insert((root.origin.source_id.clone(), key)) {
+                if !seen.insert(key) {
                     continue;
                 }
                 let state_path = path.with_file_name(RUN_STATE);
-                let changed = file_modified_since(&path, ctx.since_ts)
-                    || (state_path.is_file()
-                        && file_modified_since(&state_path, since_ts_opt(ctx.since_ts)));
+                let state_path = (state_path.is_file()
+                    && !path_is_excluded(&state_path, &excluded_paths))
+                .then_some(state_path);
+                let changed = Self::is_state_event(&root.path)
+                    || file_modified_since(&path, ctx.since_ts)
+                    || state_path
+                        .as_deref()
+                        .is_some_and(|path| file_modified_since(path, ctx.since_ts));
                 if !changed {
                     continue;
                 }
-                sources.push(
-                    DiscoveredSourceFile::new(
+                sources.push(SelectedSource {
+                    transcript: DiscoveredSourceFile::new(
                         SLUG,
                         &root,
                         path,
@@ -115,28 +194,30 @@ impl CodebuffConnector {
                         true,
                     )
                     .with_fs_metadata(),
-                );
-                if state_path.is_file() && !path_is_excluded(&state_path, &excluded_paths) {
-                    sources.push(
+                    state: state_path.map(|path| {
                         DiscoveredSourceFile::new(
                             SLUG,
                             &root,
-                            state_path,
+                            path,
                             DiscoveredSourceRole::MetadataSidecar,
                             false,
                         )
-                        .with_fs_metadata(),
-                    );
-                }
+                        .with_fs_metadata()
+                    }),
+                    root: root.clone(),
+                });
             }
         }
-        sources.sort_by(|a, b| a.source_path.cmp(&b.source_path));
+        sources.sort_by(|a, b| a.transcript.source_path.cmp(&b.transcript.source_path));
         Ok(sources)
     }
-}
 
-const fn since_ts_opt(since_ts: Option<i64>) -> Option<i64> {
-    since_ts
+    fn discover(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
+        Ok(Self::sources(ctx)?
+            .into_iter()
+            .flat_map(|source| std::iter::once(source.transcript).chain(source.state))
+            .collect())
+    }
 }
 
 // The directory ID is native, not synthesized from a message timestamp.
@@ -267,7 +348,10 @@ fn render_blocks(blocks: &[Value], invocations: &mut Vec<NormalizedInvocation>) 
     Ok(content.join("\n"))
 }
 
-fn parse_session(source: &DiscoveredSourceFile) -> Result<Option<NormalizedConversation>> {
+fn parse_session(
+    source: &DiscoveredSourceFile,
+    state_path: Option<&Path>,
+) -> Result<Option<NormalizedConversation>> {
     let external_id =
         session_key(&source.source_path).context("not a shared CLI transcript path")?;
     let raw =
@@ -346,7 +430,7 @@ fn parse_session(source: &DiscoveredSourceFile) -> Result<Option<NormalizedConve
     if messages.is_empty() {
         return Ok(None);
     }
-    let (workspace, metadata) = session_metadata(source);
+    let (workspace, metadata) = session_metadata(source, state_path);
     Ok(Some(NormalizedConversation {
         agent_slug: SLUG.into(),
         external_id: Some(external_id),
@@ -367,8 +451,10 @@ fn parse_session(source: &DiscoveredSourceFile) -> Result<Option<NormalizedConve
     }))
 }
 
-fn session_metadata(source: &DiscoveredSourceFile) -> (Option<PathBuf>, Value) {
-    let state_path = source.source_path.with_file_name(RUN_STATE);
+fn session_metadata(
+    source: &DiscoveredSourceFile,
+    state_path: Option<&Path>,
+) -> (Option<PathBuf>, Value) {
     let mut metadata = json!({
         "display_name": "Codebuff / Freebuff",
         "shared_lineage": true,
@@ -376,8 +462,8 @@ fn session_metadata(source: &DiscoveredSourceFile) -> (Option<PathBuf>, Value) {
         "origin": source.origin,
     });
     let mut workspace = None;
-    if state_path.is_file() {
-        if let Some(state) = read_capped(&state_path)
+    if let Some(state_path) = state_path {
+        if let Some(state) = read_capped(state_path)
             .ok()
             .flatten()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -428,22 +514,12 @@ impl Connector for CodebuffConnector {
         Ok(conversations)
     }
 
+    // run-state.json may first appear after a transcript-only scan. A receipt
+    // for the transcript cannot certify its absence, so retain the streaming
+    // fallback and never consult or emit incomplete source-boundary hooks.
     fn scan_with_callback(
         &self,
         ctx: &ScanContext,
-        emit: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
-    ) -> Result<()> {
-        self.scan_with_source_boundaries(ctx, &mut SourceScanHooks::default(), emit)
-    }
-
-    fn supports_source_boundaries(&self) -> bool {
-        true
-    }
-
-    fn scan_with_source_boundaries(
-        &self,
-        ctx: &ScanContext,
-        hooks: &mut SourceScanHooks<'_>,
         emit: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
         // One transcript that does not parse (upstream's /history lists chats
@@ -455,33 +531,25 @@ impl Connector for CodebuffConnector {
         // count says "failed", not "unparseable": a read can fail too.
         let mut first_failure: Option<(PathBuf, anyhow::Error)> = None;
         let mut failures = 0_usize;
-        for source in Self::discover(ctx)? {
-            if source.role == DiscoveredSourceRole::PrimarySessionLog {
-                if !hooks.should_scan(&source) {
-                    continue;
+        for selected in Self::sources(ctx)? {
+            let source = &selected.transcript;
+            ctx.tick();
+            match parse_session(
+                source,
+                selected
+                    .state
+                    .as_ref()
+                    .map(|state| state.source_path.as_path()),
+            ) {
+                Ok(Some(mut conversation)) => {
+                    selected.root.apply_workspace_rewrite(&mut conversation);
+                    emit(conversation)?;
                 }
-                match parse_session(&source) {
-                    Ok(Some(mut conversation)) => {
-                        ctx.apply_workspace_rewrite_for_path(
-                            &source.source_path,
-                            &mut conversation,
-                        );
-                        emit(conversation)?;
-                        if !source.fs_metadata_changed() {
-                            hooks.complete(&SourceCompletion {
-                                source,
-                                required_sidecars: Vec::new(),
-                                conversations_emitted: 1,
-                            })?;
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        failures += 1;
-                        first_failure.get_or_insert_with(|| (source.source_path.clone(), error));
-                    }
+                Ok(None) => {}
+                Err(error) => {
+                    failures += 1;
+                    first_failure.get_or_insert_with(|| (source.source_path.clone(), error));
                 }
-                ctx.tick();
             }
         }
         match first_failure {
