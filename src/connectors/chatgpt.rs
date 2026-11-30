@@ -3,7 +3,7 @@
 //! ChatGPT stores conversations in:
 //! - macOS: ~/Library/Application Support/com.openai.chat/
 //!
-//! An exact `conversations.json` scan root also imports a plaintext export array.
+//! Exact `conversations.json` and numbered shard roots import plaintext export arrays.
 //! Export directories and unrelated JSON files are not automatically discovered.
 //!
 //! ## Conversation storage versions:
@@ -305,7 +305,12 @@ impl ChatGptConnector {
     }
 
     fn is_export_path(path: &Path) -> bool {
-        path.file_name().is_some_and(|name| name == "conversations.json")
+        let name = path.file_name().and_then(|name| name.to_str());
+        let numbered_shard = name
+            .and_then(|name| name.strip_prefix("conversations-"))
+            .and_then(|suffix| suffix.strip_suffix(".json"))
+            .is_some_and(|digits| digits.len() >= 3 && digits.bytes().all(|b| b.is_ascii_digit()));
+        (name == Some("conversations.json") || numbered_shard)
             && !path.is_dir()
             // Native storage versions retain their encryption rules even if
             // an individual native conversation has this filename.

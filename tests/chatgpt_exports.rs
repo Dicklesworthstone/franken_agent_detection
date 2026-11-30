@@ -656,3 +656,45 @@ fn chatgpt_export_exclusion_child() {
         )
         .unwrap();
 }
+
+#[test]
+fn exact_numbered_shards_have_independent_discovery_and_receipts() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = temp.path().join("conversations-000.json");
+    let second = temp.path().join("conversations-001.json");
+    let unrelated = temp.path().join("conversations-copy.json");
+    for path in [&first, &second, &unrelated] {
+        let bytes = serde_json::to_vec(&[simple(None, "History")]).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let roots = [&second, &unrelated, &first, &first]
+        .into_iter()
+        .map(|path| ScanRoot::local(path.clone()))
+        .collect();
+    let ctx = ScanContext::with_roots(PathBuf::new(), roots, None);
+    let sources = connector().discover_source_files(&ctx).unwrap();
+    assert_eq!(sources.len(), 2);
+    let mut completed = Vec::new();
+    let mut ids = HashSet::new();
+    connector()
+        .scan_with_source_boundaries(
+            &ctx,
+            &mut SourceScanHooks {
+                should_scan_source: None,
+                on_source_complete: Some(&mut |receipt| {
+                    assert_eq!(receipt.conversations_emitted, 1);
+                    completed.push(receipt.source.source_path.clone());
+                    Ok(())
+                }),
+            },
+            &mut |conversation| {
+                assert!(ids.insert(conversation.external_id.unwrap()));
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(completed, [first.clone(), second]);
+    assert_eq!(connector().scan(&context(&first)).unwrap().len(), 1);
+    let directory = context(temp.path());
+    assert!(connector().scan(&directory).unwrap().is_empty());
+}

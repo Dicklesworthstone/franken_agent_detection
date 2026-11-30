@@ -516,10 +516,11 @@ before source hooks or parsing. Completion receipts follow successful delivery
 and are suppressed if the file changed during the scan. Plain and encrypted
 files enforce the 100 MiB limit during the read, before decryption.
 
-An explicitly selected `conversations.json` file imports a plaintext ChatGPT
-export array containing mapping-based or simple-message conversations. Pass the
-file itself as a scan root; selecting its directory does not discover unrelated
-exports. Native files within `conversations-*` retain their storage-version
+An explicitly selected `conversations.json` file or numbered shard such as
+`conversations-000.json` imports a plaintext ChatGPT export array. For split
+exports, pass each desired shard as a scan root. Discovery, freshness checks
+and completion receipts apply to each file independently. Selecting a directory
+does not discover unrelated exports. Native files within `conversations-*` retain their storage-version
 rules, even when named `conversations.json`.
 
 ```rust
@@ -685,7 +686,7 @@ selected owner's metadata scope and exclusion policy.
 | `aider` | Aider | `.aider.chat.history.md` |
 | `amp` | Amp | thread JSON |
 | `antigravity` | Antigravity IDE and `agy` CLI | transcripts and conversation stores |
-| `chatgpt` | ChatGPT desktop and exports | native conversation JSON and exact `conversations.json` arrays |
+| `chatgpt` | ChatGPT desktop and exports | native conversation JSON, exact export arrays and numbered export shards |
 | `claude` | Claude Code | session JSONL (`CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME` aware) |
 | `clawdbot` | Clawdbot | session JSONL |
 | `cline` | Cline | task JSON |
