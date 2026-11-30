@@ -30,13 +30,9 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use super::jsonl::JsonlLines;
-use super::scan::{
-    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
-    SourceScanHooks,
-};
+use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
 use super::utils::{
-    dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, read_capped,
-    unwrap_skill_invocations,
+    excluded_scan_paths_from_env, path_is_excluded, read_capped, unwrap_skill_invocations,
 };
 use super::{
     Connector, file_modified_since, flatten_content, franken_detection_for_connector,
@@ -63,6 +59,13 @@ fn parse_kimi_timestamp(val: &Value) -> Option<i64> {
 }
 
 pub struct KimiConnector;
+
+/// One selected transcript and the only optional metadata it may consume.
+struct KimiSource {
+    root: ScanRoot,
+    wire_path: PathBuf,
+    state_path: Option<PathBuf>,
+}
 
 impl Default for KimiConnector {
     fn default() -> Self {
@@ -139,36 +142,35 @@ impl KimiConnector {
             .is_some_and(|s| s == ".kimi" || s == ".kimi-code")
     }
 
+    fn is_state_event(path: &Path) -> bool {
+        !path.is_dir() && path.file_name().is_some_and(|name| name == "state.json")
+    }
+
+    fn is_wire_event(path: &Path) -> bool {
+        !path.is_dir() && path.file_name().is_some_and(|name| name == "wire.jsonl")
+    }
+
     fn append_kimi_roots(roots: &mut Vec<PathBuf>, base: &Path) {
-        // A direct wire.jsonl file path: scan from its parent directory so
-        // `wire_files` (a WalkDir) finds exactly that file.
-        if base.file_name().is_some_and(|name| name == "wire.jsonl") && base.is_file() {
-            if let Some(parent) = base.parent() {
-                roots.push(parent.to_path_buf());
-            }
+        // Keep exact file events narrow, including a deleted state.json. Its
+        // owning transcript(s) are selected below without scanning siblings.
+        if Self::is_wire_event(base) || Self::is_state_event(base) {
+            roots.push(base.to_path_buf());
             return;
         }
 
-        // A `.kimi` / `.kimi-code` home directory: scan its sessions dir.
         if base
             .file_name()
             .is_some_and(|name| name == ".kimi" || name == ".kimi-code")
         {
-            let candidate = base.join("sessions");
-            if candidate.exists() {
-                roots.push(candidate);
-            }
+            roots.push(base.join("sessions"));
             return;
         }
 
-        // Anything at or below a sessions root (a sessions dir, workDirKey
-        // bucket, session dir, or agents/<agentId> dir).
         if Self::looks_like_kimi_storage(base) {
             roots.push(base.to_path_buf());
             return;
         }
 
-        // A directory containing a `.kimi-code` / `.kimi` home as a child.
         let mut found_child = false;
         for child in [".kimi-code", ".kimi"] {
             let candidate = base.join(child).join("sessions");
@@ -181,31 +183,59 @@ impl KimiConnector {
             return;
         }
 
-        // A relocated session or agent directory outside any `.kimi*` tree:
-        // legacy session dirs hold wire.jsonl directly (as do modern
-        // agents/<agentId> dirs); modern session dirs hold an agents/ dir.
-        if base.join("wire.jsonl").is_file() || base.join("agents").is_dir() {
+        // Relocated homes, sessions containers, and individual sessions remain
+        // usable without a literal .kimi / .kimi-code ancestor.
+        if base.join("sessions").is_dir() {
+            roots.push(base.join("sessions"));
+        } else if base.file_name().is_some_and(|name| name == "sessions")
+            || base.join("wire.jsonl").is_file()
+            || base.join("agents").is_dir()
+        {
             roots.push(base.to_path_buf());
         }
     }
 
-    /// Find all wire.jsonl files under a root.
-    fn wire_files(root: &Path) -> Vec<PathBuf> {
+    /// A state event belongs to one legacy session, or to all direct agents in
+    /// one modern session. Never recurse into sibling or nested sessions.
+    fn state_event_wires(path: &Path) -> Vec<PathBuf> {
+        let Some(session) = path.parent() else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
-        if !root.exists() {
-            return out;
+        let legacy = session.join("wire.jsonl");
+        if legacy.is_file() {
+            out.push(legacy);
         }
-
-        for entry in WalkDir::new(root).into_iter().flatten() {
-            if !entry.file_type().is_file() {
-                continue;
+        for agent in fs::read_dir(session.join("agents"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let wire = agent.path().join("wire.jsonl");
+            if wire.is_file() {
+                out.push(wire);
             }
+        }
+        let state_identity = source_identity(path);
+        out.retain(|wire| {
+            state_path_for_wire(wire)
+                .is_some_and(|state| source_identity(&state) == state_identity)
+        });
+        out.sort();
+        out
+    }
 
-            if entry.file_name() == "wire.jsonl" {
+    /// Find wire logs while preserving exact-file and metadata-event scope.
+    fn wire_files(root: &Path) -> Vec<PathBuf> {
+        if Self::is_state_event(root) {
+            return Self::state_event_wires(root);
+        }
+        let mut out = Vec::new();
+        for entry in WalkDir::new(root).into_iter().flatten() {
+            if entry.file_type().is_file() && entry.file_name() == "wire.jsonl" {
                 out.push(entry.path().to_path_buf());
             }
         }
-
         out.sort();
         out
     }
@@ -213,105 +243,125 @@ impl KimiConnector {
     fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let mut roots: Vec<ScanRoot> = Vec::new();
         if ctx.use_default_detection() {
-            let data_dir_is_kimi_storage =
-                Self::looks_like_kimi_storage(&ctx.data_dir) && ctx.data_dir.exists();
-            if data_dir_is_kimi_storage {
-                roots.push(ScanRoot::local(ctx.data_dir.clone()));
-            } else {
-                for candidate in Self::kimi_session_roots() {
-                    if candidate.exists() {
-                        roots.push(ScanRoot::local(candidate));
-                    }
-                }
+            let mut candidates = Vec::new();
+            Self::append_kimi_roots(&mut candidates, &ctx.data_dir);
+            if candidates.is_empty() {
+                candidates = Self::kimi_session_roots();
             }
+            roots.extend(candidates.into_iter().map(ScanRoot::local));
         } else {
             for scan_root in &ctx.scan_roots {
-                if let Some(mirrored) = scan_root
-                    .mirrored_store(&[".kimi-code", "sessions"])
-                    .or_else(|| scan_root.mirrored_store(&[".kimi", "sessions"]))
+                let mut mirrored = false;
+                for store in [&[".kimi-code", "sessions"][..], &[".kimi", "sessions"][..]] {
+                    if let Some(path) = scan_root.mirrored_store(store) {
+                        let mut root = scan_root.with_path(path);
+                        root.mirrored_source_path
+                            .clone_from(&scan_root.mirrored_source_path);
+                        roots.push(root);
+                        mirrored = true;
+                    }
+                }
+                if mirrored
+                    || (scan_root.origin.is_remote() && scan_root.mirrored_source_path.is_some())
                 {
-                    roots.push(scan_root.with_path(mirrored));
                     continue;
                 }
                 let mut candidates = Vec::new();
                 Self::append_kimi_roots(&mut candidates, &scan_root.path);
                 roots.extend(candidates.into_iter().map(|path| scan_root.with_path(path)));
             }
-
-            if ctx.data_dir.exists() && !ctx.scan_roots.iter().any(|r| r.path == ctx.data_dir) {
-                let mut candidates = Vec::new();
-                Self::append_kimi_roots(&mut candidates, &ctx.data_dir);
-                roots.extend(candidates.into_iter().map(ScanRoot::local));
-            }
         }
 
-        roots.sort_by(|a, b| a.path.cmp(&b.path));
-        roots.dedup_by(|a, b| a.path == b.path);
-        // Dedup by canonical identity too: `~/.kimi` symlinked to
-        // `~/.kimi-code` (a plausible migration shim), a copied home, or a
-        // non-canonical `KIMI_CODE_HOME` spelling would otherwise scan the
-        // same physical tree twice and emit colliding external_ids
-        // (fresh-eyes finding, cass#351; same pattern as pi_agent).
-        let mut seen_canonical = std::collections::HashSet::new();
-        roots.retain(|root| {
-            let canonical = std::fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
-            seen_canonical.insert(canonical)
+        // Resolve ownership before freshness: a narrower source keeps its
+        // origin and workspace mapping even when a broad root overlaps it.
+        roots.sort_by_cached_key(|root| {
+            (
+                std::cmp::Reverse(source_identity(&root.path).components().count()),
+                root.path.clone(),
+            )
         });
+        let mut seen = HashSet::new();
+        roots.retain(|root| seen.insert(source_identity(&root.path)));
         roots
+    }
+
+    fn selected_sources(ctx: &ScanContext, excluded_paths: &[PathBuf]) -> Vec<KimiSource> {
+        let roots = Self::source_roots(ctx);
+        let state_events: HashSet<_> = roots
+            .iter()
+            .filter(|root| {
+                Self::is_state_event(&root.path) && !path_is_excluded(&root.path, excluded_paths)
+            })
+            .map(|root| source_identity(&root.path))
+            .collect();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for root in roots {
+            if path_is_excluded(&root.path, excluded_paths) {
+                continue;
+            }
+            for wire_path in Self::wire_files(&root.path) {
+                if path_is_excluded(&wire_path, excluded_paths)
+                    || !seen.insert(source_identity(&wire_path))
+                {
+                    continue;
+                }
+                let candidate = state_path_for_wire(&wire_path);
+                let state_event = candidate.as_ref().is_some_and(|path| {
+                    state_is_in_scope(&root, path)
+                        && state_events.contains(&source_identity(path))
+                });
+                let state_path = candidate.filter(|path| {
+                    !path_is_excluded(path, excluded_paths)
+                        && state_is_in_scope(&root, path)
+                        && path.is_file()
+                });
+                if !state_event
+                    && !file_modified_since(&wire_path, ctx.since_ts)
+                    && !state_path
+                        .as_ref()
+                        .is_some_and(|path| file_modified_since(path, ctx.since_ts))
+                {
+                    continue;
+                }
+                out.push(KimiSource {
+                    root: root.clone(),
+                    wire_path,
+                    state_path,
+                });
+            }
+        }
+        out
     }
 
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut out = Vec::new();
-        let mut seen_files: HashSet<PathBuf> = HashSet::new();
-        for root in Self::source_roots(ctx) {
-            if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
-                continue;
-            }
-            for wire_path in Self::wire_files(&root.path) {
-                if path_is_excluded(&wire_path, &excluded_paths) {
-                    continue;
-                }
-                if !seen_files.insert(dedupe_path_key(&wire_path)) {
-                    continue;
-                }
-                if !file_modified_since(&wire_path, ctx.since_ts) {
-                    continue;
-                }
+        let mut seen_state = HashSet::new();
+        for source in Self::selected_sources(ctx, &excluded_paths) {
+            out.push(
+                DiscoveredSourceFile::new(
+                    "kimi",
+                    &source.root,
+                    source.wire_path,
+                    DiscoveredSourceRole::PrimarySessionLog,
+                    true,
+                )
+                .with_fs_metadata(),
+            );
+            if let Some(state) = source.state_path
+                && seen_state.insert(source_identity(&state))
+            {
                 out.push(
                     DiscoveredSourceFile::new(
                         "kimi",
-                        &root,
-                        wire_path.clone(),
-                        DiscoveredSourceRole::PrimarySessionLog,
-                        true,
+                        &source.root,
+                        state,
+                        DiscoveredSourceRole::MetadataSidecar,
+                        false,
                     )
                     .with_fs_metadata(),
                 );
-                // Legacy sessions keep state.json next to wire.jsonl; modern
-                // sessions keep one state.json at the session root shared by
-                // every agents/<agentId>/wire.jsonl (dedupe handles overlap).
-                let state = modern_wire_layout(&wire_path).map_or_else(
-                    || wire_path.parent().map(|dir| dir.join("state.json")),
-                    |layout| Some(layout.session_root.join("state.json")),
-                );
-                if let Some(state) = state {
-                    if state.exists()
-                        && !path_is_excluded(&state, &excluded_paths)
-                        && seen_files.insert(dedupe_path_key(&state))
-                    {
-                        out.push(
-                            DiscoveredSourceFile::new(
-                                "kimi",
-                                &root,
-                                state,
-                                DiscoveredSourceRole::MetadataSidecar,
-                                false,
-                            )
-                            .with_fs_metadata(),
-                        );
-                    }
-                }
             }
         }
         Ok(out)
@@ -341,93 +391,90 @@ impl Connector for KimiConnector {
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
-        self.scan_with_source_boundaries(ctx, &mut SourceScanHooks::default(), on_conversation)
+        let excluded_paths = excluded_scan_paths_from_env()?;
+        for source in Self::selected_sources(ctx, &excluded_paths) {
+            ctx.tick();
+            let state = read_kimi_state(source.state_path.as_deref());
+            let parsed = modern_wire_layout(&source.wire_path).map_or_else(
+                || parse_kimi_session(&source.wire_path, state.as_ref()),
+                |layout| parse_kimi_code_session(&source.wire_path, &layout, state.as_ref()),
+            );
+            match parsed {
+                Ok(Some(mut conversation)) => {
+                    source.root.apply_workspace_rewrite(&mut conversation);
+                    on_conversation(conversation)?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::debug!(
+                        path = %source.wire_path.display(),
+                        error = %format_args!("{error:#}"),
+                        "kimi parse error"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn supports_source_boundaries(&self) -> bool {
-        true
-    }
-
-    fn scan_with_source_boundaries(
-        &self,
-        ctx: &ScanContext,
-        hooks: &mut SourceScanHooks<'_>,
-        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
-    ) -> Result<()> {
-        let excluded_paths = excluded_scan_paths_from_env()?;
-        let roots = Self::source_roots(ctx);
-
-        if roots.is_empty() {
-            return Ok(());
-        }
-
-        let mut seen_files: HashSet<PathBuf> = HashSet::new();
-
-        for root in roots {
-            if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
-                continue;
-            }
-
-            for wire_path in Self::wire_files(&root.path) {
-                if path_is_excluded(&wire_path, &excluded_paths) {
-                    continue;
-                }
-                if !seen_files.insert(dedupe_path_key(&wire_path)) {
-                    continue;
-                }
-
-                if !file_modified_since(&wire_path, ctx.since_ts) {
-                    continue;
-                }
-
-                let discovered = DiscoveredSourceFile::new(
-                    "kimi",
-                    &root,
-                    wire_path.clone(),
-                    DiscoveredSourceRole::PrimarySessionLog,
-                    true,
-                )
-                .with_fs_metadata();
-                if !hooks.should_scan(&discovered) {
-                    continue;
-                }
-                ctx.tick();
-
-                let parsed = modern_wire_layout(&wire_path).map_or_else(
-                    || parse_kimi_session(&wire_path),
-                    |layout| parse_kimi_code_session(&wire_path, &layout),
-                );
-
-                match parsed {
-                    Ok(Some(mut conv)) => {
-                        root.apply_workspace_rewrite(&mut conv);
-                        on_conversation(conv)?;
-                        if !discovered.fs_metadata_changed() {
-                            hooks.complete(&SourceCompletion {
-                                source: discovered,
-                                required_sidecars: Vec::new(),
-                                conversations_emitted: 1,
-                            })?;
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::debug!(
-                            path = %wire_path.display(),
-                            error = %format_args!("{e:#}"),
-                            "kimi parse error"
-                        );
-                    }
-                }
-            }
-        }
-
-        Ok(())
+        // state.json may first appear after a wire log was indexed. Existing
+        // receipts cannot represent that absence, and modern agents share the
+        // state file. Use the conservative streaming fallback so an unchanged
+        // wire receipt cannot hide metadata creation, updates, or file events.
+        false
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         Self::discover_sources(ctx)
     }
+}
+
+fn source_identity(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| {
+        // A deleted state-file event still shares the identity of an existing
+        // parent directory, including when that parent is a symlink alias.
+        path.parent()
+            .and_then(|parent| fs::canonicalize(parent).ok())
+            .zip(path.file_name())
+            .map_or_else(|| path.to_path_buf(), |(parent, name)| parent.join(name))
+    })
+}
+
+/// Qualified mirrors may only consume metadata copied with their provider
+/// scope. An agents subtree never owns the parent session's state.json.
+fn state_is_in_scope(root: &ScanRoot, path: &Path) -> bool {
+    let Some(source) = root.mirrored_source_path.as_deref() else {
+        return true;
+    };
+    let components: Vec<_> = source
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    if components.windows(2).enumerate().any(|(index, pair)| {
+        matches!(pair[0], ".kimi" | ".kimi-code")
+            && pair[1] == "sessions"
+            && components.get(index + 4) == Some(&"agents")
+    }) {
+        return false;
+    }
+    source_identity(path).starts_with(source_identity(&root.path))
+}
+
+fn state_path_for_wire(wire_path: &Path) -> Option<PathBuf> {
+    modern_wire_layout(wire_path).map_or_else(
+        || wire_path.parent().map(|parent| parent.join("state.json")),
+        |layout| Some(layout.session_root.join("state.json")),
+    )
+}
+
+/// Read only the metadata admitted by source selection. An excluded sidecar
+/// never reaches this function, including through legacy workspace inference.
+fn read_kimi_state(path: Option<&Path>) -> Option<Value> {
+    read_capped(path?)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok())
 }
 
 fn update_time_bounds(started_at: &mut Option<i64>, ended_at: &mut Option<i64>, ts: Option<i64>) {
@@ -437,28 +484,18 @@ fn update_time_bounds(started_at: &mut Option<i64>, ended_at: &mut Option<i64>, 
     }
 }
 
-/// Infer workspace from the session directory structure.
-/// Path pattern: `~/.kimi/sessions/<workspace-hash>/<session-uuid>/wire.jsonl`
-/// We try to read `state.json` in the same directory for workspace info.
-fn infer_workspace(wire_path: &Path) -> Option<PathBuf> {
-    let session_dir = wire_path.parent()?;
-
-    // Try reading state.json for workspace/cwd info
-    let state_path = session_dir.join("state.json");
-    if let Ok(Some(content)) = read_capped(&state_path) {
-        if let Ok(val) = serde_json::from_str::<Value>(content.trim_start_matches('\u{feff}')) {
-            // Check common fields for workspace path
-            for key in &["cwd", "workspace", "workspacePath", "projectPath"] {
-                if let Some(path_str) = val.get(*key).and_then(|v| v.as_str()) {
-                    if !path_str.is_empty() {
-                        return Some(PathBuf::from(path_str));
-                    }
-                }
-            }
-        }
-    }
-
-    None
+/// Infer workspace from the selected legacy session metadata.
+fn infer_workspace(state: Option<&Value>) -> Option<PathBuf> {
+    let state = state?;
+    ["cwd", "workspace", "workspacePath", "projectPath"]
+        .iter()
+        .find_map(|key| {
+            state
+                .get(*key)
+                .and_then(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+        })
 }
 
 /// Infer session UUID from the directory structure.
@@ -530,16 +567,20 @@ fn extract_tool_call_text(payload: &Value) -> String {
 }
 
 /// Parse a Kimi wire.jsonl session file into a `NormalizedConversation`.
-fn parse_kimi_session(path: &Path) -> Result<Option<NormalizedConversation>> {
+fn parse_kimi_session(
+    path: &Path,
+    state: Option<&Value>,
+) -> Result<Option<NormalizedConversation>> {
     let file =
         fs::File::open(path).with_context(|| format!("open kimi wire file {}", path.display()))?;
-    parse_kimi_session_reader(path, std::io::BufReader::new(file))
+    parse_kimi_session_reader(path, std::io::BufReader::new(file), state)
 }
 
 #[allow(clippy::too_many_lines)]
 fn parse_kimi_session_reader(
     path: &Path,
     reader: impl BufRead,
+    state: Option<&Value>,
 ) -> Result<Option<NormalizedConversation>> {
     let mut messages = Vec::new();
     let mut started_at: Option<i64> = None;
@@ -683,7 +724,7 @@ fn parse_kimi_session_reader(
     }
 
     let session_id = infer_session_id(path);
-    let workspace = infer_workspace(path);
+    let workspace = infer_workspace(state);
 
     let title = messages.iter().find(|m| m.role == "user").map(|m| {
         m.content
@@ -766,13 +807,10 @@ struct KimiCodeState {
     updated_at: Option<i64>,
 }
 
-/// Best-effort read of `<sessionId>/state.json`. Missing or malformed files
-/// yield an empty state; parsing continues from the wire log alone.
-fn read_kimi_code_state(session_root: &Path) -> KimiCodeState {
-    let Ok(Some(content)) = read_capped(&session_root.join("state.json")) else {
-        return KimiCodeState::default();
-    };
-    let Ok(val) = serde_json::from_str::<Value>(content.trim_start_matches('\u{feff}')) else {
+/// Project selected metadata; missing, malformed, or excluded state leaves the
+/// wire log usable without opening an unadmitted sidecar from inside a parser.
+fn parse_kimi_code_state(state: Option<&Value>) -> KimiCodeState {
+    let Some(val) = state else {
         return KimiCodeState::default();
     };
     KimiCodeState {
@@ -917,10 +955,11 @@ fn flush_pending_prompt(
 fn parse_kimi_code_session(
     path: &Path,
     layout: &ModernWireLayout,
+    state: Option<&Value>,
 ) -> Result<Option<NormalizedConversation>> {
     let file =
         fs::File::open(path).with_context(|| format!("open kimi wire file {}", path.display()))?;
-    parse_kimi_code_session_reader(path, layout, std::io::BufReader::new(file))
+    parse_kimi_code_session_reader(path, layout, std::io::BufReader::new(file), state)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -928,6 +967,7 @@ fn parse_kimi_code_session_reader(
     path: &Path,
     layout: &ModernWireLayout,
     reader: impl BufRead,
+    state: Option<&Value>,
 ) -> Result<Option<NormalizedConversation>> {
     let mut messages: Vec<NormalizedMessage> = Vec::new();
     let mut started_at: Option<i64> = None;
@@ -1254,7 +1294,7 @@ fn parse_kimi_code_session_reader(
         return Ok(None);
     }
 
-    let state = read_kimi_code_state(&layout.session_root);
+    let state = parse_kimi_code_state(state);
     update_time_bounds(&mut started_at, &mut ended_at, state.created_at);
     update_time_bounds(&mut started_at, &mut ended_at, state.updated_at);
 
@@ -1312,7 +1352,7 @@ mod tests {
             r#"{"message":{"type":"TurnBegin","payload":{"role":"human","content":"Complete prefix"}}}"#,
             "\n",
         );
-        let complete = parse_kimi_session_reader(&path, Cursor::new(prefix))
+        let complete = parse_kimi_session_reader(&path, Cursor::new(prefix), None)
             .unwrap()
             .unwrap();
         assert_eq!(complete.messages.len(), 1);
@@ -1320,7 +1360,7 @@ mod tests {
 
         for kind in [io::ErrorKind::Other, io::ErrorKind::InvalidData] {
             let reader = BufReader::new(prefix.as_bytes().chain(FailingReader(kind)));
-            let error = parse_kimi_session_reader(&path, reader).unwrap_err();
+            let error = parse_kimi_session_reader(&path, reader, None).unwrap_err();
             assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), kind);
             assert!(error.to_string().contains("wire.jsonl"));
         }
@@ -1337,7 +1377,7 @@ mod tests {
             r#"{"type":"turn.prompt","input":"Pending prompt"}"#,
             "\n",
         );
-        let complete = parse_kimi_code_session_reader(&path, &layout, Cursor::new(prefix))
+        let complete = parse_kimi_code_session_reader(&path, &layout, Cursor::new(prefix), None)
             .unwrap()
             .unwrap();
         assert_eq!(complete.messages.len(), 2);
@@ -1346,7 +1386,7 @@ mod tests {
 
         for kind in [io::ErrorKind::Other, io::ErrorKind::InvalidData] {
             let reader = BufReader::new(prefix.as_bytes().chain(FailingReader(kind)));
-            let error = parse_kimi_code_session_reader(&path, &layout, reader).unwrap_err();
+            let error = parse_kimi_code_session_reader(&path, &layout, reader, None).unwrap_err();
             assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), kind);
             assert!(error.to_string().contains("wire.jsonl"));
         }

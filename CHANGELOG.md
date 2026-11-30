@@ -78,6 +78,16 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Kimi: replay metadata events without widening session scope.** Discovery
+  and scanning now share one source selection. State-only changes and exact
+  state-file creation/deletion events refresh their owning histories, including
+  shared modern-agent metadata. Exclusions apply before metadata reads, exact
+  transcript roots stay narrow, and explicit roots do not import the context's
+  unrelated data directory. Canonical source ownership preserves provenance and
+  workspace mappings; qualified mirror metadata remains inside copied scope.
+  Kimi uses the conservative streaming boundary fallback because existing
+  receipts cannot represent state files created after indexing.
+
 - **Factory and OpenHands: replay native file events without stale resume skips.**
   Factory now admits exact transcript/settings roots, refreshes settings-only
   changes and deletion events, honors settings exclusions during parsing, and

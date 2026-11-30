@@ -178,7 +178,7 @@ Beyond `scan`:
 |---|---|
 | `discover_source_files` | Pre-parse list of the files a scan will read (role, origin, size/mtime), so hosts can mirror sources before parsing |
 | `scan_with_callback` / `supports_streaming_scan` | Emit conversations incrementally instead of materializing the corpus (supported by all 34 connectors) |
-| `scan_with_source_boundaries` / `supports_source_boundaries` | Resumable ingestion: a pre-parse skip predicate and a per-source completion event (with required sidecars such as SQLite WALs), supported by 26 connectors |
+| `scan_with_source_boundaries` / `supports_source_boundaries` | Resumable ingestion: a pre-parse skip predicate and a per-source completion event (with required sidecars such as SQLite WALs), supported by 25 connectors |
 | `ScanRoot::remote` + `Origin` + `with_mirrored_source_path` | Scan synced copies of remote machines across all 30 store-based connectors (`ScanRoot::mirrored_store`), keeping host provenance |
 | `ScanRoot::with_rewrite` / `with_agent_rewrite` / `with_mapping` (`apply_workspace_rewrite`) | Rewrite remote workspace prefixes (`from -> to`, optionally scoped to canonical agent slugs/aliases) and record `metadata.cass.workspace_original` across all 34 connectors |
 | `ScanContext::with_progress_tick` (`progress_tick`) | Host stall-watchdog liveness callback (`cass#373 Variant A`), invoked per scanned source/session across all 34 connectors |
@@ -256,12 +256,12 @@ return an error from all 34 connectors' scan and discovery methods before
 source hooks or parsing. All 34 connectors support streaming callback scans
 (`supports_streaming_scan() == true`), workspace path rewrites
 (`ScanRoot::with_rewrite`), and progress liveness ticks
-(`ScanContext::with_progress_tick`). Twenty-six connectors expose per-source
+(`ScanContext::with_progress_tick`). Twenty-five connectors expose per-source
 lifecycle boundary hooks (`supports_source_boundaries() == true` via
 `scan_with_source_boundaries()`). The cross-source connectors `cline`, `copilot`,
 `cursor`, `opencode`, and `qwen` correlate or deduplicate across files/DBs.
-`antigravity`, `factory`, and `openhands` also depend on metadata or event files
-that can appear after indexing. These eight connectors report
+`antigravity`, `factory`, `kimi`, and `openhands` also depend on metadata or event
+files that can appear after indexing. These connectors report
 `supports_source_boundaries() == false` and use the streaming fallback without
 consulting incomplete resume receipts. All 30 store-based
 connectors resolve remote mirror containers via `ScanRoot::mirrored_store`
@@ -341,6 +341,16 @@ and [documented stream schema](https://ampcode.com/docs/cli/streaming-json).
 Cross-conversation fork reconciliation remains the consumer's responsibility:
 Amp can retain a stale fork index after edits and reuse descendant message IDs,
 so those fields alone cannot safely suppress copied usage.
+
+Kimi discovery and scanning select the same transcript and optional state files.
+A change to `state.json` refreshes its legacy session or all agents in its modern
+session. Exact state-file events also refresh after deletion. Exact
+`wire.jsonl` roots stay narrow, and explicit roots exclude unrelated histories
+in the context's data directory. Excluded state files are neither discovered
+nor read and do not affect incremental freshness. Overlapping roots retain the
+most specific source's provenance and workspace mappings, including directory
+aliases. Qualified agent-subtree mirrors cannot borrow state metadata from
+outside the copied scope.
 
 Kiro's supported v2 JSONL store follows `KIRO_HOME/sessions/cli`, including
 renamed profile copies, their session directories and exact transcript files.
