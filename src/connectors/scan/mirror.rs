@@ -3,23 +3,44 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+fn source_components(source: &str) -> Option<Vec<&str>> {
+    if source.chars().any(char::is_control) {
+        return None;
+    }
+    let parts: Vec<_> = source
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() || parts.iter().any(|part| matches!(*part, "." | "..")) {
+        return None;
+    }
+    Some(parts)
+}
+
+/// An explicitly copied file must occupy the named leaf of the transport.
+pub(super) fn resolve_file(container: &Path, source: &str) -> Option<PathBuf> {
+    if source.ends_with(['/', '\\']) || !directory_without_links(container, container) {
+        return None;
+    }
+    let parts = source_components(source)?;
+    let basename = parts.last()?;
+    if basename.contains(':') {
+        return None;
+    }
+    let path = container.join(basename);
+    fs::symlink_metadata(&path).ok()?.is_file().then_some(path)
+}
+
 /// Map source identity to local paths; never join the remote path itself.
 pub(super) fn resolve(container: &Path, source: &str, store: &[&str]) -> Option<PathBuf> {
     if store.is_empty()
         || store.iter().any(|part| {
             part.is_empty() || matches!(*part, "." | ".." | "~") || part.contains(['/', '\\', ':'])
         })
-        || source.chars().any(char::is_control)
     {
         return None;
     }
-    let components: Vec<_> = source
-        .split(['/', '\\'])
-        .filter(|part| !part.is_empty())
-        .collect();
-    if components.iter().any(|part| matches!(*part, "." | "..")) {
-        return None;
-    }
+    let components = source_components(source)?;
 
     // Recognize a complete owned store before shorter ancestor suffixes.
     // A project named `.factory` below `.factory/sessions` is still a
@@ -59,7 +80,16 @@ pub(super) fn resolve(container: &Path, source: &str, store: &[&str]) -> Option<
     } else {
         (1..=store.len())
             .rev()
-            .find(|&len| components.ends_with(&store[..len]))?
+            .find(|&len| components.ends_with(&store[..len]))
+            .or_else(|| {
+                // A complete home mirror can own both Codex stores. Resolve
+                // only its direct .codex child inside the selected copy.
+                let home = matches!(components.as_slice(), ["~"] | ["home" | "Users", _])
+                    || (source.starts_with('/') && components.as_slice() == ["root"])
+                    || matches!(components.as_slice(), [drive, "Users", _] if drive.ends_with(':'));
+                (home && matches!(store, [".codex", "sessions" | "archived_sessions"]))
+                    .then_some(0)
+            })?
     };
     let leaf = container.join(components.last()?);
     let mut candidate = match fs::symlink_metadata(&leaf) {

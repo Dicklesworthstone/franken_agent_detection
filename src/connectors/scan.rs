@@ -141,6 +141,14 @@ impl ScanRoot {
         mirror::resolve(&self.path, self.mirrored_source_path.as_deref()?, store)
     }
 
+    /// Resolve an explicitly mirrored file, scoped to its exact basename.
+    pub(crate) fn mirrored_file(&self) -> Option<PathBuf> {
+        if !self.origin.is_remote() {
+            return None;
+        }
+        mirror::resolve_file(&self.path, self.mirrored_source_path.as_deref()?)
+    }
+
     /// Get or build the cached rewrite trie.
     fn get_trie(&self) -> Option<&PathTrie> {
         let (mappings, trie) = self.rewrite_trie.get_or_init(|| {

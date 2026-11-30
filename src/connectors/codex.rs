@@ -341,39 +341,33 @@ impl CodexConnector {
             .iter()
             .any(|store| ctx.data_dir.join(store).is_dir());
 
-        let mut roots: Vec<ScanRoot> =
-            if ctx.use_default_detection() {
-                if is_codex_dir {
-                    vec![ScanRoot::local(ctx.data_dir.clone())]
-                } else {
-                    vec![ScanRoot::local(Self::home())]
-                }
+        let mut roots = Vec::new();
+        if ctx.use_default_detection() {
+            let home = if is_codex_dir {
+                ctx.data_dir.clone()
             } else {
-                let mut explicit = Vec::new();
-                for scan_root in &ctx.scan_roots {
-                    let mirrored: Vec<_> = CODEX_SESSION_STORES
-                        .iter()
-                        .filter_map(|store| scan_root.mirrored_store(&[".codex", store]))
-                        .collect();
-                    if mirrored.is_empty() {
-                        Self::append_explicit_roots(&mut explicit, &scan_root.path);
-                    } else {
-                        explicit.extend(mirrored);
-                    }
-                }
-                explicit
-                    .into_iter()
-                    .map(|path| {
-                        if let Some(root) = ctx.scan_roots.iter().find(|root| {
-                            path.starts_with(&root.path) || root.path.starts_with(&path)
-                        }) {
-                            root.with_path(path)
-                        } else {
-                            ScanRoot::local(path)
-                        }
-                    })
-                    .collect()
+                Self::home()
             };
+            roots.push(ScanRoot::local(home));
+        } else {
+            for root in &ctx.scan_roots {
+                if root.origin.is_remote() && root.mirrored_source_path.is_some() {
+                    if let Some(path) = root.mirrored_file().filter(|p| Self::is_rollout_file(p)) {
+                        roots.push(root.with_path(path));
+                    } else {
+                        for store in CODEX_SESSION_STORES {
+                            if let Some(path) = root.mirrored_store(&[".codex", store]) {
+                                roots.push(root.with_path(path));
+                            }
+                        }
+                    }
+                } else {
+                    let mut paths = Vec::new();
+                    Self::append_explicit_roots(&mut paths, &root.path);
+                    roots.extend(paths.into_iter().map(|path| root.with_path(path)));
+                }
+            }
+        }
 
         roots.sort_by(|a, b| a.path.cmp(&b.path));
         roots.dedup_by(|a, b| a.path == b.path);
@@ -1347,6 +1341,63 @@ mod tests {
         let paths: Vec<_> = sources.into_iter().map(|s| s.source_path).collect();
         assert_eq!(paths, [archive, live]);
         assert_eq!(connector.scan(&ctx).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn marked_mirrors_never_fall_back_to_a_sibling_rollout() {
+        let dir = TempDir::new().unwrap();
+        let container = dir.path().join("transport");
+        let sibling = container.join("unrelated/rollout-sibling.jsonl");
+        let contents = r#"{"type":"event_msg","payload":{"type":"user_message","message":"test"}}"#;
+        fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+        fs::write(&sibling, contents).unwrap();
+        let connector = CodexConnector::new();
+        let context = |source: &str| {
+            let origin = crate::types::Origin::remote("host");
+            let root = ScanRoot::remote(container.clone(), origin, None)
+                .with_mirrored_source_path(source);
+            ScanContext::with_roots(dir.path().to_path_buf(), vec![root], None)
+        };
+        for source in [
+            "~/.codex",
+            "~/.codex/sessions",
+            "~/.codex/archived_sessions",
+            "~/.codex/sessions/2025",
+            "~/.codex/sessions/rollout-missing.jsonl",
+            "~/unrelated",
+            "~/.codex/sessions/../unrelated",
+            "/home/alice",
+        ] {
+            let ctx = context(source);
+            let discovered = connector.discover_source_files(&ctx).unwrap();
+            assert!(discovered.is_empty(), "{source}");
+            assert!(connector.scan(&ctx).unwrap().is_empty(), "{source}");
+        }
+
+        let exact = container.join("rollout-selected.jsonl");
+        fs::write(&exact, contents).unwrap();
+        let ctx = context("~/.codex/archived_sessions/rollout-selected.jsonl");
+        let records = connector.scan(&ctx).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].source_path, exact);
+
+        // A home can be copied with or without its basename. Both copies
+        // select only the Codex store directly below that home.
+        for (source, home) in [
+            ("/home/alice", container.join("alice")),
+            ("~/", container.clone()),
+        ] {
+            let archived = home.join(".codex/archived_sessions/rollout-old.jsonl");
+            fs::create_dir_all(archived.parent().unwrap()).unwrap();
+            fs::write(&archived, contents).unwrap();
+            let ctx = context(source);
+            let records = connector.scan(&ctx).unwrap();
+            assert_eq!(records.len(), 1, "{source}");
+            assert_eq!(records[0].source_path, archived);
+            let found = connector.discover_source_files(&ctx).unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].source_path, archived);
+        }
     }
 
     #[test]
