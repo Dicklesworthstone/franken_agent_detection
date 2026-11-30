@@ -140,6 +140,8 @@ pub enum AgentDetectError {
     UnknownConnectors { connectors: Vec<String> },
 }
 
+const CODEX_SESSION_STORES: [&str; 2] = ["sessions", "archived_sessions"];
+
 const KNOWN_CONNECTORS: &[&str] = &[
     "aider",
     "amp",
@@ -572,7 +574,11 @@ fn env_override_roots(slug: &str) -> Option<Vec<PathBuf>> {
             if root.is_empty() {
                 return None;
             }
-            Some(vec![PathBuf::from(root).join("sessions")])
+            Some(
+                CODEX_SESSION_STORES
+                    .map(|store| Path::new(&root).join(store))
+                    .into(),
+            )
         }
         "crush" => read_path("CRUSH_SQLITE_DB")
             .filter(|path| path.is_file())
@@ -985,7 +991,9 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
             }
         }
         "codex" => {
-            maybe_push(&mut out, &[".codex", "sessions"]);
+            for store in CODEX_SESSION_STORES {
+                maybe_push(&mut out, &[".codex", store]);
+            }
         }
         "continue" => {
             maybe_push(&mut out, &[".continue", "sessions"]);
@@ -1699,7 +1707,9 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
                     }
                     paths
                 }
-                "codex" => vec![tilde(&[".codex", "sessions"])],
+                "codex" => CODEX_SESSION_STORES
+                    .map(|store| tilde(&[".codex", store]))
+                    .into(),
                 "continue" => vec![tilde(&[".continue", "sessions"]), tilde(&[".continue"])],
                 "copilot_cli" => vec![
                     tilde(&[".copilot", "session-state"]),

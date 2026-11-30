@@ -29,6 +29,7 @@ use super::{
     Connector, extract_invocations_from_content_blocks, flatten_content,
     franken_detection_for_connector, parse_timestamp, unwrap_skill_invocations,
 };
+use crate::CODEX_SESSION_STORES;
 use crate::types::{
     DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
 };
@@ -181,10 +182,21 @@ impl CodexConnector {
             return;
         }
 
-        roots.push(base.to_path_buf());
-
-        if !Self::is_under_codex_dir(base) {
-            roots.push(base.join(".codex"));
+        let codex_home = base.join(".codex");
+        if !Self::is_under_codex_dir(base)
+            && CODEX_SESSION_STORES
+                .iter()
+                .any(|store| codex_home.join(store).is_dir())
+        {
+            if CODEX_SESSION_STORES
+                .iter()
+                .any(|store| base.join(store).is_dir())
+            {
+                roots.push(base.to_path_buf());
+            }
+            roots.push(codex_home);
+        } else {
+            roots.push(base.to_path_buf());
         }
     }
 
@@ -218,11 +230,18 @@ impl CodexConnector {
 
     fn rollout_files(root: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        let sessions = Self::sessions_dir(root);
-        if !sessions.exists() {
-            return out;
+        let mut stores: Vec<_> = CODEX_SESSION_STORES
+            .into_iter()
+            .map(|store| root.join(store))
+            .filter(|dir| dir.is_dir())
+            .collect();
+        if stores.is_empty() {
+            stores.push(root.to_path_buf());
         }
-        for entry in WalkDir::new(sessions).into_iter().flatten() {
+        for entry in stores
+            .into_iter()
+            .flat_map(|dir| WalkDir::new(dir).into_iter().flatten())
+        {
             if entry.file_type().is_file() {
                 match RolloutFormat::of(entry.path()) {
                     // Codex removes the plain rollout once the compressed one
@@ -285,7 +304,9 @@ impl CodexConnector {
     fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let is_codex_dir = ctx.data_dir.to_str().is_some_and(|s| {
             s.contains(".codex") || s.ends_with("/codex") || s.ends_with("\\codex")
-        }) && ctx.data_dir.join("sessions").exists();
+        }) && CODEX_SESSION_STORES
+            .iter()
+            .any(|store| ctx.data_dir.join(store).is_dir());
 
         let mut roots: Vec<ScanRoot> =
             if ctx.use_default_detection() {
@@ -297,10 +318,14 @@ impl CodexConnector {
             } else {
                 let mut explicit = Vec::new();
                 for scan_root in &ctx.scan_roots {
-                    if let Some(mirrored) = scan_root.mirrored_store(&[".codex", "sessions"]) {
-                        explicit.push(mirrored);
-                    } else {
+                    let mirrored: Vec<_> = CODEX_SESSION_STORES
+                        .iter()
+                        .filter_map(|store| scan_root.mirrored_store(&[".codex", store]))
+                        .collect();
+                    if mirrored.is_empty() {
                         Self::append_explicit_roots(&mut explicit, &scan_root.path);
+                    } else {
+                        explicit.extend(mirrored);
                     }
                 }
                 explicit
@@ -593,8 +618,20 @@ fn scan_codex_with_hooks(
                     "codex compacting per-message extra payloads for large session"
                 );
             }
+            // Keep the archive component for archive-only homes and distinguish
+            // a same-named live file. Explicit-file scans use the same ID.
+            let archive_base = source_path
+                .ancestors()
+                .skip(1)
+                .find(|dir| {
+                    dir.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| CODEX_SESSION_STORES.contains(&name))
+                })
+                .filter(|dir| dir.ends_with("archived_sessions"))
+                .and_then(Path::parent);
             let external_id = source_path
-                .strip_prefix(&sessions_dir)
+                .strip_prefix(archive_base.unwrap_or(&sessions_dir))
                 .ok()
                 .and_then(|rel| {
                     rollout_session_path(rel)
@@ -1193,6 +1230,85 @@ mod tests {
         assert_eq!(convs[0].messages.len(), 2);
         assert_eq!(convs[0].messages[0].content, "Hello Codex");
         assert_eq!(convs[0].messages[1].content, "Hi there!");
+    }
+
+    #[test]
+    fn archived_rollouts_are_discoverable_alone_and_alongside_live_sessions() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join(".codex");
+        let archive = home.join("archived_sessions");
+        fs::create_dir_all(&archive).unwrap();
+        let archived = archive.join("rollout-one.jsonl");
+        let contents = r#"{"type":"response_item","payload":{"role":"user","content":"test"}}"#;
+        fs::write(&archived, contents).unwrap();
+        fs::write(home.join("rollout-unrelated.jsonl"), contents).unwrap();
+
+        let connector = CodexConnector::new();
+        let ctx = ScanContext::local_default(home.clone(), None);
+        let solo = connector.scan(&ctx).unwrap();
+        let archived_id = Path::new("archived_sessions").join("rollout-one");
+        assert_eq!(solo.len(), 1);
+        assert_eq!(solo[0].source_path, archived);
+        assert_eq!(solo[0].external_id.as_deref(), archived_id.to_str());
+
+        let sessions = home.join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        let live = sessions.join("rollout-one.jsonl");
+        fs::write(&live, contents).unwrap();
+        let discovered = connector.discover_source_files(&ctx).unwrap();
+        let paths: Vec<_> = discovered.iter().map(|s| &s.source_path).collect();
+        assert_eq!(paths, [&archived, &live]);
+
+        let mut completed = Vec::new();
+        let mut ids = Vec::new();
+        let mut on_complete = |completion: &SourceCompletion| {
+            completed.push(completion.source.source_path.clone());
+            Ok(())
+        };
+        let mut hooks = SourceScanHooks {
+            on_source_complete: Some(&mut on_complete),
+            ..Default::default()
+        };
+        connector
+            .scan_with_source_boundaries(&ctx, &mut hooks, &mut |record| {
+                ids.push(record.external_id.unwrap());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(completed, [archived.clone(), live]);
+        assert_eq!(ids, [archived_id.to_str().unwrap(), "rollout-one"]);
+
+        for root in [archived.clone(), archive] {
+            let exact = ScanContext::with_roots(home.clone(), vec![ScanRoot::local(root)], None);
+            let records = connector.scan(&exact).unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].source_path, archived);
+            assert_eq!(records[0].external_id, solo[0].external_id);
+        }
+    }
+
+    #[test]
+    fn mirrored_codex_home_discovers_live_and_archived_rollouts_only() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join(".codex");
+        let live = home.join("sessions/rollout-live.jsonl");
+        let archive = home.join("archived_sessions/rollout-old.jsonl");
+        let decoy = home.join("cache/rollout-copy.jsonl");
+        let contents = r#"{"type":"event_msg","payload":{"type":"user_message","message":"test"}}"#;
+        for path in [&live, &archive, &decoy] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        let origin = crate::types::Origin::remote("backup-host");
+        let root = ScanRoot::remote(dir.path().to_path_buf(), origin.clone(), None)
+            .with_mirrored_source_path("/home/user/.codex");
+        let ctx = ScanContext::with_roots(dir.path().to_path_buf(), vec![root], None);
+        let connector = CodexConnector::new();
+        let sources = connector.discover_source_files(&ctx).unwrap();
+        assert!(sources.iter().all(|source| source.origin == origin));
+        let paths: Vec<_> = sources.into_iter().map(|s| s.source_path).collect();
+        assert_eq!(paths, [archive, live]);
+        assert_eq!(connector.scan(&ctx).unwrap().len(), 2);
     }
 
     #[test]

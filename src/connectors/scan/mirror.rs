@@ -43,6 +43,7 @@ pub(super) fn resolve(container: &Path, source: &str, store: &[&str]) -> Option<
             | [".qwen", "tmp"]
             | [".kiro", "sessions", "cli"]
             | [".openhands" | ".openhands-state", "conversations"]
+            | [".codex", "archived_sessions"]
             | [".copilot", "session-state" | "history-session-state"]
             | [".config", "gh-copilot"]
             | [".config", "gh", "copilot"]
