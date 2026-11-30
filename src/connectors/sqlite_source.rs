@@ -1,0 +1,200 @@
+//! Filesystem selection for a read-only SQLite database and its live WAL.
+
+use std::path::{Path, PathBuf};
+
+use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
+use super::utils::{dedupe_path_key, file_modified_since, path_is_excluded};
+
+/// The files one database reader may consult. Keep the WAL with the database:
+/// a committed transaction can change only the WAL, leaving the main file's
+/// size and mtime untouched. SHM is discoverable but is not a freshness clock.
+pub(super) struct SqliteSource {
+    pub(super) root: ScanRoot,
+    pub(super) database: DiscoveredSourceFile,
+    sidecars: Vec<DiscoveredSourceFile>,
+}
+
+impl SqliteSource {
+    pub(super) fn new(
+        provider: &str,
+        root: ScanRoot,
+        database: PathBuf,
+        excluded: &[PathBuf],
+    ) -> Option<Self> {
+        let wal = sidecar_path(&database, "-wal");
+        let shm = sidecar_path(&database, "-shm");
+        // Opening the database can implicitly read its sidecars. Excluding
+        // either member must exclude the bundle before the database is opened,
+        // including a sidecar that appears after selection.
+        if !database.is_file()
+            || [&root.path, &database, &wal, &shm]
+                .into_iter()
+                .any(|path| path_is_excluded(path, excluded))
+        {
+            return None;
+        }
+        let sidecars = [(wal, true), (shm, false)]
+            .into_iter()
+            .filter(|(path, _)| path.is_file())
+            .map(|(path, required)| {
+                DiscoveredSourceFile::new(
+                    provider,
+                    &root,
+                    path,
+                    DiscoveredSourceRole::MetadataSidecar,
+                    required,
+                )
+                .with_fs_metadata()
+            })
+            .collect();
+        let database = DiscoveredSourceFile::new(
+            provider,
+            &root,
+            database,
+            DiscoveredSourceRole::SqliteDatabase,
+            true,
+        )
+        .with_fs_metadata();
+        Some(Self {
+            root,
+            database,
+            sidecars,
+        })
+    }
+
+    pub(super) fn files(&self) -> impl Iterator<Item = &DiscoveredSourceFile> {
+        std::iter::once(&self.database).chain(self.sidecars.iter())
+    }
+
+    pub(super) fn modified_since(&self, ctx: &ScanContext) -> bool {
+        if file_modified_since(&self.database.source_path, ctx.since_ts)
+            || self.sidecars.iter().any(|source| {
+                source.required_for_reconstruction
+                    && file_modified_since(&source.source_path, ctx.since_ts)
+            })
+        {
+            return true;
+        }
+        // A removed WAL has no mtime left. Only an explicitly selected event
+        // can identify that deletion; never widen it to another database.
+        let is_removed_wal = |path: &Path| {
+            !path.exists()
+                && database_for_wal(path).is_some_and(|database| {
+                    dedupe_path_key(&database) == dedupe_path_key(&self.database.source_path)
+                })
+        };
+        if ctx.use_default_detection() {
+            is_removed_wal(&ctx.data_dir)
+        } else {
+            ctx.scan_roots.iter().any(|root| is_removed_wal(&root.path))
+        }
+    }
+}
+
+pub(super) fn sidecar_path(database: &Path, suffix: &str) -> PathBuf {
+    let mut path = database.as_os_str().to_os_string();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
+/// Resolve an exact WAL event, including a removed file, to its database.
+/// Provider-specific callers still decide whether that database name is owned.
+pub(super) fn database_for_wal(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?.strip_suffix("-wal")?;
+    (!name.is_empty()).then(|| path.with_file_name(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::*;
+
+    fn modified(path: &Path, millis: u64) {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_millis(millis))
+            .unwrap();
+    }
+
+    #[test]
+    fn wal_only_changes_select_the_entire_bundle_and_missing_wals_stay_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("session.db");
+        let wal = sidecar_path(&database, "-wal");
+        let shm = sidecar_path(&database, "-shm");
+        fs::write(&database, b"database").unwrap();
+        modified(&database, 1_000);
+        let root = ScanRoot::local(database.clone());
+        let ctx =
+            ScanContext::with_roots(temp.path().to_path_buf(), vec![root.clone()], Some(5_000));
+        let source = SqliteSource::new("fixture", root.clone(), database.clone(), &[]).unwrap();
+        assert!(!source.modified_since(&ctx));
+        assert_eq!(source.files().count(), 1);
+
+        fs::write(&wal, b"committed WAL bytes").unwrap();
+        fs::write(&shm, b"shared-memory bytes").unwrap();
+        modified(&wal, 10_000);
+        modified(&shm, 1_000);
+        let source = SqliteSource::new("fixture", root.clone(), database.clone(), &[]).unwrap();
+        assert!(source.modified_since(&ctx));
+        let files: Vec<_> = source.files().collect();
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].source_path, database);
+        assert_eq!(files[1].source_path, wal);
+        assert!(files[1].required_for_reconstruction);
+        assert_eq!(files[2].source_path, shm);
+        assert!(!files[2].required_for_reconstruction);
+
+        modified(&wal, 1_000);
+        modified(&shm, 10_000);
+        let source = SqliteSource::new("fixture", root, database, &[]).unwrap();
+        assert!(
+            !source.modified_since(&ctx),
+            "SHM changes do not commit history"
+        );
+    }
+
+    #[test]
+    fn sidecar_exclusion_rejects_the_database_even_before_the_sidecar_exists() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("session.db");
+        fs::write(&database, b"database").unwrap();
+        for excluded in [
+            &database,
+            &sidecar_path(&database, "-wal"),
+            &sidecar_path(&database, "-shm"),
+        ] {
+            assert!(
+                SqliteSource::new(
+                    "fixture",
+                    ScanRoot::local(database.clone()),
+                    database.clone(),
+                    std::slice::from_ref(excluded),
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn a_removed_wal_event_refreshes_only_its_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("session.db");
+        fs::write(&database, b"database").unwrap();
+        modified(&database, 1_000);
+        let root = ScanRoot::local(database.clone());
+        let source = SqliteSource::new("fixture", root, database.clone(), &[]).unwrap();
+        let mut ctx = ScanContext::with_roots(
+            temp.path().to_path_buf(),
+            vec![ScanRoot::local(sidecar_path(&database, "-wal"))],
+            Some(5_000),
+        );
+        assert!(source.modified_since(&ctx));
+        ctx.scan_roots[0].path = temp.path().join("other.db-wal");
+        assert!(!source.modified_since(&ctx));
+    }
+}

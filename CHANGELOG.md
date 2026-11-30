@@ -97,6 +97,13 @@ window is since `v0.4.1` (2026-11-21).
   preserves legacy JSON wrappers and dotted aliases. Event reads enforce the
   existing source budget while reading, with regression coverage across scan APIs.
 
+- **OpenClaw: ingest committed WAL changes and preserve native ownership.**
+  Native databases and WALs share source discovery, freshness and exclusions.
+  Exact DB/WAL events remain scoped even after removal, and unchanged native
+  sessions still own their migrated JSONL copies during incremental scans.
+  SQLite-enabled builds use the streaming boundary fallback instead of
+  incomplete database-only receipts; JSONL-only builds retain source hooks.
+
 - **Pi and OMP: keep exact source events scoped and share OMP detection roots.**
   Exact session files no longer expand into sibling histories or the context's
   unrelated data directory. Native override directories retain their scope,

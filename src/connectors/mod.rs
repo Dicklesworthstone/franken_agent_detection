@@ -49,6 +49,8 @@ pub mod qwen;
 pub mod scan;
 #[cfg(feature = "shelley")]
 pub mod shelley;
+#[cfg(feature = "openclaw-sqlite")]
+mod sqlite_source;
 #[cfg(any(
     feature = "antigravity-sqlite",
     feature = "cursor",

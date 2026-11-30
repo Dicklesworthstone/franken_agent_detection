@@ -191,7 +191,7 @@ Beyond `scan`:
 |---|---|
 | `discover_source_files` | Pre-parse list of the files a scan will read (role, origin, size/mtime), so hosts can mirror sources before parsing |
 | `scan_with_callback` / `supports_streaming_scan` | Emit conversations incrementally instead of materializing the corpus (supported by all 34 connectors) |
-| `scan_with_source_boundaries` / `supports_source_boundaries` | Resumable ingestion: a pre-parse skip predicate and a per-source completion event (with required sidecars such as SQLite WALs), supported by 23 connectors |
+| `scan_with_source_boundaries` / `supports_source_boundaries` | Resumable ingestion: a pre-parse skip predicate and a per-source completion event (with required sidecars such as SQLite WALs), available when complete reconstruction sources can be certified |
 | `ScanRoot::remote` + `Origin` + `with_mirrored_source_path` | Scan synced copies of remote machines across all 30 store-based connectors (`ScanRoot::mirrored_store`), keeping host provenance |
 | `ScanRoot::with_rewrite` / `with_agent_rewrite` / `with_mapping` (`apply_workspace_rewrite`) | Rewrite remote workspace prefixes (`from -> to`, optionally scoped to canonical agent slugs/aliases) and record `metadata.cass.workspace_original` across all 34 connectors |
 | `ScanContext::with_progress_tick` (`progress_tick`) | Host stall-watchdog liveness callback (`cass#373 Variant A`), invoked per scanned source/session across all 34 connectors |
@@ -285,14 +285,18 @@ return an error from all 34 connectors' scan and discovery methods before
 source hooks or parsing. All 34 connectors support streaming callback scans
 (`supports_streaming_scan() == true`), workspace path rewrites
 (`ScanRoot::with_rewrite`), and progress liveness ticks
-(`ScanContext::with_progress_tick`). Twenty-three connectors expose per-source
-lifecycle boundary hooks (`supports_source_boundaries() == true` via
+(`ScanContext::with_progress_tick`). Connectors with independently certifiable
+reconstruction sources expose per-source lifecycle boundary hooks (`supports_source_boundaries() == true` via
 `scan_with_source_boundaries()`). The cross-source connectors `cline`, `copilot`,
 `cursor`, `opencode`, and `qwen` correlate or deduplicate across files/DBs.
 `antigravity`, `factory`, `grok`, `kimi`, `kiro`, and `openhands` also depend on
 metadata or event files that can appear after indexing. These connectors report
 `supports_source_boundaries() == false` and use the streaming fallback without
-consulting incomplete resume receipts. All 30 store-based
+consulting incomplete resume receipts. OpenClaw also uses this fallback when
+`openclaw-sqlite` is enabled: native session ownership spans SQLite and migrated
+JSONL histories, and a WAL may first appear after a database-only scan.
+OpenClaw builds without that feature retain JSONL completion hooks.
+All 30 store-based
 connectors resolve remote mirror containers via `ScanRoot::mirrored_store`
 (the remaining 4 project/explicit-root connectors — `aider`, `chatgpt`,
 `grok_bot`, and `pi_durable` — scan project directories, single files, or OS
@@ -539,6 +543,15 @@ at a time without retaining the normalized corpus. One completion receipt covers
 the whole unchanged export after all callbacks succeed; valid empty exports
 complete with zero conversations. Malformed exports and callback failures return
 an error without a completion receipt.
+
+OpenClaw SQLite discovery includes each native database, its existing required
+WAL, and any optional SHM file. A WAL-only update refreshes the complete native
+history, and excluding either sidecar skips the whole database before opening
+it. Exact database and WAL events stay scoped, including removed WAL events.
+Missing selected native files cannot fall back to unrelated live stores.
+Unchanged native stores still establish ownership before incremental filtering,
+so a freshly copied legacy transcript cannot replace authoritative SQLite
+history merely because its filesystem timestamp is newer.
 
 ### Feature flags
 

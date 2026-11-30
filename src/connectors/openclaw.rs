@@ -42,11 +42,19 @@ use super::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks,
 };
+#[cfg(feature = "openclaw-sqlite")]
+use super::sqlite_source::{SqliteSource, database_for_wal};
 use super::utils::{excluded_scan_paths_from_env, path_is_excluded, unwrap_skill_invocations};
 use super::{Connector, file_modified_since, flatten_content, parse_timestamp};
 use crate::types::{DetectionResult, NormalizedConversation, NormalizedMessage};
 
 pub struct OpenClawConnector;
+
+#[cfg(feature = "openclaw-sqlite")]
+struct OpenClawDatabaseSource {
+    source: SqliteSource,
+    emit: bool,
+}
 
 impl Default for OpenClawConnector {
     fn default() -> Self {
@@ -325,12 +333,20 @@ impl OpenClawConnector {
     fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let mut roots: Vec<ScanRoot> = Vec::new();
         if ctx.use_default_detection() {
-            if let Some(explicit) = Self::session_root_from_candidate(&ctx.data_dir)
-                && Self::looks_like_openclaw_storage(&explicit)
-                && explicit.exists()
-            {
-                roots.push(ScanRoot::local(explicit));
+            let explicit = Self::roots_from_scan_path(&ctx.data_dir);
+            if !explicit.is_empty() {
+                roots.extend(explicit.into_iter().map(ScanRoot::local));
             } else {
+                #[cfg(feature = "openclaw-sqlite")]
+                if !Self::sqlite_roots_from_scan_path(&ctx.data_dir).is_empty()
+                    || ctx.data_dir.file_name().is_some_and(|name| {
+                        name == Self::AGENT_DB_FILE_NAME || name == "openclaw-agent.sqlite-wal"
+                    })
+                {
+                    // A selected native database (or its removed WAL) cannot
+                    // also import unrelated JSONL stores from the live home.
+                    return roots;
+                }
                 roots.extend(
                     Self::find_agent_session_dirs()
                         .into_iter()
@@ -368,25 +384,8 @@ impl OpenClawConnector {
         let mut out = Vec::new();
 
         #[cfg(feature = "openclaw-sqlite")]
-        for root in Self::sqlite_source_roots(ctx) {
-            if path_is_excluded(&root.path, &excluded_paths) {
-                continue;
-            }
-            if root.path.is_file()
-                && file_modified_since(&root.path, ctx.since_ts)
-                && seen_files.insert(super::utils::dedupe_path_key(&root.path))
-            {
-                out.push(
-                    DiscoveredSourceFile::new(
-                        "openclaw",
-                        &root,
-                        root.path.clone(),
-                        DiscoveredSourceRole::SqliteDatabase,
-                        true,
-                    )
-                    .with_fs_metadata(),
-                );
-            }
+        for candidate in Self::sqlite_sources(ctx, &excluded_paths) {
+            out.extend(candidate.source.files().cloned());
         }
 
         for mut root in Self::source_roots(ctx) {
@@ -443,6 +442,17 @@ impl OpenClawConnector {
     fn sqlite_roots_from_scan_path(path: &Path) -> Vec<PathBuf> {
         let mut roots = Vec::new();
 
+        if let Some(database) = database_for_wal(path)
+            && database.file_name().and_then(|name| name.to_str()) == Some(Self::AGENT_DB_FILE_NAME)
+        {
+            // An exact watcher event, even after WAL removal, names only
+            // its owning database. Do not search sibling agents.
+            if database.is_file() {
+                roots.push(database);
+            }
+            return roots;
+        }
+
         if path.is_file() {
             if path.file_name().and_then(|n| n.to_str()) == Some(Self::AGENT_DB_FILE_NAME) {
                 roots.push(path.to_path_buf());
@@ -475,6 +485,58 @@ impl OpenClawConnector {
         roots
     }
 
+    /// Select native stores before applying incremental emission. A fresh
+    /// legacy migration copy still needs the unchanged native store's session
+    /// ownership, or it could replace authoritative SQLite history.
+    #[cfg(feature = "openclaw-sqlite")]
+    fn sqlite_sources(
+        ctx: &ScanContext,
+        excluded_paths: &[PathBuf],
+    ) -> Vec<OpenClawDatabaseSource> {
+        let mut legacy_agents = std::collections::HashSet::new();
+        for root in Self::source_roots(ctx) {
+            if path_is_excluded(&root.path, excluded_paths) {
+                continue;
+            }
+            let sessions = if root.path.is_file() {
+                root.path.parent().unwrap_or(&root.path)
+            } else {
+                &root.path
+            };
+            if Self::session_files(&root.path).iter().any(|file| {
+                !path_is_excluded(file, excluded_paths) && file_modified_since(file, ctx.since_ts)
+            }) && let Some(agent) = sessions.parent()
+            {
+                legacy_agents.insert(Self::agent_directory_key(agent));
+            }
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        Self::sqlite_source_roots(ctx)
+            .into_iter()
+            .filter_map(|root| {
+                let database = root.path.clone();
+                let source = SqliteSource::new("openclaw", root, database, excluded_paths)?;
+                if !seen.insert(super::utils::dedupe_path_key(&source.database.source_path)) {
+                    return None;
+                }
+                let emit = source.modified_since(ctx);
+                let owns_legacy = Self::migration_agent_directory(&source.database.source_path)
+                    .is_some_and(|directory| legacy_agents.contains(&directory));
+                (emit || owns_legacy).then_some(OpenClawDatabaseSource { source, emit })
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "openclaw-sqlite")]
+    fn migration_agent_directory(db: &Path) -> Option<PathBuf> {
+        // Bare database selections have no documented sibling sessions store.
+        db.parent()
+            .filter(|parent| parent.file_name().is_some_and(|name| name == "agent"))
+            .and_then(Path::parent)
+            .map(Self::agent_directory_key)
+    }
+
     /// SQLite store roots for this scan context (mirrors [`Self::source_roots`]).
     #[cfg(feature = "openclaw-sqlite")]
     fn sqlite_source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
@@ -483,7 +545,10 @@ impl OpenClawConnector {
             let scoped_to_jsonl = Self::session_root_from_candidate(&ctx.data_dir)
                 .is_some_and(|p| Self::looks_like_openclaw_storage(&p) && p.exists());
             let from_data = Self::sqlite_roots_from_scan_path(&ctx.data_dir);
-            if scoped_to_jsonl || !from_data.is_empty() {
+            let scoped_to_database = ctx.data_dir.file_name().is_some_and(|name| {
+                name == Self::AGENT_DB_FILE_NAME || name == "openclaw-agent.sqlite-wal"
+            });
+            if scoped_to_jsonl || scoped_to_database || !from_data.is_empty() {
                 // data_dir names one specific OpenClaw store: stay scoped to
                 // it and never mix in the machine's real ~/.openclaw stores.
                 roots.extend(from_data.into_iter().map(ScanRoot::local));
@@ -517,38 +582,14 @@ impl OpenClawConnector {
     fn scan_sqlite_stores(
         ctx: &ScanContext,
         excluded_paths: &[PathBuf],
-        hooks: &mut SourceScanHooks<'_>,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<std::collections::HashSet<(PathBuf, String)>> {
         let mut seen = std::collections::HashSet::new();
-        for root in Self::sqlite_source_roots(ctx) {
-            let db = &root.path;
-            if path_is_excluded(db, excluded_paths) {
-                continue;
-            }
-            if !db.is_file() || !file_modified_since(db, ctx.since_ts) {
-                continue;
-            }
-            let discovered = DiscoveredSourceFile::new(
-                "openclaw",
-                &root,
-                db.clone(),
-                DiscoveredSourceRole::SqliteDatabase,
-                true,
-            )
-            .with_fs_metadata();
-            if !hooks.should_scan(&discovered) {
-                continue;
-            }
+        for candidate in Self::sqlite_sources(ctx, excluded_paths) {
+            let db = &candidate.source.database.source_path;
             ctx.tick();
             let agent_directory = Self::agent_directory_from_db_path(db);
-            // Only the documented per-agent layout identifies a sibling
-            // sessions directory. Bare database selections cannot claim one.
-            let migration_agent_directory = db
-                .parent()
-                .filter(|parent| parent.file_name().is_some_and(|name| name == "agent"))
-                .and_then(Path::parent)
-                .map(Self::agent_directory_key);
+            let migration_agent_directory = Self::migration_agent_directory(db);
             match sqlite_store::extract_from_sqlite(db, &agent_directory) {
                 Ok(db_convs) => {
                     tracing::debug!(
@@ -557,23 +598,17 @@ impl OpenClawConnector {
                         path = %db.display(),
                         "openclaw: scanned sqlite transcript store"
                     );
-                    let emitted = db_convs.len();
                     for mut conv in db_convs {
-                        root.apply_workspace_rewrite(&mut conv);
                         if let (Some(directory), Some(sid)) = (
                             migration_agent_directory.as_ref(),
                             conv.metadata.get("session_id").and_then(|v| v.as_str()),
                         ) {
                             seen.insert((directory.clone(), sid.to_string()));
                         }
-                        on_conversation(conv)?;
-                    }
-                    if emitted > 0 && !discovered.fs_metadata_changed() {
-                        hooks.complete(&SourceCompletion {
-                            source: discovered,
-                            required_sidecars: Vec::new(),
-                            conversations_emitted: emitted,
-                        })?;
+                        if candidate.emit {
+                            candidate.source.root.apply_workspace_rewrite(&mut conv);
+                            on_conversation(conv)?;
+                        }
                     }
                 }
                 Err(err) => {
@@ -1181,7 +1216,10 @@ impl Connector for OpenClawConnector {
     }
 
     fn supports_source_boundaries(&self) -> bool {
-        true
+        // SQLite authority spans native and legacy files, and a WAL can first
+        // appear after a database-only receipt. The current receipt contract
+        // cannot prove either dependency unchanged.
+        !cfg!(feature = "openclaw-sqlite")
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1192,12 +1230,16 @@ impl Connector for OpenClawConnector {
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
+        #[cfg(feature = "openclaw-sqlite")]
+        let hooks = {
+            let _ = hooks;
+            &mut SourceScanHooks::default()
+        };
 
         // OpenClaw 2.0 SQLite stores first: sessions they cover must not be
         // double-indexed from leftover/partially-migrated JSONL files.
         #[cfg(feature = "openclaw-sqlite")]
-        let sqlite_sessions =
-            Self::scan_sqlite_stores(ctx, &excluded_paths, hooks, on_conversation)?;
+        let sqlite_sessions = Self::scan_sqlite_stores(ctx, &excluded_paths, on_conversation)?;
         #[cfg(not(feature = "openclaw-sqlite"))]
         let sqlite_sessions: std::collections::HashSet<(PathBuf, String)> =
             std::collections::HashSet::new();
@@ -2201,6 +2243,7 @@ mod tests {
         assert!(connector.scan(&ctx).unwrap().is_empty());
     }
 
+    #[cfg(not(feature = "openclaw-sqlite"))]
     #[test]
     fn explicit_jsonl_file_preserves_source_lifecycle_and_rewrites() {
         let tmp = TempDir::new().unwrap();
@@ -2482,7 +2525,13 @@ mod tests {
                 );
                 let connector = OpenClawConnector::new();
                 let discovered = connector.discover_source_files(&ctx).unwrap();
-                assert_eq!(discovered.len(), 1);
+                assert_eq!(
+                    discovered.len(),
+                    database_bundle_paths(&db)
+                        .iter()
+                        .filter(|path| path.is_file())
+                        .count()
+                );
                 assert_eq!(discovered[0].source_path, db);
                 assert_eq!(discovered[0].role, DiscoveredSourceRole::SqliteDatabase);
                 assert_eq!(discovered[0].origin, root.origin);
@@ -2559,7 +2608,10 @@ mod tests {
                 let discovered = connector.discover_source_files(&ctx).unwrap();
                 assert_eq!(
                     discovered.len(),
-                    4,
+                    3 + database_bundle_paths(&db)
+                        .iter()
+                        .filter(|path| path.is_file())
+                        .count(),
                     "declare native and legacy source bytes"
                 );
                 let second_source = discovered
@@ -2649,7 +2701,13 @@ mod tests {
                 assert_eq!(expected.len(), 1);
                 let ctx = ScanContext::with_roots(temp.path().join("state"), vec![root], None);
                 let discovered = connector.discover_source_files(&ctx).unwrap();
-                assert_eq!(discovered.len(), 1);
+                assert_eq!(
+                    discovered.len(),
+                    database_bundle_paths(&db)
+                        .iter()
+                        .filter(|path| path.is_file())
+                        .count()
+                );
                 assert_eq!(discovered[0].source_path, db);
                 assert_eq!(
                     serde_json::to_value(connector.scan(&ctx).unwrap()).unwrap(),
@@ -2740,12 +2798,19 @@ mod tests {
 
             let cutoff = 1_750_000_000_000_u64;
             let set_modified = |millis| {
-                fs::File::options()
-                    .write(true)
-                    .open(&db)
-                    .unwrap()
-                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(millis))
-                    .unwrap();
+                for path in database_bundle_paths(&db)
+                    .iter()
+                    .filter(|path| path.is_file())
+                {
+                    fs::File::options()
+                        .write(true)
+                        .open(path)
+                        .unwrap()
+                        .set_modified(
+                            std::time::UNIX_EPOCH + std::time::Duration::from_millis(millis),
+                        )
+                        .unwrap();
+                }
             };
             let snapshot = || {
                 (
@@ -2776,7 +2841,13 @@ mod tests {
 
             let changed = snapshot();
             let sources = connector.discover_source_files(&ctx).unwrap();
-            assert_eq!(sources.len(), 1);
+            assert_eq!(
+                sources.len(),
+                database_bundle_paths(&db)
+                    .iter()
+                    .filter(|path| path.is_file())
+                    .count()
+            );
             assert_eq!(sources[0].source_path, db);
             let convs = connector.scan(&ctx).unwrap();
             assert_eq!(
