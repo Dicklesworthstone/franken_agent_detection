@@ -78,6 +78,14 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Kiro: refresh session metadata and enforce its exclusions.** Exact JSON
+  metadata events, including deletion, select only their matching transcript.
+  Metadata-only changes participate in discovery and incremental scans;
+  excluded metadata cannot influence titles, workspaces or model attribution.
+  Canonical source ownership preserves narrow scopes across directory aliases.
+  Kiro uses the streaming boundary fallback so later metadata creation cannot
+  be hidden by an unchanged transcript receipt.
+
 - **Kimi: replay metadata events without widening session scope.** Discovery
   and scanning now share one source selection. State-only changes and exact
   state-file creation/deletion events refresh their owning histories, including

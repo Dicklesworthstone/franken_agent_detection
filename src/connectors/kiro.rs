@@ -45,10 +45,7 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use super::jsonl::JsonlLines;
-use super::scan::{
-    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
-    SourceScanHooks,
-};
+use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
 use super::utils::{
     dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, read_capped,
     unwrap_skill_invocations,
@@ -102,7 +99,10 @@ impl KiroConnector {
             || (path
                 .extension()
                 .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
+                .is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("jsonl")
+                        || extension.eq_ignore_ascii_case("json")
+                })
                 && path.parent().is_some_and(Self::is_cli_sessions_dir))
         {
             return Some(path.to_path_buf());
@@ -135,15 +135,77 @@ impl KiroConnector {
                 }
             }
         }
-        roots.sort_by(|a, b| a.path.cmp(&b.path));
+        // Compare resolved scope depth so a long directory alias cannot
+        // outrank an exact source. Select ownership before freshness to keep
+        // each source's origin and workspace mapping stable.
+        roots.sort_by_cached_key(|root| {
+            (
+                std::cmp::Reverse(Self::source_identity(&root.path).components().count()),
+                root.path.clone(),
+            )
+        });
         roots.dedup_by(|a, b| a.path == b.path);
         roots
+    }
+
+    /// A metadata event selects its transcript even after the sidecar is removed.
+    fn metadata_event_transcript(path: &Path) -> Option<PathBuf> {
+        (!path.is_dir()
+            && path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("json")))
+        .then(|| path.with_extension("jsonl"))
+    }
+
+    fn selected_metadata(file: &Path, excluded_paths: &[PathBuf]) -> Option<PathBuf> {
+        let sidecar = file.with_extension("json");
+        (!path_is_excluded(&sidecar, excluded_paths) && sidecar.is_file()).then_some(sidecar)
+    }
+
+    fn source_identity(file: &Path) -> PathBuf {
+        // Ancestor-directory aliases must share one owner as well as leaf
+        // symlinks; retain original paths in the emitted source descriptors.
+        fs::canonicalize(file).unwrap_or_else(|_| {
+            // Deleted metadata events still resolve through their existing
+            // parent, so aliases retain the same identity and scope depth.
+            file.parent()
+                .and_then(|parent| fs::canonicalize(parent).ok())
+                .zip(file.file_name())
+                .map_or_else(|| dedupe_path_key(file), |(parent, name)| parent.join(name))
+        })
+    }
+
+    fn metadata_events(roots: &[ScanRoot], excluded_paths: &[PathBuf]) -> HashSet<PathBuf> {
+        roots
+            .iter()
+            .filter(|root| !path_is_excluded(&root.path, excluded_paths))
+            .filter_map(|root| Self::metadata_event_transcript(&root.path))
+            .filter(|file| !path_is_excluded(file, excluded_paths))
+            .map(|file| Self::source_identity(&file))
+            .collect()
+    }
+
+    fn source_modified_since(
+        file: &Path,
+        sidecar: Option<&Path>,
+        since_ts: Option<i64>,
+        metadata_event: bool,
+    ) -> bool {
+        // An exact metadata event is change evidence even after deletion,
+        // including when an overlapping root owns an alias of the transcript.
+        // Timestamp-only directory scans cannot observe an absent sidecar.
+        metadata_event
+            || file_modified_since(file, since_ts)
+            || sidecar.is_some_and(|path| file_modified_since(path, since_ts))
     }
 
     /// Enumerate the non-empty `*.jsonl` session logs under `root`
     /// (recursively), in deterministic order. Empty (0-byte) logs are
     /// skipped: they yield no conversations by contract.
     pub(crate) fn session_files(root: &Path) -> Vec<PathBuf> {
+        let target = Self::metadata_event_transcript(root);
+        let root = target.as_deref().unwrap_or(root);
         let mut out = Vec::new();
         if !root.exists() {
             return out;
@@ -167,7 +229,11 @@ impl KiroConnector {
     /// Parse one Kiro CLI `<uuid>.jsonl` log (with its optional `<uuid>.json`
     /// metadata sidecar) into a normalized conversation. `None` for
     /// unreadable files or logs that yield no messages.
-    fn parse_session_file(root: &ScanRoot, file: &Path) -> Option<NormalizedConversation> {
+    fn parse_session_file(
+        root: &ScanRoot,
+        file: &Path,
+        sidecar: Option<&Path>,
+    ) -> Option<NormalizedConversation> {
         let handle = match fs::File::open(file) {
             Ok(handle) => handle,
             Err(error) => {
@@ -179,7 +245,7 @@ impl KiroConnector {
                 return None;
             }
         };
-        Self::parse_session_reader(root, file, BufReader::new(handle))
+        Self::parse_session_reader(root, file, BufReader::new(handle), sidecar)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -187,6 +253,7 @@ impl KiroConnector {
         root: &ScanRoot,
         file: &Path,
         reader: impl BufRead,
+        sidecar: Option<&Path>,
     ) -> Option<NormalizedConversation> {
         let source_path = file.to_path_buf();
 
@@ -203,11 +270,10 @@ impl KiroConnector {
                     .map(ToString::to_string)
             });
 
-        // Metadata sidecar: `<stem>.json` alongside the `.jsonl` log.
-        let sidecar = file.with_extension("json");
-        let meta = read_capped(&sidecar)
-            .ok()
-            .flatten()
+        // Use only the metadata admitted by the scan's exclusion policy.
+        // Rediscovering the sidecar here would reopen excluded files.
+        let meta = sidecar
+            .and_then(|path| read_capped(path).ok().flatten())
             .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok());
 
         let created_val = meta.as_ref().and_then(|m| m.get("created_at"));
@@ -425,95 +491,79 @@ impl Connector for KiroConnector {
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
-        self.scan_with_source_boundaries(ctx, &mut SourceScanHooks::default(), on_conversation)
-    }
-
-    fn supports_source_boundaries(&self) -> bool {
-        true
-    }
-
-    fn scan_with_source_boundaries(
-        &self,
-        ctx: &ScanContext,
-        hooks: &mut SourceScanHooks<'_>,
-        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
-    ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
+        let roots = Self::source_roots(ctx);
+        let metadata_events = Self::metadata_events(&roots, &excluded_paths);
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
-        for root in Self::source_roots(ctx) {
+        for root in roots {
+            if path_is_excluded(&root.path, &excluded_paths) {
+                continue;
+            }
             for file in Self::session_files(&root.path) {
-                if !seen_files.insert(dedupe_path_key(&file)) {
-                    continue;
-                }
                 if path_is_excluded(&file, &excluded_paths) {
                     continue;
                 }
-                if !file_modified_since(&file, ctx.since_ts) {
+                let identity = Self::source_identity(&file);
+                let metadata_event = metadata_events.contains(&identity);
+                if !seen_files.insert(identity) {
                     continue;
                 }
-                // Pre-parse identity, mirrored from discover_source_files()
-                // (FAD#22). The .json sidecar feeds title/cwd projection, so
-                // its fingerprint is part of what authorizes a future skip.
-                let discovered = DiscoveredSourceFile::new(
-                    "kiro",
-                    &root,
-                    file.clone(),
-                    DiscoveredSourceRole::PrimarySessionLog,
-                    true,
-                )
-                .with_fs_metadata();
-                let sidecar = file.with_extension("json");
-                let sidecar_discovered =
-                    (sidecar.exists() && !path_is_excluded(&sidecar, &excluded_paths)).then(|| {
-                        DiscoveredSourceFile::new(
-                            "kiro",
-                            &root,
-                            sidecar,
-                            DiscoveredSourceRole::MetadataSidecar,
-                            false,
-                        )
-                        .with_fs_metadata()
-                    });
-                if !hooks.should_scan(&discovered) {
+                let sidecar = Self::selected_metadata(&file, &excluded_paths);
+                if !Self::source_modified_since(
+                    &file,
+                    sidecar.as_deref(),
+                    ctx.since_ts,
+                    metadata_event,
+                ) {
                     continue;
                 }
                 ctx.tick();
-                if let Some(mut conversation) = Self::parse_session_file(&root, &file) {
+                if let Some(mut conversation) =
+                    Self::parse_session_file(&root, &file, sidecar.as_deref())
+                {
                     root.apply_workspace_rewrite(&mut conversation);
                     on_conversation(conversation)?;
-                    let changed = discovered.fs_metadata_changed()
-                        || sidecar_discovered
-                            .as_ref()
-                            .is_some_and(DiscoveredSourceFile::fs_metadata_changed);
-                    if !changed {
-                        hooks.complete(&SourceCompletion {
-                            source: discovered,
-                            required_sidecars: sidecar_discovered.into_iter().collect(),
-                            conversations_emitted: 1,
-                        })?;
-                    }
                 }
             }
         }
         Ok(())
     }
 
+    fn supports_source_boundaries(&self) -> bool {
+        // A .json metadata snapshot can first appear after its transcript was
+        // indexed. Existing-file receipts cannot represent that absence, so
+        // the trait's streaming fallback must not consult a stale skip ledger.
+        false
+    }
+
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
+        let roots = Self::source_roots(ctx);
+        let metadata_events = Self::metadata_events(&roots, &excluded_paths);
         let mut out = Vec::new();
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
-        for root in Self::source_roots(ctx) {
+        for root in roots {
+            if path_is_excluded(&root.path, &excluded_paths) {
+                continue;
+            }
             for file in Self::session_files(&root.path) {
-                if !seen_files.insert(dedupe_path_key(&file)) {
-                    continue;
-                }
                 if path_is_excluded(&file, &excluded_paths) {
                     continue;
                 }
-                if !file_modified_since(&file, ctx.since_ts) {
+                let identity = Self::source_identity(&file);
+                let metadata_event = metadata_events.contains(&identity);
+                if !seen_files.insert(identity) {
                     continue;
                 }
-                let sidecar = file.with_extension("json");
+                let sidecar = Self::selected_metadata(&file, &excluded_paths);
+                if !Self::source_modified_since(
+                    &file,
+                    sidecar.as_deref(),
+                    ctx.since_ts,
+                    metadata_event,
+                ) {
+                    continue;
+                }
                 out.push(
                     DiscoveredSourceFile::new(
                         "kiro",
@@ -524,7 +574,7 @@ impl Connector for KiroConnector {
                     )
                     .with_fs_metadata(),
                 );
-                if sidecar.exists() && !path_is_excluded(&sidecar, &excluded_paths) {
+                if let Some(sidecar) = sidecar {
                     out.push(
                         DiscoveredSourceFile::new(
                             "kiro",
@@ -547,7 +597,7 @@ fn is_nonempty_jsonl(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
-        && fs::metadata(path).is_ok_and(|meta| meta.len() > 0)
+        && fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
 }
 
 /// Interpret a Kiro timestamp as epoch milliseconds.
@@ -716,8 +766,10 @@ mod tests {
     use std::cell::Cell;
     use std::io::{self, Cursor, Read};
     use std::rc::Rc;
+    use std::sync::Arc;
 
     use super::*;
+    use crate::connectors::SourceScanHooks;
     use tempfile::TempDir;
 
     fn kiro_cli_dir(tmp: &TempDir) -> PathBuf {
@@ -998,7 +1050,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_utf8_line_preserves_later_messages_and_source_completion() {
+    fn corrupt_utf8_line_preserves_later_messages_without_source_receipts() {
         let tmp = TempDir::new().unwrap();
         let cli = kiro_cli_dir(&tmp);
         let file = cli.join("recoverable.jsonl");
@@ -1030,7 +1082,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(conversations.len(), 1);
-        assert_eq!(completed, std::slice::from_ref(&file));
+        assert!(completed.is_empty());
         let messages = &conversations[0].messages;
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].content, "before");
@@ -1080,7 +1132,7 @@ mod tests {
             "{\"version\":\"v1\",\"kind\":\"Prompt\",\"data\":{\"content\":\"complete prefix\"}}\n",
             "{\"version\":\"v1\",\"kind\":\"AssistantMessage\",\"data\":{\"content\":\"partial",
         );
-        let healthy = KiroConnector::parse_session_reader(&root, &file, Cursor::new(prefix))
+        let healthy = KiroConnector::parse_session_reader(&root, &file, Cursor::new(prefix), None)
             .expect("a clean EOF retains the complete record and ignores malformed JSON");
         assert_eq!(healthy.messages[0].content, "complete prefix");
         for kind in [
@@ -1097,6 +1149,7 @@ mod tests {
                     kind,
                     attempts: Rc::clone(&attempts),
                 },
+                None,
             );
             assert!(
                 conversation.is_none(),
@@ -1116,21 +1169,23 @@ mod tests {
         write(&failed, bytes);
         write(&healthy, bytes);
         let saved = cli.join("saved-original");
-        let ctx = ScanContext::local_default(cli, None);
+        let failed_at_tick = failed.clone();
+        let saved_at_tick = saved.clone();
+        let ctx = ScanContext::local_default(cli, None).with_progress_tick(Arc::new(move || {
+            if failed_at_tick.is_file() {
+                // Make the selected source unreadable immediately before parsing.
+                fs::rename(&failed_at_tick, &saved_at_tick).unwrap();
+                fs::create_dir(&failed_at_tick).unwrap();
+            }
+        }));
         let mut emitted = Vec::new();
         let mut completed = Vec::new();
         KiroConnector::new()
             .scan_with_source_boundaries(
                 &ctx,
                 &mut SourceScanHooks {
-                    should_scan_source: Some(&mut |source| {
-                        if source.source_path == failed {
-                            // Make the admitted source unreadable immediately
-                            // before parsing, without permission assumptions.
-                            fs::rename(&failed, &saved).unwrap();
-                            fs::create_dir(&failed).unwrap();
-                        }
-                        true
+                    should_scan_source: Some(&mut |_| {
+                        panic!("Kiro must not consult incomplete source receipts");
                     }),
                     on_source_complete: Some(&mut |completion| {
                         completed.push(completion.source.source_path.clone());
@@ -1144,7 +1199,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(emitted, std::slice::from_ref(&healthy));
-        assert_eq!(completed, std::slice::from_ref(&healthy));
+        assert!(completed.is_empty());
         assert_eq!(fs::read_to_string(saved).unwrap(), bytes);
         assert_eq!(fs::read_to_string(healthy).unwrap(), bytes);
     }

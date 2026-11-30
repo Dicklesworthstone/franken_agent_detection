@@ -208,7 +208,7 @@ fn kiro_storage_child() {
             .unwrap();
         let expected_files: Vec<_> = expected_file.into_iter().collect();
         assert_eq!(emitted, expected_files);
-        assert_eq!(completions, expected_files);
+        assert!(completions.is_empty());
     }
 
     #[cfg(not(feature = "connectors"))]
