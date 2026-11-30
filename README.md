@@ -184,6 +184,13 @@ Beyond `scan`:
 | `ScanContext::with_progress_tick` (`progress_tick`) | Host stall-watchdog liveness callback (`cass#373 Variant A`), invoked per scanned source/session across all 34 connectors |
 | `CASS_EXCLUDE_PATHS` | Comma/newline-separated files or directories that all 34 connectors skip before opening or parsing them. Entries match whole path components; relative, `..` and symlinked spellings of an existing directory match too. Exact Codex JSONL exclusions cover both the plain and compressed (`.jsonl.zst`) representation |
 
+Workspace rewrites use literal path prefixes with separator boundaries. The
+longest applicable prefix wins; equal prefixes keep the first applicable rule
+in the supplied order. Absolute, relative, drive-relative and UNC prefixes stay
+distinct, and the unmatched suffix retains its original spelling. The cached
+rewrite path follows the same rules as `PathMapping::apply`, including when a
+caller edits the public `ScanRoot::workspace_rewrites` list after a scan.
+
 Aider accepts an exact `.aider.chat.history.md` as its scan context, including
 an intentionally selected archived copy. A missing exact file yields no
 history. Directory contexts keep the existing Cass state-directory fallback,

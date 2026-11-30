@@ -78,6 +78,13 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Workspace attribution: keep cached and direct rewrites consistent.** The
+  prefix trie now uses the literal `PathMapping` contract, distinguishes
+  absolute/relative/drive-relative/UNC paths, preserves the unmatched suffix,
+  and keeps the first applicable rule for equal prefixes. Direct edits to the
+  public mapping list no longer reuse a stale cached rule. Original workspace
+  provenance remains available in `metadata.cass.workspace_original`.
+
 - **ChatGPT: replay exact native sources without duplicate conversations.**
   Exact plaintext and encrypted file roots preserve their storage version,
   exclusions and source receipts. Canonical ownership deduplicates overlapping

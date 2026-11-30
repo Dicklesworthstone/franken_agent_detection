@@ -1,29 +1,8 @@
 //! Prefix trie for workspace path rewriting.
 
-use crate::types::{PathMapping, agent_name_matches_filter};
+use crate::types::PathMapping;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-
-/// A mapping entry stored at trie nodes.
-#[derive(Debug, Clone)]
-struct TrieMapping {
-    /// Target path prefix to rewrite to.
-    to: Box<str>,
-    /// Optional agent filter (None = applies to all).
-    agents: Option<Vec<String>>,
-}
-
-impl TrieMapping {
-    fn applies_to_agent(&self, agent: Option<&str>) -> bool {
-        match (&self.agents, agent) {
-            (None, _) => true,
-            (Some(_), None) => false,
-            (Some(agents), Some(a)) => agents
-                .iter()
-                .any(|allowed| agent_name_matches_filter(allowed, a)),
-        }
-    }
-}
 
 /// Trie node for path component matching.
 #[derive(Debug, Default)]
@@ -31,7 +10,7 @@ struct PathTrieNode {
     /// Children indexed by path component.
     children: HashMap<Box<str>, Self>,
     /// Mappings at this node (multiple mappings can share a prefix with different agent filters).
-    mappings: Vec<TrieMapping>,
+    mappings: Vec<PathMapping>,
 }
 
 /// Prefix trie optimized for workspace path rewriting.
@@ -78,7 +57,8 @@ impl PathTrie {
             current = current.children.entry(component.into()).or_default();
         }
 
-        current.mappings.push(TrieMapping {
+        current.mappings.push(PathMapping {
+            from: from.into(),
             to: to.into(),
             agents,
         });
@@ -89,51 +69,41 @@ impl PathTrie {
     pub fn lookup(&self, path: &str, agent: Option<&str>) -> String {
         self.lookup_count.fetch_add(1, Ordering::Relaxed);
 
-        let components = Self::split_path(path);
+        let mut components = path.split(['/', '\\']).filter(|s| !s.is_empty());
         let mut current = &self.root;
-        let mut best_match: Option<(&TrieMapping, usize)> = None;
+        let mut best_prefix_len = None;
+        let mut rewritten = None;
 
-        // Check root-level mappings (empty prefix)
-        for mapping in &current.mappings {
-            if mapping.applies_to_agent(agent) {
-                best_match = Some((mapping, 0));
-            }
-        }
-
-        // Walk the trie as deep as possible, tracking the deepest matching mapping
-        for (depth, component) in components.iter().enumerate() {
-            match current.children.get(*component) {
-                Some(child) => {
-                    current = child;
-                    let current_depth = depth + 1;
-
-                    for mapping in &current.mappings {
-                        if mapping.applies_to_agent(agent) {
-                            best_match = Some((mapping, current_depth));
-                        }
-                    }
+        loop {
+            // Components are only an index into candidate rules. Use the
+            // literal PathMapping contract to distinguish rooted, relative,
+            // drive-relative and UNC paths, and retain the original suffix.
+            // Equal prefixes keep the first applicable rule, just as the
+            // stable longest-prefix ordering in ScanRoot's linear path does.
+            for mapping in &current.mappings {
+                if best_prefix_len.is_some_and(|length| length >= mapping.from.len())
+                    || !mapping.applies_to_agent(agent)
+                {
+                    continue;
                 }
-                None => break,
+                if let Some(candidate) = mapping.apply(path) {
+                    best_prefix_len = Some(mapping.from.len());
+                    rewritten = Some(candidate);
+                }
             }
+
+            let Some(component) = components.next() else {
+                break;
+            };
+            let Some(child) = current.children.get(component) else {
+                break;
+            };
+            current = child;
         }
 
-        // Apply the best match if found
-        if let Some((mapping, depth)) = best_match {
+        if let Some(rewritten) = rewritten {
             self.hit_count.fetch_add(1, Ordering::Relaxed);
-
-            let remaining: Vec<&str> = components.into_iter().skip(depth).collect();
-            if remaining.is_empty() {
-                return mapping.to.to_string();
-            }
-
-            let sep = if path.contains('\\') { '\\' } else { '/' };
-            let remainder = remaining.join(&sep.to_string());
-
-            if mapping.to.ends_with('/') || mapping.to.ends_with('\\') {
-                format!("{}{}", mapping.to, remainder)
-            } else {
-                format!("{}{}{}", mapping.to, sep, remainder)
-            }
+            rewritten
         } else {
             path.to_string()
         }

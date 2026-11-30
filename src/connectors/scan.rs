@@ -29,7 +29,7 @@ pub struct ScanRoot {
     pub mirrored_source_path: Option<String>,
 
     /// Cached trie for fast workspace rewriting.
-    rewrite_trie: OnceCell<Arc<PathTrie>>,
+    rewrite_trie: OnceCell<(Vec<PathMapping>, PathTrie)>,
 }
 
 impl Clone for ScanRoot {
@@ -142,9 +142,17 @@ impl ScanRoot {
     }
 
     /// Get or build the cached rewrite trie.
-    fn get_trie(&self) -> &Arc<PathTrie> {
-        self.rewrite_trie
-            .get_or_init(|| Arc::new(PathTrie::from_mappings(&self.workspace_rewrites)))
+    fn get_trie(&self) -> Option<&PathTrie> {
+        let (mappings, trie) = self.rewrite_trie.get_or_init(|| {
+            (
+                self.workspace_rewrites.clone(),
+                PathTrie::from_mappings(&self.workspace_rewrites),
+            )
+        });
+        // The mapping vector is public and may be edited directly after a
+        // lookup. Builders invalidate the cache; direct edits use the linear
+        // path until a builder or clone creates a fresh cache.
+        (mappings == &self.workspace_rewrites).then_some(trie)
     }
 
     /// Apply workspace rewriting rules to a path.
@@ -154,8 +162,10 @@ impl ScanRoot {
             return path.to_string();
         }
 
-        let trie = self.get_trie();
-        trie.lookup(path, agent)
+        self.get_trie().map_or_else(
+            || self.rewrite_workspace_linear(path, agent),
+            |trie| trie.lookup(path, agent),
+        )
     }
 
     /// Apply workspace rewriting using linear search (original algorithm).
