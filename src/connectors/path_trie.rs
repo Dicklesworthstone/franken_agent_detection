@@ -101,12 +101,13 @@ impl PathTrie {
             current = child;
         }
 
-        if let Some(rewritten) = rewritten {
-            self.hit_count.fetch_add(1, Ordering::Relaxed);
-            rewritten
-        } else {
-            path.to_string()
-        }
+        rewritten.map_or_else(
+            || path.to_string(),
+            |rewritten| {
+                self.hit_count.fetch_add(1, Ordering::Relaxed);
+                rewritten
+            },
+        )
     }
 
     /// Get lookup statistics for observability.

@@ -355,9 +355,9 @@ impl OpenHandsConnector {
             // Preserve corrupt-event recovery without swallowing an actual
             // filesystem read failure whose kind happens to be InvalidData.
             Err(error)
-                if error
-                    .get_ref()
-                    .is_some_and(|cause| cause.is::<std::str::Utf8Error>()) =>
+                if error.get_ref().is_some_and(
+                    <dyn std::error::Error + Send + Sync>::is::<std::str::Utf8Error>,
+                ) =>
             {
                 return Ok(None);
             }

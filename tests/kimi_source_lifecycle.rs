@@ -387,9 +387,9 @@ fn directory_aliases_share_one_wire_and_deleted_state_event_identity() {
     std::os::unix::fs::symlink(&store, &alias).unwrap();
     let event = alias.join("selected/state.json");
     let roots = vec![
-        ScanRoot::local(store.clone()),
-        ScanRoot::local(event.clone()),
-        ScanRoot::local(wire.clone()),
+        ScanRoot::local(store),
+        ScanRoot::local(event),
+        ScanRoot::local(wire),
     ];
     let ctx = ScanContext::with_roots(PathBuf::new(), roots, Some(i64::MAX));
     let connector = KimiConnector::new();

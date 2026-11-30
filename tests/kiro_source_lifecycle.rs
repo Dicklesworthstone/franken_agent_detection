@@ -145,7 +145,7 @@ fn exact_transcript_and_metadata_roots_keep_scope_identity_and_provenance() {
 
     for target in [&file, &sidecar] {
         let root = ScanRoot::remote(
-            target.to_path_buf(),
+            target.clone(),
             Origin::remote("fixture-host"),
             Some(Platform::Linux),
         )
@@ -176,7 +176,7 @@ fn exact_transcript_and_metadata_roots_keep_scope_identity_and_provenance() {
             "/remote/project"
         );
         let local = connector
-            .scan(&ScanContext::local_default(target.to_path_buf(), None))
+            .scan(&ScanContext::local_default(target.clone(), None))
             .unwrap();
         assert_eq!(local.len(), 1);
         assert_eq!(local[0].external_id, original.external_id);

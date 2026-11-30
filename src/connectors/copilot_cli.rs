@@ -868,10 +868,10 @@ impl CopilotCliConnector {
             })
             .unwrap_or_default();
         if !error.trim().is_empty() && error != content {
-            if !content.trim().is_empty() {
-                content.push('\n');
-            } else {
+            if content.trim().is_empty() {
                 content.clear();
+            } else {
+                content.push('\n');
             }
             content.push_str(&error);
         }

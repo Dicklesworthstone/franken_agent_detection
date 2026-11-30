@@ -222,7 +222,7 @@ pub(crate) fn read_capped(path: &Path) -> std::io::Result<Option<String>> {
 
 /// Read a binary session-store file under the same enforced byte budget.
 ///
-/// Encrypted ChatGPT histories must remain bytes until authenticated decryption;
+/// Encrypted `ChatGPT` histories must remain bytes until authenticated decryption;
 /// this bound applies before allocating a plaintext buffer.
 #[cfg(feature = "chatgpt")]
 pub(crate) fn read_capped_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {

@@ -92,7 +92,7 @@ fn exact_transcript_and_summary_events_keep_scope_provenance_and_rewrites() {
 
     for path in [&primary, &fallback, &metadata] {
         let root = ScanRoot::remote(
-            path.to_path_buf(),
+            path.clone(),
             Origin::remote("fixture-host"),
             Some(Platform::Linux),
         )

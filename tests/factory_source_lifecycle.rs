@@ -66,7 +66,7 @@ fn exact_transcript_and_settings_roots_keep_history_scope_and_remote_provenance(
 
     for target in [&selected, &sidecar] {
         let root = ScanRoot::remote(
-            target.to_path_buf(),
+            target.clone(),
             Origin::remote("fixture-host"),
             Some(Platform::Linux),
         )
@@ -104,7 +104,7 @@ fn exact_transcript_and_settings_roots_keep_history_scope_and_remote_provenance(
             "History of selected.with.dots"
         );
 
-        let local = ScanContext::local_default(target.to_path_buf(), None);
+        let local = ScanContext::local_default(target.clone(), None);
         assert_eq!(connector.scan(&local).unwrap().len(), 1);
     }
 }

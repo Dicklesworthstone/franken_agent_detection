@@ -1,4 +1,4 @@
-//! Native ChatGPT file events preserve scope, encryption, and source receipts.
+//! Native `ChatGPT` file events preserve scope, encryption, and source receipts.
 #![cfg(feature = "chatgpt")]
 
 use std::fs;

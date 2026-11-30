@@ -67,7 +67,7 @@ fn oversized_line_discards_its_source_without_hiding_a_healthy_sibling() {
         error.downcast_ref::<io::Error>().unwrap().kind(),
         io::ErrorKind::InvalidData
     );
-    assert_eq!(emitted, [healthy.clone()]);
+    assert_eq!(emitted.as_slice(), std::slice::from_ref(&healthy));
     assert_eq!(completed, [healthy]);
     assert_eq!(fs::metadata(&oversized).unwrap().len(), source_len);
 }

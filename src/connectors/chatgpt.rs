@@ -558,7 +558,7 @@ impl ChatGptConnector {
     /// Parse a conversation file (JSON or encrypted data format)
     fn parse_conversation_file(
         &self,
-        path: &PathBuf,
+        path: &Path,
         _since_ts: Option<i64>,
         is_encrypted: bool,
     ) -> Result<Option<NormalizedConversation>> {
@@ -942,9 +942,8 @@ impl ChatGptConnector {
             let Some(mut conversation) = Self::project_conversation(&value, path, false) else {
                 return Ok(());
             };
-            conversation.external_id = Some(match Self::export_conversation_id(&value) {
-                Some(id) => id.to_string(),
-                None => {
+            conversation.external_id = Some(Self::export_conversation_id(&value).map_or_else(
+                || {
                     let base = format!("chatgpt-export:{source_key}:{index}");
                     let mut id = base.clone();
                     let mut collision = 0;
@@ -953,8 +952,9 @@ impl ChatGptConnector {
                         id = format!("{base}:{collision}");
                     }
                     id
-                }
-            });
+                },
+                str::to_string,
+            ));
             conversation.metadata["source"] = Value::String("chatgpt_export".to_string());
             conversation.metadata["export_index"] = serde_json::json!(index);
             on_conversation(conversation)?;

@@ -1,4 +1,4 @@
-//! OpenHands watcher events, incremental reconstruction and resume safety.
+//! `OpenHands` watcher events, incremental reconstruction and resume safety.
 #![cfg(feature = "connectors")]
 
 use std::fs::{self, File, FileTimes};

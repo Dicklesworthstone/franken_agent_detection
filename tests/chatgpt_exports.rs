@@ -1,4 +1,4 @@
-//! Explicit ChatGPT exports share native normalization and truthful source receipts.
+//! Explicit `ChatGPT` exports share native normalization and truthful source receipts.
 #![cfg(feature = "chatgpt")]
 
 use std::cell::Cell;
@@ -219,7 +219,7 @@ fn only_an_explicit_conventional_export_file_is_admitted() {
     assert_eq!(conversations[0].external_id.as_deref(), Some("selected"));
     assert_eq!(
         connector
-            .scan(&ScanContext::local_default(source.clone(), None))
+            .scan(&ScanContext::local_default(source, None))
             .unwrap()
             .len(),
         1
@@ -487,7 +487,10 @@ fn freshness_replays_complete_exports_and_source_changes_withhold_receipts() {
             },
             &mut |conversation| {
                 assert_eq!(conversation.messages.len(), 2);
-                assert_eq!(conversation.messages[0].created_at, Some(OLD as i64));
+                assert_eq!(
+                    conversation.messages[0].created_at,
+                    Some(i64::try_from(OLD).unwrap())
+                );
                 delivered += 1;
                 if delivered == 1 {
                     modified(&source, NEW + 1000);

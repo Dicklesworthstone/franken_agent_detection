@@ -4,6 +4,7 @@
 #![cfg(feature = "connectors")]
 
 use std::cell::RefCell;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -14,13 +15,14 @@ use franken_agent_detection::{
 use serde_json::{Value, json};
 
 fn event(kind: &str, id: &str, data: Value) -> Value {
-    json!({
+    let mut envelope = json!({
         "type": kind,
         "id": id,
         "parentId": null,
-        "timestamp": "2026-03-01T10:00:00Z",
-        "data": data
-    })
+        "timestamp": "2026-03-01T10:00:00Z"
+    });
+    envelope["data"] = data;
+    envelope
 }
 
 fn write_events(base: &Path, session: &str, events: &[Value]) -> PathBuf {
@@ -29,10 +31,10 @@ fn write_events(base: &Path, session: &str, events: &[Value]) -> PathBuf {
         .join(session)
         .join("events.jsonl");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let content = events
-        .iter()
-        .map(|row| format!("{row}\n"))
-        .collect::<String>();
+    let mut content = String::new();
+    for row in events {
+        writeln!(content, "{row}").unwrap();
+    }
     fs::write(&path, content).unwrap();
     path
 }
