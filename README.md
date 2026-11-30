@@ -375,6 +375,12 @@ token estimates. State created after source selection is picked up by the next
 scan. This connector uses the streaming boundary fallback because a
 transcript-only receipt cannot certify optional metadata that appears later.
 
+Whole-home SSH mirrors also retain the shared Codebuff / Freebuff store inside
+its selected copied home. Retained home basenames and explicit contents-only
+copies preserve source provenance and workspace mappings. Missing, malformed
+or symlinked selections do not fall back to unrelated container histories;
+exclusions still apply to the home, transcript and optional state separately.
+
 Continue reads IDE and CLI snapshots from
 `~/.continue/sessions/<sessionId>.json`, or `CONTINUE_GLOBAL_DIR/sessions`.
 Explicit home, global-home, session-directory and exact-file scopes stay

@@ -89,6 +89,12 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Codebuff / Freebuff: preserve whole-home SSH mirrors.** Restore native
+  histories inside explicitly selected Linux, macOS, Windows and tilde home
+  copies while keeping retained basenames and contents-only copies scoped.
+  Reject malformed identities and symlinked boundaries without falling back to
+  container siblings, retaining the metadata exclusion and freshness contract.
+
 - **Pi and OMP: ingest selected remote session files and preserve profiles.**
   Resolve exact JSONL and subagent copies inside opaque mirror containers,
   preserve native/XDG OMP profile identity, and retain whole-application,

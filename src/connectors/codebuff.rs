@@ -7,6 +7,8 @@
 //! No per-chat writer/version marker exists: this connector names the lineage,
 //! never the writing binary. The transcript is an unversioned `ChatMessage[]`.
 
+mod mirror;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -123,7 +125,7 @@ impl CodebuffConnector {
         // A qualified transport container must resolve its selected store;
         // rejection must not fall through to another local-looking child.
         let (directory, depth) = if root.origin.is_remote() && root.mirrored_source_path.is_some() {
-            let Some(projects) = root.mirrored_store(&[".config", "manicode", "projects"]) else {
+            let Some(projects) = mirror::projects(root) else {
                 return Ok(Vec::new());
             };
             (projects, 4)
