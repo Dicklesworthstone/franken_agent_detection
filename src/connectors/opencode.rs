@@ -35,6 +35,7 @@ use anyhow::{Context, Result};
 use frankensqlite::compat::{OpenFlags, ParamValue, RowExt};
 use frankensqlite::{Row, SqliteValue, params};
 
+use super::sqlite_source::{SqliteSource, database_for_wal};
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
 use super::utils::read_capped;
 
@@ -270,34 +271,66 @@ impl OpenCodeConnector {
         }
     }
 
-    fn sqlite_source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
-        let mut db_candidates: Vec<ScanRoot> = Vec::new();
-        if ctx.data_dir.extension().is_some_and(|ext| ext == "db") {
-            db_candidates.push(ScanRoot::local(ctx.data_dir.clone()));
-        } else if !ctx.data_dir.as_os_str().is_empty() {
-            db_candidates.push(ScanRoot::local(ctx.data_dir.join("opencode.db")));
+    /// A watcher may report a WAL after a checkpoint has removed it.
+    fn only_wal_events(ctx: &ScanContext) -> bool {
+        if ctx.use_default_detection() {
+            database_for_wal(&ctx.data_dir).is_some()
+        } else {
+            ctx.scan_roots
+                .iter()
+                .all(|root| database_for_wal(&root.path).is_some())
         }
+    }
 
-        if !ctx.use_default_detection() {
-            for scan_root in &ctx.scan_roots {
-                let mut candidates = Vec::new();
-                for store in [
-                    &[".local", "share", "opencode"][..],
-                    &[".config", "opencode"][..],
-                    &["Library", "Application Support", "opencode"][..],
-                    &["AppData", "Roaming", "opencode"][..],
-                ] {
-                    if let Some(mirrored) = scan_root.mirrored_store(store) {
-                        candidates.push(mirrored.join("opencode.db"));
-                    }
-                }
-                Self::append_explicit_db_candidates(&mut candidates, &scan_root.path);
-                db_candidates.extend(candidates.into_iter().map(|path| scan_root.with_path(path)));
+    fn sqlite_sources(ctx: &ScanContext, excluded_paths: &[PathBuf]) -> Vec<SqliteSource> {
+        let mut candidates: Vec<ScanRoot> = Vec::new();
+        let wal_events_only = Self::only_wal_events(ctx);
+        let wal_database = |path: &Path| {
+            database_for_wal(path).filter(|db| {
+                db.file_name().is_some_and(|name| name == "opencode.db")
+                    || db == &ctx.data_dir
+                    || env_path_nonempty("OPENCODE_SQLITE_DB").as_ref() == Some(db)
+            })
+        };
+
+        if (!wal_events_only || ctx.use_default_detection())
+            && !ctx.data_dir.as_os_str().is_empty()
+            && !path_is_excluded(&ctx.data_dir, excluded_paths)
+        {
+            if let Some(db) = wal_database(&ctx.data_dir) {
+                candidates.push(ScanRoot::local(db));
+            } else if ctx.data_dir.extension().is_some_and(|ext| ext == "db") {
+                candidates.push(ScanRoot::local(ctx.data_dir.clone()));
+            } else if !wal_events_only {
+                candidates.push(ScanRoot::local(ctx.data_dir.join("opencode.db")));
             }
         }
-
-        if Self::allow_local_default_dbs(ctx) {
-            db_candidates.extend(
+        for scan_root in &ctx.scan_roots {
+            if path_is_excluded(&scan_root.path, excluded_paths) {
+                continue;
+            }
+            if database_for_wal(&scan_root.path).is_some() {
+                if let Some(db) = wal_database(&scan_root.path) {
+                    candidates.push(scan_root.with_path(db));
+                }
+                continue;
+            }
+            let mut paths = Vec::new();
+            for store in [
+                &[".local", "share", "opencode"][..],
+                &[".config", "opencode"][..],
+                &["Library", "Application Support", "opencode"][..],
+                &["AppData", "Roaming", "opencode"][..],
+            ] {
+                if let Some(mirrored) = scan_root.mirrored_store(store) {
+                    paths.push(mirrored.join("opencode.db"));
+                }
+            }
+            Self::append_explicit_db_candidates(&mut paths, &scan_root.path);
+            candidates.extend(paths.into_iter().map(|path| scan_root.with_path(path)));
+        }
+        if !wal_events_only && Self::allow_local_default_dbs(ctx) {
+            candidates.extend(
                 Self::sqlite_db_candidates()
                     .into_iter()
                     .map(ScanRoot::local),
@@ -305,8 +338,15 @@ impl OpenCodeConnector {
         }
 
         let mut seen = HashSet::new();
-        db_candidates.retain(|root| seen.insert(root.path.clone()));
-        db_candidates
+        candidates
+            .into_iter()
+            .filter_map(|root| {
+                let db = root.path.clone();
+                let source = SqliteSource::new("opencode", root, db.clone(), excluded_paths)?;
+                seen.insert(fs::canonicalize(&db).unwrap_or(db))
+                    .then_some(source)
+            })
+            .collect()
     }
 
     fn storage_source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
@@ -350,43 +390,15 @@ impl OpenCodeConnector {
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut out = Vec::new();
-        Self::discover_sqlite_sources(ctx, &excluded_paths, &mut out);
-        Self::discover_legacy_storage_sources(ctx, &excluded_paths, &mut out);
-        Ok(out)
-    }
-
-    fn discover_sqlite_sources(
-        ctx: &ScanContext,
-        excluded_paths: &[PathBuf],
-        out: &mut Vec<DiscoveredSourceFile>,
-    ) {
-        let mut seen = HashSet::new();
-
-        for root in Self::sqlite_source_roots(ctx) {
-            if path_is_excluded(&root.path, excluded_paths) {
-                continue;
+        for source in Self::sqlite_sources(ctx, &excluded_paths) {
+            if !is_zcode_container(&source.database.source_path) {
+                out.extend(source.files().cloned());
             }
-            if !root.path.is_file() || is_zcode_container(&root.path) {
-                continue;
-            }
-            let canonical = std::fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
-            if path_is_excluded(&canonical, excluded_paths) {
-                continue;
-            }
-            if !seen.insert(canonical) {
-                continue;
-            }
-            out.push(
-                DiscoveredSourceFile::new(
-                    "opencode",
-                    &root,
-                    root.path.clone(),
-                    DiscoveredSourceRole::SqliteDatabase,
-                    true,
-                )
-                .with_fs_metadata(),
-            );
         }
+        if !Self::only_wal_events(ctx) {
+            Self::discover_legacy_storage_sources(ctx, &excluded_paths, &mut out);
+        }
+        Ok(out)
     }
 
     fn discover_legacy_storage_sources(
@@ -548,11 +560,22 @@ impl OpenCodeConnector {
         conn.execute("PRAGMA busy_timeout = 5000;")
             .with_context(|| "failed to set busy_timeout")?;
 
+        conn.read_transaction(|conn| {
+            Self::read_sqlite_transcripts(conn, db_path, since_ts, progress_tick)
+        })
+    }
+
+    fn read_sqlite_transcripts(
+        conn: &Connection,
+        db_path: &Path,
+        since_ts: Option<i64>,
+        progress_tick: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Vec<NormalizedConversation>> {
         // ZCode shares the v1 table names but its runtime-only user rows and
         // privacy policy are different. Never claim it as OpenCode, even when
         // an override or exported fixture names the file `opencode.db`.
         anyhow::ensure!(
-            !sqlite_table_exists(&conn, "zcode_database_identity")?,
+            !sqlite_table_exists(conn, "zcode_database_identity")?,
             "ZCode database is not an OpenCode transcript store"
         );
 
@@ -562,18 +585,18 @@ impl OpenCodeConnector {
         // 2.x sessions in `session` itself, still with `session_message`
         // transcripts (cass GH #504). `session_v2` rows come first so a migrated
         // session keeps its 2.x metadata when `seen_ids` below drops the 1.x row.
-        let has_session_v2 = sqlite_table_exists(&conn, "session_v2")?;
-        let has_session_message = sqlite_table_exists(&conn, "session_message")?;
+        let has_session_v2 = sqlite_table_exists(conn, "session_v2")?;
+        let has_session_message = sqlite_table_exists(conn, "session_message")?;
         let mut sessions: Vec<SqliteSession> = Vec::new();
         if has_session_v2 {
-            sessions.extend(Self::load_sqlite_sessions(&conn, "session_v2")?);
+            sessions.extend(Self::load_sqlite_sessions(conn, "session_v2")?);
         }
         // Without 2.x tables the 1.x `session` table is required, as before.
-        if !has_session_v2 || sqlite_table_exists(&conn, "session")? {
-            sessions.extend(Self::load_sqlite_sessions(&conn, "session")?);
+        if !has_session_v2 || sqlite_table_exists(conn, "session")? {
+            sessions.extend(Self::load_sqlite_sessions(conn, "session")?);
         }
         let has_v1_messages = !has_session_message
-            || (sqlite_table_exists(&conn, "message")? && sqlite_table_exists(&conn, "part")?);
+            || (sqlite_table_exists(conn, "message")? && sqlite_table_exists(conn, "part")?);
 
         // #372: on an incremental scan, restrict the (expensive) message/part
         // decode to the sessions that could possibly clear the cutoff, instead
@@ -603,13 +626,13 @@ impl OpenCodeConnector {
         });
 
         let mut messages_by_session = if has_v1_messages {
-            Self::load_sqlite_messages_by_session(&conn, keep_session_ids.as_ref(), progress_tick)?
+            Self::load_sqlite_messages_by_session(conn, keep_session_ids.as_ref(), progress_tick)?
         } else {
             HashMap::new()
         };
         let mut v2_messages_by_session = if has_session_message {
             Self::load_sqlite_v2_messages_by_session(
-                &conn,
+                conn,
                 keep_session_ids.as_ref(),
                 progress_tick,
             )?
@@ -1229,61 +1252,6 @@ impl Connector for OpenCodeConnector {
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
-        let mut scanned_dbs: HashSet<PathBuf> = HashSet::new();
-
-        // --- Phase 1: Try SQLite database(s) (v1.2+) ---
-        // Collect candidate database paths in priority order:
-        //   1. If ctx.data_dir looks like a path to `opencode.db` itself
-        //      (has a `.db` extension), use it as-is.
-        //   2. Otherwise, if ctx.data_dir is non-empty, treat it as a
-        //      directory and check for `<data_dir>/opencode.db`.
-        //   3. Always add the built-in default search list. This ensures
-        //      we find the canonical XDG location even when explicit scan
-        //      roots or a stale detection path were passed in (see issue #174).
-        //
-        // Non-existence of any candidate is filtered at iteration time
-        // (`if !db.exists() { continue; }` below), so we do not gate the
-        // `extension == "db"` branch on `.exists()` — otherwise a
-        // user-supplied .db path that doesn't exist yet would silently
-        // fall through to the "join opencode.db" branch and produce a
-        // nonsense `/path/to/file.db/opencode.db` candidate.
-        let mut db_candidates: Vec<PathBuf> = Vec::new();
-        if ctx.data_dir.extension().is_some_and(|ext| ext == "db") {
-            db_candidates.push(ctx.data_dir.clone());
-        } else if !ctx.data_dir.as_os_str().is_empty() {
-            db_candidates.push(ctx.data_dir.join("opencode.db"));
-        }
-
-        if !ctx.use_default_detection() {
-            for scan_root in &ctx.scan_roots {
-                if path_is_excluded(&scan_root.path, &excluded_paths) {
-                    continue;
-                }
-                for store in [
-                    &[".local", "share", "opencode"][..],
-                    &[".config", "opencode"][..],
-                    &["Library", "Application Support", "opencode"][..],
-                    &["AppData", "Roaming", "opencode"][..],
-                ] {
-                    if let Some(mirrored) = scan_root.mirrored_store(store) {
-                        db_candidates.push(mirrored.join("opencode.db"));
-                    }
-                }
-                Self::append_explicit_db_candidates(&mut db_candidates, &scan_root.path);
-            }
-        }
-
-        if Self::allow_local_default_dbs(ctx) {
-            db_candidates.extend(Self::sqlite_db_candidates());
-        }
-
-        // Deduplicate while preserving priority order.
-        {
-            let mut seen = HashSet::new();
-            db_candidates
-                .retain(|p| !path_is_excluded(p, &excluded_paths) && seen.insert(p.clone()));
-        }
-
         // Session ids seen across ALL db candidates: stale migrated copies
         // (e.g. ~/.config/opencode/opencode.db left behind after a move to
         // ~/.local/share) share session ids with the live store, and
@@ -1291,21 +1259,18 @@ impl Connector for OpenCodeConnector {
         // candidate priority order (explicit/data_dir before defaults).
         let mut seen_db_session_ids: HashSet<String> = HashSet::new();
 
-        for db in db_candidates {
-            if !db.is_file() || path_is_excluded(&db, &excluded_paths) {
-                continue;
-            }
-            // Canonicalize if possible so two routes to the same file are
-            // still deduplicated (e.g. via symlink or `./`-prefixed path).
-            let canonical = std::fs::canonicalize(&db).unwrap_or_else(|_| db.clone());
-            if path_is_excluded(&canonical, &excluded_paths) || !scanned_dbs.insert(canonical) {
-                continue;
-            }
+        for source in Self::sqlite_sources(ctx, &excluded_paths) {
+            let db = source.database.source_path;
             match Self::extract_from_sqlite(&db, ctx.since_ts, ctx.progress_tick.as_deref()) {
                 Ok(sqlite_convs) => {
                     let fresh_count = sqlite_convs.len();
                     for mut conv in sqlite_convs {
-                        ctx.apply_workspace_rewrite_for_path(&db, &mut conv);
+                        if ctx.scan_roots.iter().any(|root| db.starts_with(&root.path)) {
+                            ctx.apply_workspace_rewrite_for_path(&db, &mut conv);
+                        } else {
+                            // A WAL event is a sibling of its owning database.
+                            source.root.apply_workspace_rewrite(&mut conv);
+                        }
                         if conv
                             .external_id
                             .as_ref()
@@ -1331,6 +1296,10 @@ impl Connector for OpenCodeConnector {
                     );
                 }
             }
+        }
+
+        if Self::only_wal_events(ctx) {
+            return Ok(());
         }
 
         // Collect seen IDs from SQLite results to avoid duplicates with JSON
@@ -3889,6 +3858,53 @@ mod tests {
         .unwrap();
 
         db_path
+    }
+
+    #[test]
+    fn sqlite_wal_events_select_only_the_owner_and_honor_sidecar_exclusions() {
+        use crate::connectors::sqlite_source::sidecar_path;
+
+        let dir = TempDir::new().unwrap();
+        let db = create_test_sqlite_db(dir.path());
+        let conn = open_test_connection(&db);
+        conn.execute("INSERT INTO session (id) VALUES ('wal-session')")
+            .unwrap();
+        insert_v1_text_message(&conn, "wal-session", "message", "user", "WAL event");
+        drop(conn);
+
+        let wal = sidecar_path(&db, "-wal");
+        let shm = sidecar_path(&db, "-shm");
+        let unrelated = TempDir::new().unwrap();
+        let unrelated_db = create_test_sqlite_db(unrelated.path());
+        for ctx in [
+            ScanContext::local_default(wal.clone(), None),
+            ScanContext::with_roots(unrelated_db, vec![ScanRoot::local(wal.clone())], None),
+        ] {
+            let discovered = OpenCodeConnector.discover_source_files(&ctx).unwrap();
+            assert_eq!(discovered[0].source_path, db);
+            let conversations = OpenCodeConnector.scan(&ctx).unwrap();
+            assert_eq!(conversations.len(), 1);
+            assert_eq!(conversations[0].external_id.as_deref(), Some("wal-session"));
+            for excluded in [&wal, &shm] {
+                assert!(
+                    OpenCodeConnector::sqlite_sources(&ctx, std::slice::from_ref(excluded))
+                        .is_empty()
+                );
+            }
+        }
+
+        // Check the bundle without opening synthetic sidecars as SQLite.
+        fs::write(&wal, []).unwrap();
+        fs::write(&shm, []).unwrap();
+        let ctx = ScanContext::local_default(wal.clone(), None);
+        let sources = OpenCodeConnector::sqlite_sources(&ctx, &[]);
+        let files: Vec<_> = sources[0]
+            .files()
+            .map(|file| (&file.source_path, file.required_for_reconstruction))
+            .collect();
+        assert_eq!(files, vec![(&db, true), (&wal, true), (&shm, false)]);
+        let foreign = ScanContext::local_default(dir.path().join("other.db-wal"), None);
+        assert!(OpenCodeConnector::sqlite_sources(&foreign, &[]).is_empty());
     }
 
     #[test]

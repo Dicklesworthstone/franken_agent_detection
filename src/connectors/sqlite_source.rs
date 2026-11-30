@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
-use super::utils::{dedupe_path_key, file_modified_since, path_is_excluded};
+use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanRoot};
+use super::utils::{dedupe_path_key, path_is_excluded};
 
 /// The files one database reader may consult. Keep the WAL with the database:
 /// a committed transaction can change only the WAL, leaving the main file's
@@ -21,15 +21,27 @@ impl SqliteSource {
         database: PathBuf,
         excluded: &[PathBuf],
     ) -> Option<Self> {
-        let wal = sidecar_path(&database, "-wal");
-        let shm = sidecar_path(&database, "-shm");
-        // Opening the database can implicitly read its sidecars. Excluding
-        // either member must exclude the bundle before the database is opened,
-        // including a sidecar that appears after selection.
         if !database.is_file()
-            || [&root.path, &database, &wal, &shm]
-                .into_iter()
-                .any(|path| path_is_excluded(path, excluded))
+            || path_is_excluded(&root.path, excluded)
+            || path_is_excluded(&database, excluded)
+        {
+            return None;
+        }
+
+        // SQLite locates a symlinked database's sidecars beside its target.
+        // Honor exclusions supplied through either spelling, even for a WAL
+        // that appears after selection.
+        let resolved = dedupe_path_key(&database);
+        let wal = sidecar_path(&resolved, "-wal");
+        let shm = sidecar_path(&resolved, "-shm");
+        if [&wal, &shm]
+            .into_iter()
+            .any(|path| path_is_excluded(path, excluded))
+            || (resolved != database
+                && !excluded.is_empty()
+                && ["-wal", "-shm"]
+                    .into_iter()
+                    .any(|suffix| path_is_excluded(&sidecar_path(&database, suffix), excluded)))
         {
             return None;
         }
@@ -66,7 +78,15 @@ impl SqliteSource {
         std::iter::once(&self.database).chain(self.sidecars.iter())
     }
 
-    pub(super) fn modified_since(&self, ctx: &ScanContext) -> bool {
+    #[cfg(any(
+        test,
+        feature = "openclaw-sqlite",
+        feature = "hermes",
+        feature = "pi-sqlite"
+    ))]
+    pub(super) fn modified_since(&self, ctx: &super::scan::ScanContext) -> bool {
+        use super::utils::file_modified_since;
+
         if file_modified_since(&self.database.source_path, ctx.since_ts)
             || self.sidecars.iter().any(|source| {
                 source.required_for_reconstruction
@@ -110,6 +130,7 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
+    use crate::connectors::scan::ScanContext;
 
     fn modified(path: &Path, millis: u64) {
         fs::OpenOptions::new()
@@ -177,6 +198,33 @@ mod tests {
                 )
                 .is_none()
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_symlink_uses_target_sidecars_and_honors_both_exclusion_spellings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let database = dir.join("store.db");
+        let alias = dir.join("alias.db");
+        fs::write(&database, []).unwrap();
+        std::os::unix::fs::symlink(&database, &alias).unwrap();
+        let target_wal = sidecar_path(&database, "-wal");
+        fs::write(&target_wal, []).unwrap();
+        let root = ScanRoot::local(alias.clone());
+        let source = SqliteSource::new("fixture", root.clone(), alias.clone(), &[]).unwrap();
+        assert!(
+            source
+                .files()
+                .any(|f| f.source_path == target_wal && f.required_for_reconstruction)
+        );
+        for blocked in [
+            target_wal,
+            sidecar_path(&alias, "-wal"),
+            sidecar_path(&database, "-shm"),
+        ] {
+            assert!(SqliteSource::new("fixture", root.clone(), alias.clone(), &[blocked]).is_none());
         }
     }
 
