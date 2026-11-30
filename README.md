@@ -319,6 +319,14 @@ physical line to 100 MiB, including its line terminator, while accepting larger
 finite histories made of smaller records. An oversized line returns a terminal
 `InvalidData` error and discards the incomplete conversation.
 
+Codex streaming scans continue through healthy sibling rollouts after a source
+cannot be opened, fails its read budget, contains an incomplete tail, or changes
+while being read. Failed sources emit neither partial conversations nor
+completion receipts. After delivering healthy sources, the scan returns the
+first source error with a failure count and its original error chain so the
+host can retry. Conversation and completion callback errors stop immediately.
+The collecting `scan` API still returns an error if any selected source failed.
+
 `JsonlLines::with_byte_limit` also supports a whole-source raw-byte budget.
 Copilot CLI event logs, VS Code Copilot append logs, Cursor transcripts, Gemini,
 Goose and Pi-family JSONL readers enforce their existing 100 MiB source limit during reading, so a

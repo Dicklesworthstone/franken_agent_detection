@@ -89,6 +89,13 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Codex: keep healthy histories moving after rollout read failures.** Source
+  open, admission, decoding and snapshot errors no longer prevent later healthy
+  sessions from reaching streaming consumers. Failed sources remain private and
+  receive no completion receipt; the scan returns the first original error and
+  a bounded failure count after healthy delivery. Legacy JSON read failures
+  are also reported. Consumer callback errors still stop immediately.
+
 - **Crush: ingest WAL updates and historical corrections.** Discover databases
   with their WAL/SHM sidecars, enforce exclusions on the whole source, and
   replay complete changed histories inside a read transaction. Exact DB/WAL

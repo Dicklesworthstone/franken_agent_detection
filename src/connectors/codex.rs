@@ -120,6 +120,34 @@ enum FileScanMetadata {
     Skip,
 }
 
+/// Keep healthy sources moving while retaining a bounded, actionable failure
+/// report. Consumer callback errors never enter this source-only accumulator.
+#[derive(Default)]
+struct SourceReadFailures {
+    first: Option<anyhow::Error>,
+    count: usize,
+}
+
+impl SourceReadFailures {
+    fn record(&mut self, path: &Path, error: anyhow::Error) {
+        tracing::warn!(path = %path.display(), error = %error, "codex skipping unreadable source");
+        self.count += 1;
+        if self.first.is_none() {
+            self.first = Some(error.context(format!("read Codex source {}", path.display())));
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        match self.first {
+            Some(error) => Err(error.context(format!(
+                "Codex scan could not read {} source(s)",
+                self.count
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
 /// An exact JSONL exclusion applies to the plain and compressed representation
 /// of that file. Directory exclusions keep their ordinary prefix semantics.
 /// Build the logical keys once per operation, before discovery or scan hooks.
@@ -565,6 +593,7 @@ fn scan_codex_with_hooks(
     }
 
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    let mut read_failures = SourceReadFailures::default();
 
     for root in roots {
         let explicit_file = root
@@ -588,7 +617,7 @@ fn scan_codex_with_hooks(
             .and_then(|path| CodexConnector::sessions_dir_for_explicit_file(path))
             .unwrap_or_else(|| CodexConnector::sessions_dir(&home));
 
-        for file in files {
+        'sources: for file in files {
             // Excluded sources must not reach pre-parse hooks or completions.
             if excluded_paths.excludes(&file) {
                 continue;
@@ -681,15 +710,31 @@ fn scan_codex_with_hooks(
                 format,
                 RolloutFormat::Jsonl | RolloutFormat::CompressedJsonl
             ) {
-                let mut reader = reader::RolloutReader::open(
+                let mut reader = match reader::RolloutReader::open(
                     &file,
                     format == RolloutFormat::CompressedJsonl,
                     ctx.progress_tick.as_deref(),
-                )?
+                ) {
+                    Ok(reader) => reader,
+                    Err(error) => {
+                        read_failures.record(&file, error);
+                        continue;
+                    }
+                }
                 .with_incomplete_tail_recovery(incomplete_tail_recovery);
 
                 // Accumulate privately until the complete opened snapshot is validated.
-                while let Some((line_idx, val)) = reader.next_record()? {
+                loop {
+                    let (line_idx, val) = match reader.next_record() {
+                        Ok(Some(record)) => record,
+                        Ok(None) => break,
+                        Err(error) => {
+                            read_failures.record(&file, error);
+                            // Discard this source's private prefix and continue
+                            // the corpus without emitting it or certifying EOF.
+                            continue 'sources;
+                        }
+                    };
                     let entry_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let created = val.get("timestamp").and_then(parse_timestamp);
 
@@ -992,8 +1037,8 @@ fn scan_codex_with_hooks(
                         );
                         continue;
                     }
-                    Err(e) => {
-                        tracing::warn!(file = %file.display(), error = %e, "codex: unreadable legacy rollout");
+                    Err(error) => {
+                        read_failures.record(&file, error.into());
                         continue;
                     }
                 };
@@ -1096,7 +1141,7 @@ fn scan_codex_with_hooks(
         }
     }
 
-    Ok(())
+    read_failures.finish()
 }
 
 impl Connector for CodexConnector {
@@ -1354,8 +1399,8 @@ mod tests {
         let connector = CodexConnector::new();
         let context = |source: &str| {
             let origin = crate::types::Origin::remote("host");
-            let root = ScanRoot::remote(container.clone(), origin, None)
-                .with_mirrored_source_path(source);
+            let root =
+                ScanRoot::remote(container.clone(), origin, None).with_mirrored_source_path(source);
             ScanContext::with_roots(dir.path().to_path_buf(), vec![root], None)
         };
         for source in [
