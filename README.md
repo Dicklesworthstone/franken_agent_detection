@@ -540,6 +540,14 @@ fn main() -> anyhow::Result<()> {
 }
 ```
 
+Mapping-based ChatGPT histories preserve regenerated replies. Each searchable
+message carries its mapping identity in `extra.cass.node_id` and its parent in
+`extra.cass.parent_node_id` when supplied. A valid `current_node` chain sets
+`extra.cass.on_active_branch` for every emitted message, including false for
+alternate replies. Missing or broken chains leave membership unspecified. Parents
+precede descendants in acyclic histories even when timestamps are missing or out
+of order.
+
 Exports use the same message, voice-transcript and tool normalization as native
 history. Provider conversation IDs are retained; missing IDs get deterministic,
 source-qualified fallbacks. The 100 MiB limit applies to the complete raw file.

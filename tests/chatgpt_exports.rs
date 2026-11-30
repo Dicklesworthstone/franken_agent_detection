@@ -698,3 +698,58 @@ fn exact_numbered_shards_have_independent_discovery_and_receipts() {
     let directory = context(temp.path());
     assert!(connector().scan(&directory).unwrap().is_empty());
 }
+
+#[test]
+fn regenerated_answers_retain_their_branch_in_native_and_export_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let native_dir = temp.path().join("conversations-local");
+    fs::create_dir(&native_dir).unwrap();
+    let native = native_dir.join("session.json");
+    let graph = json!({
+        "id": "branching", "current_node": "leaf",
+        "mapping": {
+            "prompt": {"parent": null, "message": {"id": "msg-prompt",
+                "author": {"role":"user"}, "content":{"parts":["Question"]}}},
+            "first": {"parent": "prompt", "message": {"author":{"role":"assistant"},
+                "content":{"parts":["Original answer"]}, "create_time": 2}},
+            "revised": {"parent": "bridge", "message": {"author":{"role":"assistant"},
+                "content":{"parts":["Revised answer"]}, "create_time": 1}},
+            "bridge": {"parent":"prompt","message":null},
+            "leaf": {"parent":"revised","message":null}
+        }
+    });
+    fs::write(&native, serde_json::to_vec(&graph).unwrap()).unwrap();
+    let archive = write_export(temp.path(), &[graph]);
+    for path in [&archive, &native] {
+        let conversation = connector().scan(&context(path)).unwrap().pop().unwrap();
+        let messages = conversation.messages;
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].content, "Question");
+        assert_eq!(messages[0].extra["chatgpt_message_id"], "msg-prompt");
+        assert_eq!(messages[0].extra["cass"]["node_id"], "prompt");
+        for message in messages {
+            let branch = &message.extra["cass"];
+            assert_eq!(branch["on_active_branch"], branch["node_id"] != "first");
+            if branch["node_id"] == "revised" {
+                assert_eq!(branch["parent_node_id"], "bridge");
+            }
+        }
+    }
+}
+
+#[test]
+fn incomplete_or_cyclic_branch_information_preserves_messages_without_guessing_membership() {
+    let temp = tempfile::tempdir().unwrap();
+    for (current, parent) in [("absent", "a"), ("a", "missing-parent"), ("a", "b")] {
+        let message = json!({"content":{"parts":["Still searchable"]}});
+        let graph = json!({"current_node":current,"mapping":{
+            "a":{"parent":parent,"message":message}, "b":{"parent":"a","message":message}
+        }});
+        let path = write_export(temp.path(), &[graph]);
+        let result = connector().scan(&context(&path)).unwrap();
+        assert_eq!(result[0].messages.len(), 2);
+        for message in &result[0].messages {
+            assert!(message.extra["cass"].get("on_active_branch").is_none());
+        }
+    }
+}

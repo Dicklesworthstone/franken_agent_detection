@@ -46,7 +46,8 @@
     clippy::unreadable_literal
 )]
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -594,6 +595,79 @@ impl ChatGptConnector {
         Ok(Self::project_conversation(&val, path, is_encrypted))
     }
 
+    /// Walk through structural nodes too: the selected leaf can have no message.
+    /// A broken chain cannot establish which replies the user selected.
+    fn active_branch<'a>(
+        mapping: &'a serde_json::Map<String, Value>,
+        current: Option<&'a Value>,
+    ) -> Option<HashSet<&'a str>> {
+        let mut cursor = current?.as_str()?;
+        let mut active = HashSet::new();
+        loop {
+            let node = mapping.get(cursor)?.as_object()?;
+            if !active.insert(cursor) {
+                return None;
+            }
+            match node.get("parent") {
+                None | Some(Value::Null) => return Some(active),
+                Some(parent) => cursor = parent.as_str()?,
+            }
+        }
+    }
+
+    /// Rank independent nodes by timestamp and ID, emitting parents first even
+    /// when their timestamps are missing or clocks run backwards.
+    fn ordered_mapping(mapping: &serde_json::Map<String, Value>) -> Vec<(&str, &Value)> {
+        let mut nodes: Vec<_> = mapping
+            .iter()
+            .map(|(id, node)| (id.as_str(), node))
+            .collect();
+        nodes.sort_unstable_by(|(id_a, a), (id_b, b)| {
+            let timestamp = |node: &Value| node.get("message")?.get("create_time")?.as_f64();
+            match (timestamp(a), timestamp(b)) {
+                (Some(a), Some(b)) => a.total_cmp(&b),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+            .then_with(|| id_a.cmp(id_b))
+        });
+        let ranks: HashMap<_, _> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, (id, _))| (*id, i))
+            .collect();
+        let mut children = vec![Vec::new(); nodes.len()];
+        let mut ready = BinaryHeap::new();
+        for (i, (_, node)) in nodes.iter().enumerate() {
+            if let Some(parent) = node
+                .get("parent")
+                .and_then(Value::as_str)
+                .and_then(|id| ranks.get(id))
+            {
+                children[*parent].push(i);
+            } else {
+                ready.push(Reverse(i));
+            }
+        }
+        let mut ordered = Vec::with_capacity(nodes.len());
+        let mut emitted = vec![false; nodes.len()];
+        while let Some(Reverse(i)) = ready.pop() {
+            emitted[i] = true;
+            ordered.push(nodes[i]);
+            ready.extend(children[i].iter().copied().map(Reverse));
+        }
+        // Cyclic components have no topological order. Keep them searchable in
+        // deterministic order rather than dropping them from the archive.
+        ordered.extend(
+            nodes
+                .into_iter()
+                .zip(emitted)
+                .filter_map(|(node, seen)| (!seen).then_some(node)),
+        );
+        ordered
+    }
+
     fn project_conversation(
         val: &Value,
         path: &Path,
@@ -616,35 +690,11 @@ impl ChatGptConnector {
 
         // Parse messages from mapping structure (ChatGPT format)
         if let Some(mapping) = val.get("mapping").and_then(|v| v.as_object()) {
-            // Collect messages with their parent info for ordering
-            let mut msg_nodes: Vec<(Option<String>, String, &Value)> = Vec::new();
-
-            for (node_id, node) in mapping {
-                if let Some(msg) = node.get("message") {
-                    let parent = node
-                        .get("parent")
-                        .and_then(|v| v.as_str())
-                        .map(String::from);
-                    msg_nodes.push((parent, node_id.clone(), msg));
-                }
-            }
-
-            // Simple ordering: sort by create_time if available
-            msg_nodes.sort_by(|a, b| {
-                let ts_a = a.2.get("create_time").and_then(|v| v.as_f64());
-                let ts_b = b.2.get("create_time").and_then(|v| v.as_f64());
-                match (ts_a, ts_b) {
-                    (Some(a_ts), Some(b_ts)) => a_ts
-                        .partial_cmp(&b_ts)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.1.cmp(&b.1)),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => a.1.cmp(&b.1),
-                }
-            });
-
-            for (_, node_id, msg) in msg_nodes {
+            let active = Self::active_branch(mapping, val.get("current_node"));
+            for (node_id, node) in Self::ordered_mapping(mapping) {
+                let Some(msg) = node.get("message").filter(|msg| msg.is_object()) else {
+                    continue;
+                };
                 // Get role
                 let role = msg
                     .get("author")
@@ -745,19 +795,26 @@ impl ChatGptConnector {
                         .get("id")
                         .and_then(Value::as_str)
                         .filter(|id| !id.trim().is_empty())
-                        .unwrap_or(&node_id);
+                        .unwrap_or(node_id);
                     object.insert(
                         "chatgpt_message_id".to_string(),
                         Value::String(native_id.to_owned()),
                     );
-                }
-                if !invocations.is_empty()
-                    && let Some(obj) = extra.as_object_mut()
-                {
-                    obj.insert(
-                        "cass".to_string(),
-                        serde_json::json!({ "tool_call_count": invocations.len() }),
-                    );
+                    let mut cass = object
+                        .remove("cass")
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    cass["node_id"] = Value::String(node_id.to_owned());
+                    if let Some(parent) = node.get("parent").and_then(Value::as_str) {
+                        cass["parent_node_id"] = Value::String(parent.to_owned());
+                    }
+                    if let Some(branch) = &active {
+                        cass["on_active_branch"] = Value::Bool(branch.contains(node_id));
+                    }
+                    if !invocations.is_empty() {
+                        cass["tool_call_count"] = serde_json::json!(invocations.len());
+                    }
+                    object.insert("cass".to_owned(), cass);
                 }
 
                 messages.push(NormalizedMessage {
