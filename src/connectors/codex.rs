@@ -34,6 +34,48 @@ use crate::types::{
     DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
 };
 
+/// A token_count describes model output since the previous count. A duplicate
+/// notification without fresh output revises the same target. User prompts and
+/// native turn starts close that window even before the next assistant reply.
+#[derive(Default)]
+struct UsageWindow {
+    start: usize,
+    previous: Option<usize>,
+}
+
+impl UsageWindow {
+    const fn reset(&mut self, start: usize) {
+        self.start = start;
+        self.previous = None;
+    }
+
+    fn target(&mut self, messages: &[NormalizedMessage]) -> Option<usize> {
+        let mut text = None;
+        let mut tool = None;
+        for (offset, message) in messages[self.start..].iter().enumerate() {
+            if message.role != "assistant" {
+                continue;
+            }
+            // Fresh reasoning is model activity, but a reasoning helper row
+            // cannot own the call. Don't revise a previously counted reply.
+            self.previous = None;
+            if message.author.is_none() {
+                let index = self.start + offset;
+                if message.invocations.is_empty() {
+                    text = Some(index);
+                } else {
+                    tool = Some(index);
+                }
+            }
+        }
+        // Prefer the assistant's prose within this call when the same
+        // response also issued tools. A tool-only call owns its own usage.
+        self.previous = text.or(tool).or(self.previous);
+        self.start = messages.len();
+        self.previous
+    }
+}
+
 pub struct CodexConnector {
     incomplete_tail_recovery: Option<fn(&Path) -> bool>,
 }
@@ -259,15 +301,6 @@ impl CodexConnector {
         out
     }
 
-    fn is_token_usage_target_message(message: &NormalizedMessage) -> bool {
-        // Attribute token_count usage to concrete assistant turns only.
-        // This avoids attaching usage to synthetic reasoning helper
-        // messages AND to the synthetic "[Tool: name]" placeholders pushed
-        // for function_call items — a token_count following a tool call
-        // belongs to the surrounding turn, not the placeholder.
-        message.role == "assistant" && message.author.is_none() && message.invocations.is_empty()
-    }
-
     fn token_usage_from_payload(payload: &Value) -> Option<Value> {
         super::token_extraction::CodexTokenCounts::from_payload(payload)
             .map(|counts| counts.attachment())
@@ -430,17 +463,13 @@ impl CodexConnector {
         }
     }
 
-    fn attach_token_usage_to_latest_assistant(
-        messages: &mut [NormalizedMessage],
+    fn attach_token_usage(
+        target: Option<&mut NormalizedMessage>,
         token_usage: Value,
         source_path: &Path,
         line_number: usize,
     ) {
-        if let Some(target) = messages
-            .iter_mut()
-            .rev()
-            .find(|m| Self::is_token_usage_target_message(m))
-        {
+        if let Some(target) = target {
             if !target.extra.is_object() {
                 target.extra = Value::Object(serde_json::Map::new());
             }
@@ -652,6 +681,7 @@ fn scan_codex_with_hooks(
             // Pair individual records, not all occurrences of prompt text.
             // Capture stream/turn identity before large-message extra compaction.
             let mut user_prompts = user_prompts::UserPrompts::default();
+            let mut usage_window = UsageWindow::default();
 
             if matches!(
                 format,
@@ -766,6 +796,9 @@ fn scan_codex_with_hooks(
                                             .get("role")
                                             .and_then(|v| v.as_str())
                                             .unwrap_or("agent");
+                                        if role == "user" {
+                                            usage_window.reset(messages.len());
+                                        }
 
                                         let content_str = payload
                                             .get("content")
@@ -816,7 +849,11 @@ fn scan_codex_with_hooks(
                                 let event_type = payload.get("type").and_then(|v| v.as_str());
 
                                 match event_type {
+                                    Some("task_started" | "turn_started") => {
+                                        usage_window.reset(messages.len());
+                                    }
                                     Some("user_message") => {
+                                        usage_window.reset(messages.len());
                                         let text = payload
                                             .get("message")
                                             .and_then(|v| v.as_str())
@@ -925,8 +962,9 @@ fn scan_codex_with_hooks(
                                         if let Some(token_usage) =
                                             CodexConnector::token_usage_from_payload(payload)
                                         {
-                                            CodexConnector::attach_token_usage_to_latest_assistant(
-                                                &mut messages,
+                                            let target = usage_window.target(&messages);
+                                            CodexConnector::attach_token_usage(
+                                                target.and_then(|index| messages.get_mut(index)),
                                                 token_usage,
                                                 &source_path,
                                                 line_idx + 1,

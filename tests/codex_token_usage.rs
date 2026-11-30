@@ -87,3 +87,59 @@ fn incomplete_and_invalid_counters_do_not_inflate_totals() {
         assert_eq!(usage.data_source, TokenDataSource::Estimated);
     }
 }
+
+#[test]
+fn usage_stays_with_its_model_call_and_never_crosses_a_new_prompt() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("rollout-attribution.jsonl");
+    let mut file = fs::File::create(&path).unwrap();
+    let response = |role, text| json!({"type":"response_item","payload":{
+        "type":"message","role":role,"content":text
+    }});
+    let call = |name| json!({"type":"response_item","payload":{
+        "type":"function_call","name":name,"arguments":"{}"
+    }});
+    let note = |kind| json!({"type":"event_msg","payload":{"type":kind}});
+    let count = |output| event(json!({"output_tokens":output}));
+    for row in [
+        response("user", "First prompt"),
+        response("assistant", "First answer"),
+        call("one"),
+        count(10),
+        // A separate tool-only model call in this same turn.
+        call("two"),
+        json!({"type":"response_item","payload":{"type":"function_call_output","output":"result"}}),
+        count(20),
+        count(21), // repeated report updates this call alone
+        json!({"type":"event_msg","payload":{"type":"agent_reasoning","text":"Working"}}),
+        count(30), // no countable reply
+        response("user", "Another prompt"),
+        count(40), // no assistant in this turn
+        call("three"),
+        count(50),
+        note("task_started"),
+        count(60),
+        response("assistant", "Final answer"),
+        count(70),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"Last prompt"}}),
+        count(80),
+    ] {
+        writeln!(file, "{row}").unwrap();
+    }
+    drop(file);
+    let ctx = ScanContext::with_roots(temp.path().join("cass"), vec![ScanRoot::local(path)], None);
+    let conversations = CodexConnector::new().scan(&ctx).unwrap();
+    assert_eq!(conversations.len(), 1);
+    let attributed: Vec<_> = conversations[0]
+        .messages
+        .iter()
+        .filter_map(|message| {
+            let count = message.extra.pointer("/cass/token_usage/output_tokens")?.as_i64()?;
+            Some((message.content.as_str(), count))
+        })
+        .collect();
+    assert_eq!(
+        attributed,
+        [("First answer", 10), ("[Tool: two]", 21), ("[Tool: three]", 50), ("Final answer", 70)]
+    );
+}
