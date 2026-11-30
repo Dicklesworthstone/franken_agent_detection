@@ -78,6 +78,14 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Copilot CLI: preserve native session identity and tool outcomes.** Chronicle
+  session IDs and context workspaces no longer lose to envelope event UUIDs or
+  stale hints. Tool completions expose detailed results and failures with call
+  links and agent-scoped names. Replayed events and invocations are deduplicated;
+  native deltas/telemetry do not duplicate durable messages. Shared projection
+  preserves legacy JSON wrappers and dotted aliases. Event reads enforce the
+  existing source budget while reading, with regression coverage across scan APIs.
+
 - **JSONL: enforce read budgets before unbounded line allocation.** The shared
   reader bounds each physical line while preserving large finite histories made
   of smaller records. Explicit source budgets enforce existing caps in VS Code

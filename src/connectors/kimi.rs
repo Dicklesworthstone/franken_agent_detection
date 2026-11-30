@@ -203,9 +203,8 @@ impl KimiConnector {
         };
         // Match normal WalkDir traversal: an explicitly selected session
         // alias is usable, but nested symlink files/directories are not followed.
-        let is_regular_file = |path: &Path| {
-            fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
-        };
+        let is_regular_file =
+            |path: &Path| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
         let mut out = Vec::new();
         let legacy = session.join("wire.jsonl");
         if is_regular_file(&legacy) {
@@ -225,8 +224,7 @@ impl KimiConnector {
         }
         let state_identity = source_identity(path);
         out.retain(|wire| {
-            state_path_for_wire(wire)
-                .is_some_and(|state| source_identity(&state) == state_identity)
+            state_path_for_wire(wire).is_some_and(|state| source_identity(&state) == state_identity)
         });
         out.sort();
         out
@@ -315,8 +313,7 @@ impl KimiConnector {
                 }
                 let candidate = state_path_for_wire(&wire_path);
                 let state_event = candidate.as_ref().is_some_and(|path| {
-                    state_is_in_scope(&root, path)
-                        && state_events.contains(&source_identity(path))
+                    state_is_in_scope(&root, path) && state_events.contains(&source_identity(path))
                 });
                 let state_path = candidate.filter(|path| {
                     !path_is_excluded(path, excluded_paths)

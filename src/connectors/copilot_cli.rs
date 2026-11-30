@@ -18,6 +18,7 @@
 //! Copilot Chat JSON files) so that CLI-specific event logs are discovered and
 //! indexed independently.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -30,7 +31,9 @@ use super::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks,
 };
-use super::utils::{excluded_scan_paths_from_env, path_is_excluded, read_capped};
+use super::utils::{
+    MAX_SCAN_FILE_BYTES, excluded_scan_paths_from_env, path_is_excluded, read_capped,
+};
 use super::{
     Connector, extract_invocations_from_content_blocks, file_modified_since, flatten_content,
     parse_timestamp, unwrap_skill_invocations,
@@ -40,6 +43,235 @@ use crate::types::{
 };
 
 pub struct CopilotCliConnector;
+
+#[derive(Default)]
+struct EventProjection {
+    messages: Vec<NormalizedMessage>,
+    started_at: Option<i64>,
+    ended_at: Option<i64>,
+    session_id: Option<String>,
+    workspace: Option<PathBuf>,
+    native_session_id: Option<String>,
+    native_workspace: Option<PathBuf>,
+    seen_events: HashSet<(Option<String>, String)>,
+    seen_calls: HashSet<(Option<String>, String)>,
+    tool_names: HashMap<(Option<String>, String), String>,
+}
+
+impl EventProjection {
+    /// Project the same durable events from JSONL and legacy JSON wrappers.
+    #[allow(clippy::too_many_lines)]
+    fn push(&mut self, event: Value) {
+        if event.get("ephemeral").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
+        let agent_id = event
+            .get("agentId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(String::from);
+        let native = event_type.contains('.') && event.get("data").is_some();
+        if native
+            && let Some(id) = event.get("id").and_then(Value::as_str)
+            && !id.trim().is_empty()
+            && !self.seen_events.insert((agent_id.clone(), id.to_string()))
+        {
+            return;
+        }
+
+        let ts = CopilotCliConnector::extract_timestamp(&event);
+        if let Some(ts) = ts {
+            self.started_at = Some(self.started_at.map_or(ts, |current| current.min(ts)));
+            self.ended_at = Some(self.ended_at.map_or(ts, |current| current.max(ts)));
+        }
+        // Forwarded subagent events cannot replace the enclosing session's
+        // identity or workspace. Chronicle envelope id identifies an event.
+        if agent_id.is_none() {
+            self.observe_session(&event, event_type);
+        }
+
+        if event_type == "tool.execution_start" {
+            if let (Some(call_id), Some(name)) = (
+                CopilotCliConnector::find_nested_str(&event, &["toolCallId"])
+                    .filter(|id| !id.trim().is_empty()),
+                CopilotCliConnector::find_nested_str(&event, &["toolName"])
+                    .filter(|name| !name.trim().is_empty()),
+            ) {
+                self.tool_names
+                    .insert((agent_id, call_id.to_string()), name.to_string());
+            }
+            // The assistant's toolRequests already represent the invocation;
+            // a start notification must not count it a second time.
+            return;
+        }
+
+        let (role, mut content) = if event_type == "tool.execution_complete" {
+            (
+                "tool".to_string(),
+                CopilotCliConnector::extract_tool_result(&event),
+            )
+        } else {
+            CopilotCliConnector::extract_event_message(&event, event_type)
+        };
+        if role.is_empty() {
+            return;
+        }
+        let mut invocations = if role == "tool" {
+            Vec::new()
+        } else {
+            CopilotCliConnector::extract_invocations(&event)
+        };
+        let had_calls = !invocations.is_empty();
+        for invocation in &invocations {
+            if let Some(call_id) = &invocation.call_id {
+                self.tool_names.insert(
+                    (agent_id.clone(), call_id.clone()),
+                    invocation
+                        .raw_name
+                        .as_ref()
+                        .unwrap_or(&invocation.name)
+                        .clone(),
+                );
+            }
+        }
+        if native {
+            invocations.retain(|invocation| {
+                invocation
+                    .call_id
+                    .as_ref()
+                    .is_none_or(|id| self.seen_calls.insert((agent_id.clone(), id.clone())))
+            });
+        }
+        if content.trim().is_empty() && !invocations.is_empty() {
+            content = invocations
+                .iter()
+                .map(|invocation| format!("[Tool: {}]", invocation.name))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        if content.trim().is_empty() {
+            return;
+        }
+
+        let call_id = (role == "tool")
+            .then(|| {
+                CopilotCliConnector::find_nested_str(
+                    &event,
+                    &["toolCallId", "tool_call_id", "call_id"],
+                )
+                .filter(|id| !id.trim().is_empty())
+                .map(String::from)
+            })
+            .flatten();
+        let author = match role.as_str() {
+            "user" => "user".to_string(),
+            "tool" => call_id
+                .as_ref()
+                .and_then(|id| self.tool_names.get(&(agent_id.clone(), id.clone())))
+                .cloned()
+                .or_else(|| {
+                    CopilotCliConnector::find_nested_str(&event, &["toolName", "name"])
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| "tool".to_string()),
+            "system" => "system".to_string(),
+            _ => "copilot-cli".to_string(),
+        };
+        let mut extra = event;
+        if had_calls || role == "tool" {
+            Self::set_cass_field(
+                &mut extra,
+                "tool_call_count",
+                serde_json::json!(invocations.len()),
+            );
+        }
+        if let Some(call_id) = call_id {
+            Self::set_cass_field(
+                &mut extra,
+                "referenced_tool_call_ids",
+                serde_json::json!([call_id]),
+            );
+        }
+
+        self.messages.push(NormalizedMessage {
+            idx: i64::try_from(self.messages.len()).unwrap_or(i64::MAX),
+            role,
+            author: Some(author),
+            created_at: ts,
+            content,
+            extra,
+            invocations,
+            snippets: Vec::new(),
+        });
+    }
+
+    fn observe_session(&mut self, event: &Value, event_type: &str) {
+        if event_type == "session.start" {
+            if let Some(id) = event
+                .pointer("/data/sessionId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+            {
+                self.native_session_id.get_or_insert_with(|| id.to_string());
+                self.session_id.clone_from(&self.native_session_id);
+            }
+            if let Some(cwd) = event
+                .pointer("/data/context/cwd")
+                .and_then(Value::as_str)
+                .filter(|cwd| !cwd.trim().is_empty())
+            {
+                self.native_workspace
+                    .get_or_insert_with(|| PathBuf::from(cwd));
+                self.workspace.clone_from(&self.native_workspace);
+            }
+        }
+        if self.session_id.is_none() {
+            self.session_id = CopilotCliConnector::find_nested_str(
+                event,
+                &["session_id", "sessionId", "sessionID"],
+            )
+            .or_else(|| {
+                // Some pre-Chronicle session headers used id for the
+                // session itself. Native session.start never does.
+                matches!(event_type, "sessionStart" | "session_start")
+                    .then(|| event.get("id").and_then(Value::as_str))
+                    .flatten()
+            })
+            .filter(|id| !id.trim().is_empty())
+            .map(String::from);
+        }
+        if self.workspace.is_none() {
+            self.workspace = CopilotCliConnector::find_nested_str(
+                event,
+                &[
+                    "cwd",
+                    "workingDirectory",
+                    "working_directory",
+                    "workspace",
+                    "workspaceRoot",
+                    "workspace_root",
+                    "projectPath",
+                    "project_path",
+                ],
+            )
+            .filter(|cwd| !cwd.trim().is_empty())
+            .map(PathBuf::from);
+        }
+    }
+
+    fn set_cass_field(extra: &mut Value, key: &str, value: Value) {
+        if let Some(object) = extra.as_object_mut() {
+            let cass = object
+                .entry("cass")
+                .or_insert_with(|| serde_json::json!({}));
+            if !cass.is_object() {
+                *cass = serde_json::json!({});
+            }
+            cass[key] = value;
+        }
+    }
+}
 
 impl Default for CopilotCliConnector {
     fn default() -> Self {
@@ -346,102 +578,25 @@ impl CopilotCliConnector {
         path: &Path,
         reader: impl BufRead,
     ) -> Result<Vec<NormalizedConversation>> {
-        // JSONL: each line is a separate JSON event.
-        let mut messages = Vec::new();
-        let mut started_at: Option<i64> = None;
-        let mut ended_at: Option<i64> = None;
-        let mut session_id: Option<String> = None;
-        let mut workspace: Option<PathBuf> = None;
-
-        for line_res in JsonlLines::new(reader) {
+        let mut projection = EventProjection::default();
+        for line_res in JsonlLines::with_byte_limit(reader, MAX_SCAN_FILE_BYTES) {
             let line = line_res?;
             let line = line.trim_start_matches('\u{feff}').trim();
             if line.is_empty() {
                 continue;
             }
-
-            let Ok(event) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-
-            if session_id.is_none() {
-                session_id =
-                    Self::find_nested_str(&event, &["session_id", "sessionId", "sessionID", "id"])
-                        .map(String::from);
+            if let Ok(event) = serde_json::from_str::<Value>(line) {
+                projection.push(event);
             }
-
-            if workspace.is_none() {
-                workspace = Self::find_nested_str(
-                    &event,
-                    &[
-                        "cwd",
-                        "workingDirectory",
-                        "working_directory",
-                        "workspace",
-                        "workspaceRoot",
-                        "workspace_root",
-                        "projectPath",
-                        "project_path",
-                    ],
-                )
-                .map(PathBuf::from);
-            }
-
-            let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            let ts = Self::extract_timestamp(&event);
-
-            started_at = match (started_at, ts) {
-                (Some(curr), Some(t)) => Some(curr.min(t)),
-                (None, Some(t)) => Some(t),
-                (other, None) => other,
-            };
-            ended_at = match (ended_at, ts) {
-                (Some(curr), Some(t)) => Some(curr.max(t)),
-                (None, Some(t)) => Some(t),
-                (other, None) => other,
-            };
-
-            let (role, mut content) = Self::extract_event_message(&event, event_type);
-            if role.is_empty() {
-                continue;
-            }
-            let invocations = Self::extract_invocations(&event);
-            if content.trim().is_empty() && !invocations.is_empty() {
-                content = invocations
-                    .iter()
-                    .map(|inv| format!("[Tool: {}]", inv.name))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-            }
-            if content.trim().is_empty() {
-                continue;
-            }
-
-            let mut extra = event;
-            if !invocations.is_empty()
-                && let Some(obj) = extra.as_object_mut()
-            {
-                obj.insert(
-                    "cass".to_string(),
-                    serde_json::json!({ "tool_call_count": invocations.len() }),
-                );
-            }
-
-            messages.push(NormalizedMessage {
-                idx: i64::try_from(messages.len()).unwrap_or(i64::MAX),
-                role: role.clone(),
-                author: Some(if role == "user" {
-                    "user".to_string()
-                } else {
-                    "copilot-cli".to_string()
-                }),
-                created_at: ts,
-                content,
-                extra,
-                invocations,
-                snippets: Vec::new(),
-            });
         }
+        let EventProjection {
+            messages,
+            mut started_at,
+            mut ended_at,
+            mut session_id,
+            workspace,
+            ..
+        } = projection;
 
         if messages.is_empty() {
             return Ok(Vec::new());
@@ -513,66 +668,18 @@ impl CopilotCliConnector {
             return Vec::new();
         };
 
-        let mut messages = Vec::new();
-        let mut started_at: Option<i64> = None;
-        let mut ended_at: Option<i64> = None;
-
+        let mut projection = EventProjection::default();
         for event in events {
-            let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            let ts = Self::extract_timestamp(event);
-
-            started_at = match (started_at, ts) {
-                (Some(curr), Some(t)) => Some(curr.min(t)),
-                (None, Some(t)) => Some(t),
-                (other, None) => other,
-            };
-            ended_at = match (ended_at, ts) {
-                (Some(curr), Some(t)) => Some(curr.max(t)),
-                (None, Some(t)) => Some(t),
-                (other, None) => other,
-            };
-
-            let (role, mut content) = Self::extract_event_message(event, event_type);
-            if role.is_empty() {
-                continue;
-            }
-            let invocations = Self::extract_invocations(event);
-            if content.trim().is_empty() && !invocations.is_empty() {
-                content = invocations
-                    .iter()
-                    .map(|inv| format!("[Tool: {}]", inv.name))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-            }
-            if content.trim().is_empty() {
-                continue;
-            }
-
-            let mut extra = event.clone();
-            if !invocations.is_empty()
-                && let Some(obj) = extra.as_object_mut()
-            {
-                obj.insert(
-                    "cass".to_string(),
-                    serde_json::json!({ "tool_call_count": invocations.len() }),
-                );
-            }
-
-            messages.push(NormalizedMessage {
-                idx: i64::try_from(messages.len()).unwrap_or(i64::MAX),
-                role: role.clone(),
-                author: Some(if role == "user" {
-                    "user".to_string()
-                } else {
-                    "copilot-cli".to_string()
-                }),
-                created_at: ts,
-                content,
-                extra,
-                invocations,
-                snippets: Vec::new(),
-            });
+            projection.push(event.clone());
         }
+        let EventProjection {
+            messages,
+            mut started_at,
+            mut ended_at,
+            native_session_id,
+            native_workspace,
+            ..
+        } = projection;
 
         if messages.is_empty() {
             return Vec::new();
@@ -584,6 +691,7 @@ impl CopilotCliConnector {
             .or_else(|| val.get("id"))
             .and_then(|v| v.as_str())
             .map(String::from)
+            .or(native_session_id)
             .or_else(|| path.file_stem().and_then(|n| n.to_str()).map(String::from));
 
         let workspace = val
@@ -592,7 +700,8 @@ impl CopilotCliConnector {
             .or_else(|| val.get("workspace"))
             .or_else(|| val.get("workspacePath"))
             .and_then(|v| v.as_str())
-            .map(PathBuf::from);
+            .map(PathBuf::from)
+            .or(native_workspace);
 
         if started_at.is_none() {
             started_at = ended_at;
@@ -656,6 +765,21 @@ impl CopilotCliConnector {
     fn extract_event_message(event: &Value, event_type: &str) -> (String, String) {
         let type_lower = event_type.to_lowercase();
 
+        // Chronicle prefixes include deltas, turn markers, usage and other
+        // telemetry. Restrict its data envelope to durable message/reasoning
+        // events; older top-level dotted event names retain their aliases.
+        if event.get("data").is_some()
+            && (type_lower.starts_with("assistant.")
+                || type_lower.starts_with("user.")
+                || type_lower.starts_with("tool."))
+            && !matches!(
+                type_lower.as_str(),
+                "user.message" | "assistant.message" | "assistant.reasoning"
+            )
+        {
+            return (String::new(), String::new());
+        }
+
         let role_from_type = if type_lower.contains("user")
             || type_lower == "userpromptsubmitted"
             || type_lower == "prompt"
@@ -675,12 +799,11 @@ impl CopilotCliConnector {
         // allow `role` under a nested `data` or `payload` object.
         let explicit_role = Self::find_nested_str(event, &["role", "author", "sender"]);
         let role = explicit_role
-            .map(|r| {
-                if r == "user" || r == "human" {
-                    "user".to_string()
-                } else {
-                    "assistant".to_string()
-                }
+            .map(|role| match role.to_ascii_lowercase().as_str() {
+                "user" | "human" => "user".to_string(),
+                "system" | "developer" => "system".to_string(),
+                "tool" | "function" | "toolresult" => "tool".to_string(),
+                _ => "assistant".to_string(),
             })
             .or(role_from_type);
 
@@ -716,6 +839,47 @@ impl CopilotCliConnector {
         }
 
         (role, content)
+    }
+
+    /// Preserve the display result and failure explanation from a native
+    /// completion. The original result, status and call ID remain in extra.
+    fn extract_tool_result(event: &Value) -> String {
+        let data = event
+            .get("data")
+            .or_else(|| event.get("payload"))
+            .unwrap_or(event);
+        let mut content = data
+            .get("result")
+            .map(|result| {
+                ["detailedContent", "content", "contents"]
+                    .into_iter()
+                    .filter_map(|key| result.get(key))
+                    .map(flatten_content)
+                    .find(|text| !text.trim().is_empty())
+                    .unwrap_or_else(|| flatten_content(result))
+            })
+            .unwrap_or_default();
+        let error = data
+            .get("error")
+            .map(|error| {
+                error
+                    .get("message")
+                    .map_or_else(|| flatten_content(error), flatten_content)
+            })
+            .unwrap_or_default();
+        if !error.trim().is_empty() && error != content {
+            if !content.trim().is_empty() {
+                content.push('\n');
+            } else {
+                content.clear();
+            }
+            content.push_str(&error);
+        }
+        if content.trim().is_empty() && data.get("success").and_then(Value::as_bool) == Some(false)
+        {
+            content = "[Tool execution failed]".to_string();
+        }
+        content
     }
 
     /// Extract message content from various possible field names.

@@ -530,8 +530,7 @@ impl GeminiConnector {
         let mut session = Map::new();
         let mut messages = ReplayedMessages::default();
 
-        for (line_index, line_result) in
-            JsonlLines::with_byte_limit(reader, byte_limit).enumerate()
+        for (line_index, line_result) in JsonlLines::with_byte_limit(reader, byte_limit).enumerate()
         {
             let line_number = line_index + 1;
             let line = line_result?;
@@ -1106,12 +1105,9 @@ mod tests {
             "\n",
         );
         let byte_limit = prefix.len() as u64;
-        let complete = GeminiConnector::replay_jsonl_session_with_limit(
-            Cursor::new(prefix),
-            path,
-            byte_limit,
-        )
-        .unwrap();
+        let complete =
+            GeminiConnector::replay_jsonl_session_with_limit(Cursor::new(prefix), path, byte_limit)
+                .unwrap();
         assert_eq!(complete["messages"][0]["content"], "valid prefix");
 
         // Blank and corrupt records still consume the source budget. A file
@@ -1120,12 +1116,9 @@ mod tests {
             let mut bytes = prefix.as_bytes().to_vec();
             bytes.extend_from_slice(suffix);
             let mut reader = Cursor::new(bytes);
-            let error = GeminiConnector::replay_jsonl_session_with_limit(
-                &mut reader,
-                path,
-                byte_limit,
-            )
-            .unwrap_err();
+            let error =
+                GeminiConnector::replay_jsonl_session_with_limit(&mut reader, path, byte_limit)
+                    .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert_eq!(reader.position(), byte_limit + 1);
         }

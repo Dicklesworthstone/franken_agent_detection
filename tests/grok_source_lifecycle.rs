@@ -35,12 +35,15 @@ fn transcript(group: &Path, id: &str) -> PathBuf {
     let path = directory.join("updates.jsonl");
     fs::write(
         &path,
-        format!("{}\n", json!({
-            "params": {"update": {
-                "sessionUpdate": "user_message_chunk",
-                "content": {"type": "text", "text": format!("History of {id}")}
-            }}
-        })),
+        format!(
+            "{}\n",
+            json!({
+                "params": {"update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": {"type": "text", "text": format!("History of {id}")}
+                }}
+            })
+        ),
     )
     .unwrap();
     modified(&path, OLD);
@@ -95,8 +98,7 @@ fn exact_transcript_and_summary_events_keep_scope_provenance_and_rewrites() {
         )
         .with_rewrite("/remote", "/mapped");
         // Even a stale exact watch event must refresh its owning session.
-        let ctx =
-            ScanContext::with_roots(group.clone(), vec![root.clone()], Some(i64::MAX));
+        let ctx = ScanContext::with_roots(group.clone(), vec![root.clone()], Some(i64::MAX));
         let sources = connector.discover_source_files(&ctx).unwrap();
         assert_eq!(sources.len(), 3, "{}", path.display());
         assert!(sources.iter().all(|source| {
@@ -179,7 +181,10 @@ fn deleted_summary_and_primary_events_refresh_the_remaining_history() {
     let ctx = context(&metadata, Some(i64::MAX));
     let conversations = connector.scan(&ctx).unwrap();
     assert_eq!(conversations.len(), 1);
-    assert_eq!(conversations[0].title.as_deref(), Some("History of selected"));
+    assert_eq!(
+        conversations[0].title.as_deref(),
+        Some("History of selected")
+    );
     assert_eq!(connector.discover_source_files(&ctx).unwrap().len(), 2);
 
     let primary = selected.join("updates.jsonl");
@@ -401,9 +406,11 @@ fn exclusions_cover_fallback_summary_and_group_cwd_before_parsing() {
         let ctx = context(&base, None);
         let sources = connector.discover_source_files(&ctx).unwrap();
         assert_eq!(sources.len(), 2);
-        assert!(sources.iter().all(|source| {
-            source.source_path.file_name().unwrap() == "updates.jsonl"
-        }));
+        assert!(
+            sources
+                .iter()
+                .all(|source| { source.source_path.file_name().unwrap() == "updates.jsonl" })
+        );
         let conversations = connector.scan(&ctx).unwrap();
         assert_eq!(conversations.len(), 1);
         assert_eq!(conversations[0].external_id.as_deref(), Some("healthy"));

@@ -1035,8 +1035,7 @@ fn parse_goose_jsonl_reader(
 ) -> Result<NormalizedConversation> {
     let mut pending: Vec<(Option<i64>, String, NormalizedMessage)> = Vec::new();
 
-    for (line_idx, line_res) in
-        JsonlLines::with_byte_limit(reader, MAX_SCAN_FILE_BYTES).enumerate()
+    for (line_idx, line_res) in JsonlLines::with_byte_limit(reader, MAX_SCAN_FILE_BYTES).enumerate()
     {
         let line = line_res.with_context(|| format!("read Goose JSONL file {}", path.display()))?;
         let line = line.trim_start_matches('\u{feff}').trim();

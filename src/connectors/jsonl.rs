@@ -293,10 +293,17 @@ impl<R: BufRead> JsonlLines<R> {
             let consumed = newline.map_or(inspected.len(), |index| index + 1);
             if consumed > remaining {
                 self.reader.consume(consumed);
-                let scope = if self.limit_per_line { "line" } else { "source" };
+                let scope = if self.limit_per_line {
+                    "line"
+                } else {
+                    "source"
+                };
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("JSONL {scope} exceeds the {} byte read limit", self.byte_limit),
+                    format!(
+                        "JSONL {scope} exceeds the {} byte read limit",
+                        self.byte_limit
+                    ),
                 ));
             }
             bytes.extend_from_slice(&inspected[..consumed]);
@@ -711,8 +718,15 @@ mod tests {
 
         let error = lines.next().unwrap().unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
-        assert_eq!(error.to_string(), "JSONL line exceeds the 31 byte read limit");
-        assert_eq!(consumed.get(), 32, "read only the budget and one probe byte");
+        assert_eq!(
+            error.to_string(),
+            "JSONL line exceeds the 31 byte read limit"
+        );
+        assert_eq!(
+            consumed.get(),
+            32,
+            "read only the budget and one probe byte"
+        );
         let polls_after_error = polls.get();
         for _ in 0..3 {
             assert!(lines.next().is_none());

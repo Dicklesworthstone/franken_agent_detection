@@ -263,9 +263,8 @@ impl SessionFiles {
         if path_is_excluded(directory, excluded) || path_is_excluded(&updates, excluded) {
             return None;
         }
-        let admitted = |path: PathBuf| {
-            (path.is_file() && !path_is_excluded(&path, excluded)).then_some(path)
-        };
+        let admitted =
+            |path: PathBuf| (path.is_file() && !path_is_excluded(&path, excluded)).then_some(path);
         let updates = admitted(updates);
         let history = admitted(directory.join("chat_history.jsonl"));
         if updates.is_none() && history.is_none() {
@@ -919,7 +918,11 @@ fn parse_session_with_readers<R: BufRead>(
         .and_then(|s| s.pointer("/info/cwd"))
         .and_then(Value::as_str)
         .map(PathBuf::from)
-        .or_else(|| session_dir.parent().and_then(|group| decode_group_cwd(group, files)));
+        .or_else(|| {
+            session_dir
+                .parent()
+                .and_then(|group| decode_group_cwd(group, files))
+        });
 
     let model_name = summary
         .as_ref()
@@ -927,14 +930,14 @@ fn parse_session_with_readers<R: BufRead>(
         .and_then(Value::as_str)
         .map(String::from);
 
-    let (mut messages, mut started_at, mut ended_at) =
-        if let Some(path) = files.updates.as_deref() {
-            let reader = open_reader(path)
-                .with_context(|| format!("open Grok updates {}", path.display()))?;
-            parse_updates(path, model_name.as_deref(), reader)?
-        } else {
-            (Vec::new(), None, None)
-        };
+    let (mut messages, mut started_at, mut ended_at) = if let Some(path) = files.updates.as_deref()
+    {
+        let reader =
+            open_reader(path).with_context(|| format!("open Grok updates {}", path.display()))?;
+        parse_updates(path, model_name.as_deref(), reader)?
+    } else {
+        (Vec::new(), None, None)
+    };
     let source_path = if messages.is_empty()
         && let Some(path) = files.history.as_deref()
     {

@@ -138,7 +138,10 @@ fn exact_transcript_and_metadata_roots_keep_scope_identity_and_provenance() {
     transcript(&unrelated, "unrelated");
     let connector = KiroConnector::new();
     let baseline = connector.scan(&context(&store, None)).unwrap();
-    let original = baseline.iter().find(|conv| conv.source_path == file).unwrap();
+    let original = baseline
+        .iter()
+        .find(|conv| conv.source_path == file)
+        .unwrap();
 
     for target in [&file, &sidecar] {
         let root = ScanRoot::remote(
@@ -205,7 +208,10 @@ fn exact_metadata_creation_update_and_deletion_events_refresh_only_their_owner()
         let conversations = connector.scan(&ctx).unwrap();
         assert_eq!(conversations.len(), 1);
         assert_eq!(conversations[0].source_path, file);
-        assert_eq!(conversations[0].title.as_deref(), Some("History of selected"));
+        assert_eq!(
+            conversations[0].title.as_deref(),
+            Some("History of selected")
+        );
         assert!(conversations[0].workspace.is_none());
         assert!(conversations[0].metadata["model_id"].is_null());
         let sources = connector.discover_source_files(&ctx).unwrap();
@@ -321,8 +327,12 @@ fn aliased_metadata_events_refresh_an_existing_owner_before_freshness_filtering(
     let alias = temp.path().join("z-alias");
     std::os::unix::fs::symlink(&profile, &alias).unwrap();
     let event = ScanRoot::local(alias.join("sessions/cli/selected.json"));
-    let owner = ScanRoot::remote(file.clone(), Origin::remote("owner-host"), Some(Platform::Linux))
-        .with_rewrite("/remote", "/owner");
+    let owner = ScanRoot::remote(
+        file.clone(),
+        Origin::remote("owner-host"),
+        Some(Platform::Linux),
+    )
+    .with_rewrite("/remote", "/owner");
     let ctx = ScanContext::with_roots(PathBuf::new(), vec![event, owner.clone()], Some(SINCE));
     let connector = KiroConnector::new();
 
@@ -340,7 +350,10 @@ fn aliased_metadata_events_refresh_an_existing_owner_before_freshness_filtering(
             );
         } else {
             assert!(conversations[0].workspace.is_none());
-            assert_eq!(conversations[0].title.as_deref(), Some("History of selected"));
+            assert_eq!(
+                conversations[0].title.as_deref(),
+                Some("History of selected")
+            );
         }
         let sources = connector.discover_source_files(&ctx).unwrap();
         assert_eq!(sources.len(), if present { 2 } else { 1 });
@@ -357,7 +370,9 @@ fn a_deep_directory_alias_does_not_steal_an_exact_metadata_events_owner() {
     let store = profile.join("sessions/cli");
     let file = transcript(&store, "selected");
     let sidecar = metadata(&file, "Saved title", OLD);
-    let alias_parent = temp.path().join("a/deep/directory/alias/with/many/components");
+    let alias_parent = temp
+        .path()
+        .join("a/deep/directory/alias/with/many/components");
     fs::create_dir_all(&alias_parent).unwrap();
     let alias = alias_parent.join(".kiro");
     std::os::unix::fs::symlink(&profile, &alias).unwrap();
@@ -458,7 +473,10 @@ fn kiro_exclusion_subprocess() {
     let ctx = context(&file, None);
     let conversations = connector.scan(&ctx).unwrap();
     assert_eq!(conversations.len(), 1);
-    assert_eq!(conversations[0].title.as_deref(), Some("History of selected"));
+    assert_eq!(
+        conversations[0].title.as_deref(),
+        Some("History of selected")
+    );
     assert!(conversations[0].workspace.is_none());
     assert!(conversations[0].metadata["model_id"].is_null());
     assert!(conversations[0].messages[1].author.is_none());

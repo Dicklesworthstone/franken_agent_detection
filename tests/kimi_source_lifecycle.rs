@@ -66,8 +66,7 @@ fn state_for(wire: &Path, is_modern: bool) -> PathBuf {
 fn write_state(path: &Path, title: &str, millis: u64) {
     fs::write(
         path,
-        json!({"title": title, "cwd": "/remote/project", "workDir": "/remote/project"})
-            .to_string(),
+        json!({"title": title, "cwd": "/remote/project", "workDir": "/remote/project"}).to_string(),
     )
     .unwrap();
     modified(path, millis);
@@ -198,8 +197,7 @@ fn modern_state_events_refresh_all_owning_agents_and_discover_shared_state_once(
     let conversations = connector.scan(&ctx).unwrap();
     assert_eq!(conversations.len(), 2);
     assert!(conversations.iter().all(|conversation| {
-        conversation.title.as_deref() != Some("Shared title")
-            && conversation.workspace.is_none()
+        conversation.title.as_deref() != Some("Shared title") && conversation.workspace.is_none()
     }));
     assert_eq!(connector.discover_source_files(&ctx).unwrap().len(), 2);
 }
@@ -258,11 +256,7 @@ fn missing_exact_roots_and_explicit_scopes_never_fall_back_to_data_dir() {
         store.join("missing/wire.jsonl"),
         store.join("missing/state.json"),
     ] {
-        let ctx = ScanContext::with_roots(
-            unrelated.clone(),
-            vec![ScanRoot::local(missing)],
-            None,
-        );
+        let ctx = ScanContext::with_roots(unrelated.clone(), vec![ScanRoot::local(missing)], None);
         assert!(connector.scan(&ctx).unwrap().is_empty());
         assert!(connector.discover_source_files(&ctx).unwrap().is_empty());
     }
@@ -349,7 +343,10 @@ fn overlapping_state_events_refresh_the_specific_wires_without_replacing_their_o
     assert_eq!(worker.workspace, Some(PathBuf::from("/event/project")));
     let sources = connector.discover_source_files(&ctx).unwrap();
     assert_eq!(sources.len(), 3);
-    let source = sources.iter().find(|source| source.source_path == wire).unwrap();
+    let source = sources
+        .iter()
+        .find(|source| source.source_path == wire)
+        .unwrap();
     assert_eq!(source.origin, exact.origin);
     assert_eq!(source.scan_root, wire);
 
@@ -450,10 +447,20 @@ fn kimi_exclusion_subprocess() {
     assert_eq!(sources[0].source_path, wire);
     let incremental = context(&store, Some(SINCE));
     assert!(connector.scan(&incremental).unwrap().is_empty());
-    assert!(connector.discover_source_files(&incremental).unwrap().is_empty());
+    assert!(
+        connector
+            .discover_source_files(&incremental)
+            .unwrap()
+            .is_empty()
+    );
     let excluded_event = context(&state, None);
     assert!(connector.scan(&excluded_event).unwrap().is_empty());
-    assert!(connector.discover_source_files(&excluded_event).unwrap().is_empty());
+    assert!(
+        connector
+            .discover_source_files(&excluded_event)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -502,7 +509,12 @@ fn qualified_agents_mirror_does_not_inherit_state_from_its_transport_container()
     let mut incremental = ctx;
     incremental.since_ts = Some(SINCE);
     assert!(connector.scan(&incremental).unwrap().is_empty());
-    assert!(connector.discover_source_files(&incremental).unwrap().is_empty());
+    assert!(
+        connector
+            .discover_source_files(&incremental)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -547,11 +559,7 @@ fn deep_alias_of_a_broad_store_cannot_take_the_exact_event_ownership() {
     let exact = ScanRoot::remote(state.clone(), Origin::remote("specific-host"), None)
         .with_rewrite("/remote", "/specific");
     let broad = ScanRoot::local(alias).with_rewrite("/remote", "/broad");
-    let ctx = ScanContext::with_roots(
-        PathBuf::new(),
-        vec![broad, exact.clone()],
-        Some(i64::MAX),
-    );
+    let ctx = ScanContext::with_roots(PathBuf::new(), vec![broad, exact.clone()], Some(i64::MAX));
     let connector = KimiConnector::new();
     let conversations = connector.scan(&ctx).unwrap();
     assert_eq!(conversations.len(), 1);
@@ -561,9 +569,11 @@ fn deep_alias_of_a_broad_store_cannot_take_the_exact_event_ownership() {
     );
     let sources = connector.discover_source_files(&ctx).unwrap();
     assert_eq!(sources.len(), 2);
-    assert!(sources.iter().all(|source| {
-        source.scan_root == state && source.origin == exact.origin
-    }));
+    assert!(
+        sources
+            .iter()
+            .all(|source| { source.scan_root == state && source.origin == exact.origin })
+    );
 }
 
 #[cfg(unix)]
@@ -602,11 +612,8 @@ fn state_events_skip_the_nested_links_ignored_by_normal_session_scans() {
             "agent-directory" => {
                 let wire = modern(&outside, "outside", "main");
                 fs::create_dir_all(session.join("agents")).unwrap();
-                std::os::unix::fs::symlink(
-                    wire.parent().unwrap(),
-                    session.join("agents/linked"),
-                )
-                .unwrap();
+                std::os::unix::fs::symlink(wire.parent().unwrap(), session.join("agents/linked"))
+                    .unwrap();
             }
             "agents-directory" => {
                 let wire = modern(&outside, "outside", "main");
@@ -631,8 +638,10 @@ fn state_events_skip_the_nested_links_ignored_by_normal_session_scans() {
         );
         let sources = connector.discover_source_files(&event_ctx).unwrap();
         assert_eq!(sources.len(), 2, "{kind}");
-        assert!(sources.iter().all(|source| {
-            source.source_path == healthy || source.source_path == state
-        }));
+        assert!(
+            sources
+                .iter()
+                .all(|source| { source.source_path == healthy || source.source_path == state })
+        );
     }
 }

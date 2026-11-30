@@ -308,7 +308,9 @@ impl ChatGptConnector {
     fn looks_like_base(path: &Path) -> bool {
         // Recognizable missing or empty stores remain scoped rather than
         // falling back to another live profile on macOS.
-        if path.file_name().is_some_and(|name| name == "com.openai.chat")
+        if path
+            .file_name()
+            .is_some_and(|name| name == "com.openai.chat")
             || Self::conversation_dir_encryption(path).is_some()
         {
             return true;

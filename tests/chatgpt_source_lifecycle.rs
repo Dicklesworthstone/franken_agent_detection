@@ -124,7 +124,10 @@ fn exact_discovered_files_replay_their_native_version_without_importing_siblings
         assert_eq!(conversations[0].external_id.as_deref(), Some("selected"));
         assert_eq!(conversations[0].metadata["encrypted"], encrypted);
         assert_eq!(conversations[0].messages.len(), 2);
-        assert_eq!(conversations[0].messages[0].content, "Question from selected");
+        assert_eq!(
+            conversations[0].messages[0].content,
+            "Question from selected"
+        );
         assert_eq!(conversations[0].messages[1].content, "Reply to selected");
 
         let local = ScanContext::local_default(file.clone(), None);

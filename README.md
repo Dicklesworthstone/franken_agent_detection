@@ -205,6 +205,15 @@ discovery use the same ownership split. Supplied VS Code session files and
 native store containers remain scoped to that location, including empty or
 missing stores; they do not fall back to unrelated live histories.
 
+Copilot CLI Chronicle logs use `session.start.data.sessionId` for conversation
+identity and `data.context.cwd` for the initial workspace. Envelope event IDs
+remain in message metadata. Native tool completions retain detailed output,
+ordinary output and failure explanations as tool messages, with call-ID links
+and agent-scoped tool names. Requests count as invocations once; execution
+notifications do not count again. Native deltas and ephemeral telemetry are
+excluded from the searchable timeline, while legacy top-level event aliases
+and explicit tool/system roles remain supported.
+
 Native Copilot responses retain whole-turn output usage after append-log replay,
 once per assistant response. Valid `modelTotals` take precedence over saved
 `completionTokens`, including explicit zero totals. Per-model input, cache and
@@ -290,8 +299,8 @@ finite histories made of smaller records. An oversized line returns a terminal
 `InvalidData` error and discards the incomplete conversation.
 
 `JsonlLines::with_byte_limit` also supports a whole-source raw-byte budget.
-VS Code Copilot append logs, Cursor transcripts, Gemini, Goose and Pi-family
-JSONL readers enforce their existing 100 MiB source limit during reading, so a
+Copilot CLI event logs, VS Code Copilot append logs, Cursor transcripts, Gemini,
+Goose and Pi-family JSONL readers enforce their existing 100 MiB source limit during reading, so a
 file growing after its metadata check cannot bypass the cap. Skipped invalid
 UTF-8 records consume this budget too. Overflow consumes at most one probe byte
 and stops without draining the source or issuing a successful completion receipt.
