@@ -208,8 +208,12 @@ impl PiAgentConnector {
             }
         } else {
             for scan_root in &ctx.scan_roots {
-                if let Some(mirrored) = scan_root.mirrored_store(&[".pi", "agent", "sessions"]) {
-                    homes.push(scan_root.with_path(mirrored));
+                if scan_root.origin.is_remote() && scan_root.mirrored_source_path.is_some() {
+                    homes.extend(
+                        super::pi_wire::mirror::roots(scan_root, "pi_agent")
+                            .into_iter()
+                            .map(|(root, _)| root),
+                    );
                     continue;
                 }
                 let candidates = [

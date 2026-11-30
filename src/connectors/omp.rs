@@ -167,16 +167,12 @@ impl OmpConnector {
             }
         } else {
             for supplied_root in &ctx.scan_roots {
-                let scan_root = super::pi_wire::selected_source_root(supplied_root);
-                if let Some(mirrored) = scan_root
-                    .mirrored_store(&[".omp", "agent", "sessions"])
-                    .or_else(|| scan_root.mirrored_store(&[".omp", "agent"]))
-                    .or_else(|| scan_root.mirrored_store(&[".local", "share", "omp", "sessions"]))
-                    .or_else(|| scan_root.mirrored_store(&[".local", "share", "omp"]))
+                if supplied_root.origin.is_remote() && supplied_root.mirrored_source_path.is_some()
                 {
-                    homes.push((scan_root.with_path(mirrored), None));
+                    homes.extend(super::pi_wire::mirror::roots(supplied_root, "omp"));
                     continue;
                 }
+                let scan_root = super::pi_wire::selected_source_root(supplied_root);
                 for (candidate, profile) in Self::explicit_root_candidates(&scan_root.path) {
                     // Existence gate: string-marker acceptance must not
                     // fabricate phantom roots under unrelated scan roots.

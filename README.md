@@ -87,6 +87,14 @@ not scan sibling sessions or the context's separate data directory. Source
 discovery, streaming scans and completion hooks retain the selected root's
 provenance, workspace mappings and OMP profile.
 
+Pi and OMP also ingest individually copied JSONL sessions and subagent files
+inside remote mirror containers. Selected OMP profile directories retain their
+profile names in both native and XDG layouts, including legacy direct histories.
+Whole-application and whole-home mirrors preserve default and named-profile
+histories. Remote source identity keeps each selection scoped: missing,
+malformed, excluded or symlinked selections do not scan unrelated container
+histories, and a nested project name cannot change the owning profile.
+
 Custom history stores use the same environment settings as their connectors:
 
 | Agent | Environment settings | Detection policy |

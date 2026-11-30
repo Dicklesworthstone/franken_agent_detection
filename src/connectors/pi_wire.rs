@@ -26,6 +26,8 @@
 //! - `model_change` entries carry a bare `model` field (pi-mono writes
 //!   `provider` + `modelId`); either spelling updates the tracked model.
 
+pub(crate) mod mirror;
+
 use super::jsonl::{JsonlLines, parse_jsonl_line};
 use super::utils::{
     MAX_SCAN_FILE_BYTES, dedupe_path_key, excluded_scan_paths_from_env, open_capped_reader,
@@ -103,9 +105,22 @@ fn dedupe_home(home: &Path) -> PathBuf {
 /// cwd (path encoding only rewrites `/`, `\`, `:`), so "parent contains `_`"
 /// alone would sweep stray `.jsonl` exports under any project whose path
 /// contains an underscore.
+/// An explicitly selected JSONL file is already scoped by the connector and
+/// does not need its parent's transcript alongside it. This retains standalone
+/// subagent copies without relaxing directory-walk admission.
 #[must_use]
 pub fn session_files(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    if std::fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_file()) {
+        if root
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
+        {
+            out.push(root.to_path_buf());
+        }
+        return out;
+    }
     let sessions = sessions_dir(root);
     if !sessions.exists() {
         return out;

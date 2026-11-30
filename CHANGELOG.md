@@ -89,6 +89,14 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Pi and OMP: ingest selected remote session files and preserve profiles.**
+  Resolve exact JSONL and subagent copies inside opaque mirror containers,
+  preserve native/XDG OMP profile identity, and retain whole-application,
+  whole-home and legacy direct-profile histories. Missing, malformed, excluded
+  or symlinked selections cannot widen into unrelated histories. Keep the
+  earliest provider layout authoritative when project names resemble another
+  store, with matching discovery, provenance, rewrites and source callbacks.
+
 - **Codebuff / Freebuff: honor metadata events and exclusions.** Select each
   transcript with its admitted optional run state before parsing. Excluded
   state cannot supply workspace/context estimates or trigger freshness.
