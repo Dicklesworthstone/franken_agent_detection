@@ -296,6 +296,10 @@ consulting incomplete resume receipts. OpenClaw also uses this fallback when
 `openclaw-sqlite` is enabled: native session ownership spans SQLite and migrated
 JSONL histories, and a WAL may first appear after a database-only scan.
 OpenClaw builds without that feature retain JSONL completion hooks.
+Pi and OMP likewise use the streaming fallback when `pi-sqlite` is enabled,
+because a SQLite WAL may appear after an initial database-only scan. Their
+JSONL-only builds retain source-boundary hooks. SQLite exclusions cover the
+whole database/WAL/SHM source, including excluded sidecars that do not yet exist.
 All 30 store-based
 connectors resolve remote mirror containers via `ScanRoot::mirrored_store`
 (the remaining 4 project/explicit-root connectors — `aider`, `chatgpt`,

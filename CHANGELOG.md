@@ -97,6 +97,12 @@ window is since `v0.4.1` (2026-11-21).
   preserves legacy JSON wrappers and dotted aliases. Event reads enforce the
   existing source budget while reading, with regression coverage across scan APIs.
 
+- **Pi and OMP: exclude complete SQLite sources and avoid stale resume receipts.**
+  Apply database/WAL/SHM exclusions to the whole source, including sidecars that
+  have not been created yet. SQLite-enabled builds use the streaming fallback
+  so a WAL created after an initial database-only scan cannot be hidden by an
+  incomplete completion receipt. JSONL-only builds retain source hooks.
+
 - **Hermes: keep active sessions and historical corrections current.** Select
   changed databases using DB/WAL freshness and reconstruct complete sessions
   in one read transaction, rather than filtering by old session timestamps.

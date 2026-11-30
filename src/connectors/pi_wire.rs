@@ -1235,14 +1235,9 @@ pub fn sqlite_session_files(root: &Path) -> Vec<PathBuf> {
 
 /// A SQLite session that also has a same-stem JSONL file is read from the
 /// JSONL (the established source) so the session is never indexed twice.
+#[cfg(feature = "pi-sqlite")]
 fn has_jsonl_twin(sqlite: &Path) -> bool {
     sqlite.with_extension("jsonl").is_file()
-}
-
-fn sqlite_wal(db: &Path) -> PathBuf {
-    let mut raw = db.as_os_str().to_owned();
-    raw.push("-wal");
-    PathBuf::from(raw)
 }
 
 /// Read a `pi_agent_rust` SQLite session's records in storage order: the
@@ -1388,42 +1383,36 @@ fn home_sources(
     // A synced copy of a live SQLite database and its WAL is not one
     // consistent snapshot (the Shelley / pi_durable rule): remote SQLite
     // sessions are left to be indexed on their own host.
-    if cfg!(feature = "pi-sqlite") && !root.origin.is_remote() {
+    #[cfg(feature = "pi-sqlite")]
+    if !root.origin.is_remote() {
         for db in sqlite_session_files(home) {
-            if path_is_excluded(&db, excluded_paths)
-                || has_jsonl_twin(&db)
+            // SQLite can consult the WAL/SHM implicitly, including sidecars
+            // created after selection. Reject the whole excluded bundle.
+            let Some(bundle) = super::sqlite_source::SqliteSource::new(
+                agent_slug,
+                root.clone(),
+                db.clone(),
+                excluded_paths,
+            ) else {
+                continue;
+            };
+            if has_jsonl_twin(&db)
                 || !seen_session_paths.insert(dedupe_path_key(&db))
+                || !bundle.modified_since(ctx)
             {
                 continue;
             }
-            let wal = sqlite_wal(&db);
-            // A missing WAL (checkpointed on close, or a rollback-journal
-            // database) is not a change: `file_modified_since` treats a
-            // missing path as modified.
-            let wal_changed = wal.is_file() && file_modified_since(&wal, ctx.since_ts);
-            if !wal_changed && !file_modified_since(&db, ctx.since_ts) {
-                continue;
-            }
-            let wal_source = wal.is_file().then(|| {
-                DiscoveredSourceFile::new(
-                    agent_slug,
-                    root,
-                    wal,
-                    DiscoveredSourceRole::MetadataSidecar,
-                    true,
-                )
-                .with_fs_metadata()
-            });
+            // Preserve the Pi discovery contract: only the existing WAL is
+            // required for reconstruction; SHM is never a freshness clock.
+            let required_sidecars = bundle
+                .files()
+                .skip(1)
+                .filter(|source| source.required_for_reconstruction)
+                .cloned()
+                .collect();
             out.push(HomeSource {
-                source: DiscoveredSourceFile::new(
-                    agent_slug,
-                    root,
-                    db,
-                    DiscoveredSourceRole::SqliteDatabase,
-                    true,
-                )
-                .with_fs_metadata(),
-                required_sidecars: wal_source.into_iter().collect(),
+                source: bundle.database,
+                required_sidecars,
                 sqlite: true,
             });
         }
@@ -1556,13 +1545,15 @@ pub fn scan_homes_tagged(
 
 /// Streaming pi-family scan with per-source lifecycle events (FAD#22).
 ///
-/// Each JSONL session file — and, with `pi-sqlite`, each SQLite session
-/// database — is one source yielding at most one conversation. Source
+/// Each JSONL session file is one source yielding at most one conversation. Source
 /// identity (slug, scan root, origin, path, pre-parse size/mtime) is built
 /// exactly as [`discover_sources`] builds it; `hooks.should_scan()` runs
 /// before the source is opened, and `hooks.complete()` fires only after the
-/// conversation was delivered and the source (and a SQLite WAL) did not
-/// change while it was read.
+/// conversation was delivered and the source did not change while it was read.
+///
+/// With `pi-sqlite`, this is a conservative streaming fallback and the hooks
+/// are not invoked: a database-only completion cannot cover a WAL that first
+/// appears later, even if the database's size and mtime remain unchanged.
 ///
 /// Roots carry optional Oh My Pi profile provenance (see
 /// [`scan_homes_tagged`]); dedupe is first-wins across the whole list.
@@ -1576,6 +1567,11 @@ pub fn scan_roots_with_boundaries(
     use super::{DiscoveredSourceFile, SourceCompletion};
 
     let excluded_paths = excluded_scan_paths_from_env()?;
+    #[cfg(feature = "pi-sqlite")]
+    let hooks = {
+        let _ = hooks;
+        &mut super::SourceScanHooks::default()
+    };
     // Symlink-aliased homes (e.g. `~/.omp/agent` -> `~/Library/...`) reach
     // the same session files twice. Canonicalizing every FILE would be far
     // too expensive for hot scans, so resolve each home ONCE and skip a

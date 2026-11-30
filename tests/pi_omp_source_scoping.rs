@@ -90,6 +90,8 @@ fn assert_scan(
     ctx: &ScanContext,
     expected: &[PathBuf],
 ) -> Vec<NormalizedConversation> {
+    let supports_boundaries = connector.supports_source_boundaries();
+    assert_eq!(supports_boundaries, !cfg!(feature = "pi-sqlite"));
     let discovered = connector.discover_source_files(ctx).unwrap();
     assert_eq!(
         discovered
@@ -129,21 +131,29 @@ fn assert_scan(
         serde_json::to_value(&collected).unwrap(),
         serde_json::to_value(&streamed).unwrap()
     );
-    assert_eq!(
-        completions
-            .iter()
-            .map(|completion| completion.source.clone())
-            .collect::<Vec<_>>(),
-        discovered
-    );
+    if supports_boundaries {
+        assert_eq!(
+            completions
+                .iter()
+                .map(|completion| completion.source.clone())
+                .collect::<Vec<_>>(),
+            discovered
+        );
+    } else {
+        assert!(completions.is_empty(), "fallback must not certify sources");
+    }
     assert!(
         completions
             .iter()
             .all(|completion| completion.conversations_emitted == 1
                 && completion.required_sidecars.is_empty())
     );
-    let mut skip = |_: &DiscoveredSourceFile| false;
+    let mut skip = |_: &DiscoveredSourceFile| {
+        assert!(supports_boundaries, "fallback must not consult receipts");
+        false
+    };
     let mut forbid_complete = |_: &SourceCompletion| panic!("skipped source completed");
+    let mut resumed = Vec::new();
     connector
         .scan_with_source_boundaries(
             ctx,
@@ -151,9 +161,20 @@ fn assert_scan(
                 should_scan_source: Some(&mut skip),
                 on_source_complete: Some(&mut forbid_complete),
             },
-            &mut |_| panic!("skipped source emitted"),
+            &mut |conversation| {
+                resumed.push(conversation);
+                Ok(())
+            },
         )
         .unwrap();
+    if supports_boundaries {
+        assert!(resumed.is_empty(), "skipped source emitted");
+    } else {
+        assert_eq!(
+            serde_json::to_value(&collected).unwrap(),
+            serde_json::to_value(&resumed).unwrap(),
+        );
+    }
     collected
 }
 
@@ -241,6 +262,8 @@ fn pi_omp_scope_child() {
     let marker = if provider == "omp" { ".omp" } else { ".pi" };
     let native = root.join("home").join(marker).join("agent/sessions");
     match case.as_str() {
+        #[cfg(feature = "pi-sqlite")]
+        "sqlite-excluded" => sqlite_excluded_scope(&native, &provider),
         "native" | "subagent" | "excluded" => {
             let parent = native.join("project");
             let main = parent.join(format!("{STEM}.jsonl"));
@@ -467,10 +490,15 @@ fn exact_sqlite_wal_events_select_one_database_and_preserve_extension_case() {
             // Discovery must not open a database; opaque source bytes suffice.
             for path in [&database, &wal, &sibling] {
                 std::fs::write(path, b"opaque source bytes").unwrap();
+                modified(path, 1_000);
             }
+            modified(&wal, 10_000);
             let connector = make_connector(provider);
-            let ctx =
-                ScanContext::with_roots(sessions.clone(), vec![ScanRoot::local(wal.clone())], None);
+            let ctx = ScanContext::with_roots(
+                sessions.clone(),
+                vec![ScanRoot::local(wal.clone())],
+                Some(5_000),
+            );
             let discovered = connector.discover_source_files(&ctx).unwrap();
             assert_eq!(
                 discovered
@@ -488,7 +516,237 @@ fn exact_sqlite_wal_events_select_one_database_and_preserve_extension_case() {
                     .collect::<Vec<_>>(),
                 vec![&database],
             );
+            // A removed WAL event still refreshes its one unchanged database.
+            // An ordinary directory or exact database scan must stay filtered.
+            for root in [&database, &sessions] {
+                let old = ScanContext::with_roots(
+                    sessions.clone(),
+                    vec![ScanRoot::local(root.clone())],
+                    Some(5_000),
+                );
+                assert!(connector.discover_source_files(&old).unwrap().is_empty());
+            }
+            let default = ScanContext::local_default(wal, Some(5_000));
+            assert_eq!(
+                connector.discover_source_files(&default).unwrap(),
+                discovered,
+            );
             assert_eq!(std::fs::read(&database).unwrap(), b"opaque source bytes");
         }
+    }
+}
+
+#[cfg(feature = "pi-sqlite")]
+fn modified(path: &Path, millis: u64) {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_millis(millis))
+        .unwrap();
+}
+
+#[cfg(feature = "pi-sqlite")]
+fn sqlite_excluded_scope(sessions: &Path, provider: &str) {
+    let database = sessions.join("project").join(format!("{STEM}.sqlite"));
+    let wal = database.with_extension("sqlite-wal");
+    let shm = database.with_extension("sqlite-shm");
+    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+    std::fs::write(&database, b"excluded database must never be opened").unwrap();
+    let connector = make_connector(provider);
+    for sidecars_present in [false, true] {
+        if sidecars_present {
+            std::fs::write(&wal, b"committed WAL bytes").unwrap();
+            std::fs::write(&shm, b"shared memory").unwrap();
+        }
+        for selected in [sessions, &database, &wal] {
+            let ctx = ScanContext::with_roots(
+                sessions.to_path_buf(),
+                vec![ScanRoot::local(selected.to_path_buf())],
+                None,
+            )
+            .with_progress_tick(std::sync::Arc::new(|| {
+                panic!("excluded bundle reached source parsing")
+            }));
+            assert_scan(connector.as_ref(), &ctx, &[]);
+        }
+    }
+    assert_eq!(
+        std::fs::read(database).unwrap(),
+        b"excluded database must never be opened"
+    );
+}
+
+#[cfg(feature = "pi-sqlite")]
+#[test]
+fn sqlite_bundle_exclusions_cover_present_and_future_sidecars() {
+    for (provider, marker) in [("pi_agent", ".pi"), ("omp", ".omp")] {
+        for suffix in ["", "-wal", "-shm"] {
+            run(
+                provider,
+                "sqlite-excluded",
+                &[(
+                    "CASS_EXCLUDE_PATHS",
+                    &format!("$ROOT/home/{marker}/agent/sessions/project/{STEM}.sqlite{suffix}"),
+                )],
+            );
+        }
+    }
+}
+
+#[cfg(feature = "pi-sqlite")]
+fn sqlite_replay_without_receipts(
+    connector: &dyn Connector,
+    ctx: &ScanContext,
+) -> Vec<NormalizedConversation> {
+    assert!(!connector.supports_source_boundaries());
+    let mut conversations = Vec::new();
+    connector
+        .scan_with_source_boundaries(
+            ctx,
+            &mut SourceScanHooks {
+                should_scan_source: Some(&mut |_| {
+                    panic!("a DB-only receipt cannot exclude a future WAL")
+                }),
+                on_source_complete: Some(&mut |_| {
+                    panic!("SQLite fallback must not certify a file receipt")
+                }),
+            },
+            &mut |conversation| {
+                conversations.push(conversation);
+                Ok(())
+            },
+        )
+        .unwrap();
+    conversations
+}
+
+#[cfg(feature = "pi-sqlite")]
+fn write_checkpointed_sqlite_session(database: &Path) {
+    use franken_agent_detection::connectors::sqlite_sync::{Connection, ConnectionExt};
+    use frankensqlite::compat::RowExt;
+    use frankensqlite::params;
+
+    let writer = Connection::open(database.to_str().unwrap()).unwrap();
+    let mode: String = writer
+        .query_row_map("PRAGMA journal_mode=WAL;", &[], |row| row.get_typed(0))
+        .unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
+    writer
+        .execute_batch(
+            "CREATE TABLE pi_session_header (id TEXT PRIMARY KEY, json TEXT NOT NULL);
+         CREATE TABLE pi_session_entries (seq INTEGER PRIMARY KEY, json TEXT NOT NULL);",
+        )
+        .unwrap();
+    let header = json!({"type":"session","version":3,"id":"selected",
+        "timestamp":"2026-11-29T10:00:00Z","cwd":"/remote/project"});
+    writer
+        .execute_compat(
+            "INSERT INTO pi_session_header (id, json) VALUES (?, ?)",
+            params!["selected", header.to_string()],
+        )
+        .unwrap();
+    for (seq, id, parent, role, text) in [
+        (1_i64, "m1", None, "user", "original question"),
+        (2_i64, "m2", Some("m1"), "assistant", "original answer"),
+    ] {
+        let record = json!({"type":"message","id":id,"parentId":parent,
+            "message":{"role":role,"content":text}});
+        writer
+            .execute_compat(
+                "INSERT INTO pi_session_entries (seq, json) VALUES (?, ?)",
+                params![seq, record.to_string()],
+            )
+            .unwrap();
+    }
+}
+
+#[cfg(feature = "pi-sqlite")]
+#[test]
+fn a_new_wal_replays_complete_sqlite_history_without_trusting_a_database_receipt() {
+    use franken_agent_detection::connectors::sqlite_sync::{Connection, ConnectionExt};
+    use frankensqlite::params;
+
+    for (provider, marker) in [("pi_agent", ".pi"), ("omp", ".omp")] {
+        let temp = TempDir::new().unwrap();
+        let sessions = temp.path().join(marker).join("agent/sessions/project");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let database = sessions.join(format!("{STEM}.sqlite"));
+        let wal = database.with_extension("sqlite-wal");
+        let shm = database.with_extension("sqlite-shm");
+        write_checkpointed_sqlite_session(&database);
+        // The bridge checkpoints on close. A later writer can create a WAL
+        // after the first scan saw only the database.
+        for sidecar in [&wal, &shm] {
+            if sidecar.exists() {
+                std::fs::remove_file(sidecar).unwrap();
+            }
+        }
+        modified(&database, 1_000);
+        let connector = make_connector(provider);
+        let mut ctx = ScanContext::with_roots(
+            sessions.clone(),
+            vec![ScanRoot::local(database.clone()).with_rewrite("/remote", "/local")],
+            None,
+        );
+        let before = connector.discover_source_files(&ctx).unwrap();
+        assert_eq!(before.len(), 1);
+        let initial = sqlite_replay_without_receipts(connector.as_ref(), &ctx);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].messages.len(), 2);
+        assert_eq!(initial[0].metadata["storage"], "sqlite");
+        assert!(!wal.exists());
+
+        let writer = Connection::open(database.to_str().unwrap()).unwrap();
+        let record = json!({"type":"message","id":"m3","parentId":"m2",
+            "message":{"role":"user","content":"newly committed WAL turn"}});
+        writer
+            .execute_compat(
+                "INSERT INTO pi_session_entries (seq, json) VALUES (?, ?)",
+                params![3_i64, record.to_string()],
+            )
+            .unwrap();
+        assert!(wal.is_file());
+        modified(&database, 1_000);
+        modified(&wal, 10_000);
+        ctx.since_ts = Some(5_000);
+        let discovered = connector.discover_source_files(&ctx).unwrap();
+        assert_eq!(discovered.len(), 2);
+        assert_eq!(
+            before[0], discovered[0],
+            "the main file receipt is unchanged"
+        );
+        assert_eq!(discovered[1].source_path, wal);
+        assert!(discovered[1].required_for_reconstruction);
+        let database_bytes = std::fs::read(&database).unwrap();
+        let wal_bytes = std::fs::read(&wal).unwrap();
+        let replayed = sqlite_replay_without_receipts(connector.as_ref(), &ctx);
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0].messages.len(), 3);
+        assert_eq!(replayed[0].messages[0].content, "original question");
+        assert_eq!(replayed[0].messages[2].content, "newly committed WAL turn");
+        assert_eq!(replayed[0].source_path, database);
+        assert_eq!(replayed[0].external_id, initial[0].external_id);
+        assert_eq!(
+            replayed[0].workspace.as_deref(),
+            Some(Path::new("/local/project"))
+        );
+        assert_eq!(std::fs::read(&database).unwrap(), database_bytes);
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_bytes);
+
+        drop(writer);
+        for sidecar in [&wal, &shm] {
+            if sidecar.exists() {
+                std::fs::remove_file(sidecar).unwrap();
+            }
+        }
+        modified(&database, 1_000);
+        ctx.scan_roots[0] = ctx.scan_roots[0].with_path(wal);
+        let checkpointed = sqlite_replay_without_receipts(connector.as_ref(), &ctx);
+        assert_eq!(checkpointed.len(), 1);
+        assert_eq!(checkpointed[0].messages.len(), 3);
+        assert_eq!(checkpointed[0].external_id, replayed[0].external_id);
     }
 }

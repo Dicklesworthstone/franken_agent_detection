@@ -366,7 +366,9 @@ impl Connector for PiAgentConnector {
     }
 
     fn supports_source_boundaries(&self) -> bool {
-        true
+        // A WAL can first appear after a database-only receipt. The current
+        // receipt contract cannot prove that missing dependency unchanged.
+        !cfg!(feature = "pi-sqlite")
     }
 
     fn scan_with_source_boundaries(
@@ -2517,6 +2519,7 @@ mod tests {
     // Source boundaries (FAD#22)
     // =========================================================================
 
+    #[cfg(not(feature = "pi-sqlite"))]
     #[test]
     fn source_boundaries_complete_each_session_and_honor_the_skip_ledger() {
         use crate::connectors::{SourceCompletion, SourceScanHooks};

@@ -248,7 +248,9 @@ impl Connector for OmpConnector {
     }
 
     fn supports_source_boundaries(&self) -> bool {
-        true
+        // A WAL can first appear after a database-only receipt. The current
+        // receipt contract cannot prove that missing dependency unchanged.
+        !cfg!(feature = "pi-sqlite")
     }
 
     fn scan_with_source_boundaries(
