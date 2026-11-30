@@ -659,44 +659,88 @@ pub fn extract_claude_code_tokens(extra: &Value) -> ExtractedTokenUsage {
     }
 }
 
+/// Codex includes cache hits in input and reasoning in output. Keep the
+/// native counters on the attachment and split cache only during extraction.
+#[derive(Default)]
+pub(super) struct CodexTokenCounts {
+    input: Option<i64>,
+    output: Option<i64>,
+    cached: Option<i64>,
+    reasoning: Option<i64>,
+}
+
+impl CodexTokenCounts {
+    fn from_block(block: &Value) -> Option<Self> {
+        let read = |key: &str| block.get(key).and_then(Value::as_i64).filter(|n| *n >= 0);
+        let counts = Self {
+            input: read("input_tokens"),
+            output: read("output_tokens").or_else(|| read("tokens")),
+            cached: read("cached_input_tokens"),
+            reasoning: read("reasoning_output_tokens"),
+        };
+        (counts.input.is_some()
+            || counts.output.is_some()
+            || counts.cached.is_some()
+            || counts.reasoning.is_some())
+        .then_some(counts)
+    }
+
+    pub(super) fn from_payload(payload: &Value) -> Option<Self> {
+        // info.total_token_usage is cumulative and cannot be counted per call.
+        payload
+            .pointer("/info/last_token_usage")
+            .and_then(Self::from_block)
+            .or_else(|| Self::from_block(payload))
+    }
+
+    pub(super) fn attachment(&self) -> Value {
+        let mut usage = serde_json::Map::new();
+        for (name, count) in [
+            ("input_tokens", self.input),
+            ("output_tokens", self.output),
+            ("cached_input_tokens", self.cached),
+            ("reasoning_output_tokens", self.reasoning),
+        ] {
+            if let Some(count) = count {
+                usage.insert(name.to_owned(), Value::from(count));
+            }
+        }
+        usage.insert("data_source".to_owned(), Value::from("api"));
+        Value::Object(usage)
+    }
+}
+
 /// Extract token usage from a Codex message's raw data.
 #[must_use]
 pub fn extract_codex_tokens(extra: &Value) -> ExtractedTokenUsage {
-    let mut input_tokens = None;
-    let mut output_tokens = None;
-    let mut data_source = TokenDataSource::Estimated;
-
-    if let Some(attached) = extra.pointer("/cass/token_usage") {
-        input_tokens = attached.get("input_tokens").and_then(Value::as_i64);
-        output_tokens = attached
-            .get("output_tokens")
-            .and_then(Value::as_i64)
-            .or_else(|| attached.get("tokens").and_then(Value::as_i64));
-
-        let source = attached.get("data_source").and_then(|v| v.as_str());
-        if source == Some("api") || input_tokens.is_some() || output_tokens.is_some() {
-            data_source = TokenDataSource::Api;
+    let attached = extra.pointer("/cass/token_usage");
+    let counts = attached.and_then(CodexTokenCounts::from_block).or_else(|| {
+        if extra.get("type").and_then(Value::as_str) == Some("event_msg")
+            && extra.pointer("/payload/type").and_then(Value::as_str) == Some("token_count")
+        {
+            extra.get("payload").and_then(CodexTokenCounts::from_payload)
+        } else {
+            None
         }
-    }
-
-    if input_tokens.is_none()
-        && output_tokens.is_none()
-        && extra.get("type").and_then(|v| v.as_str()) == Some("event_msg")
-        && let Some(payload) = extra.get("payload")
-        && payload.get("type").and_then(|v| v.as_str()) == Some("token_count")
+    });
+    let data_source = if counts.is_some()
+        || attached
+            .and_then(|usage| usage.get("data_source"))
+            .and_then(Value::as_str)
+            == Some("api")
     {
-        // Real rollouts nest per-turn usage at info.last_token_usage
-        // (info.total_token_usage is cumulative — never attach it).
-        let usage_block = payload.pointer("/info/last_token_usage").unwrap_or(payload);
-        input_tokens = usage_block.get("input_tokens").and_then(Value::as_i64);
-        output_tokens = usage_block
-            .get("output_tokens")
-            .and_then(Value::as_i64)
-            .or_else(|| usage_block.get("tokens").and_then(Value::as_i64));
-        if input_tokens.is_some() || output_tokens.is_some() {
-            data_source = TokenDataSource::Api;
-        }
-    }
+        TokenDataSource::Api
+    } else {
+        TokenDataSource::Estimated
+    };
+    let counts = counts.unwrap_or_default();
+    let cache_read_tokens = counts
+        .cached
+        .filter(|cached| counts.input.is_none_or(|total| *cached <= total));
+    let input_tokens = counts.input.map(|total| total - cache_read_tokens.unwrap_or(0));
+    let thinking_tokens = counts
+        .reasoning
+        .filter(|reasoning| counts.output.is_none_or(|total| *reasoning <= total));
 
     let model_name = extra
         .get("model")
@@ -751,7 +795,9 @@ pub fn extract_codex_tokens(extra: &Value) -> ExtractedTokenUsage {
         model_name,
         provider,
         input_tokens,
-        output_tokens,
+        output_tokens: counts.output,
+        cache_read_tokens,
+        thinking_tokens,
         has_tool_calls: tool_call_count > 0,
         tool_call_count,
         data_source,
@@ -1702,7 +1748,7 @@ pub fn extract_tokens_for_agent(
         return extracted;
     }
 
-    if !extracted.has_token_data() && !content.is_empty() {
+    if !extracted.has_token_data() && extracted.thinking_tokens.is_none() && !content.is_empty() {
         let mut estimated = estimate_tokens_from_content(content, role);
         estimated.model_name = extracted.model_name;
         estimated.provider = extracted.provider;

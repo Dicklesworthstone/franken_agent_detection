@@ -250,50 +250,8 @@ impl CodexConnector {
     }
 
     fn token_usage_from_payload(payload: &Value) -> Option<Value> {
-        // Modern rollouts (verified against live 2026-01..2026-08 history)
-        // nest per-turn usage at `info.last_token_usage`;
-        // `info.total_token_usage` is CUMULATIVE across the session and
-        // must never be attached per turn (downstream sums would double
-        // count). Legacy shapes carried the fields directly on the payload.
-        let usage_block = payload
-            .pointer("/info/last_token_usage")
-            .filter(|block| {
-                block.get("input_tokens").is_some() || block.get("output_tokens").is_some()
-            })
-            .unwrap_or(payload);
-
-        let input_tokens = usage_block.get("input_tokens").and_then(Value::as_i64);
-        let output_tokens = usage_block
-            .get("output_tokens")
-            .and_then(Value::as_i64)
-            .or_else(|| usage_block.get("tokens").and_then(Value::as_i64));
-
-        if input_tokens.is_none() && output_tokens.is_none() {
-            return None;
-        }
-
-        let mut usage = serde_json::Map::new();
-        if let Some(input) = input_tokens {
-            usage.insert("input_tokens".to_string(), Value::from(input));
-        }
-        if let Some(output) = output_tokens {
-            usage.insert("output_tokens".to_string(), Value::from(output));
-        }
-        // Codex reports prompt-cache hits as `cached_input_tokens`, a
-        // SUBSET of input_tokens — NOT additive like Anthropic's
-        // cache_read/cache_creation split. Remapping it onto
-        // `cache_read_tokens` would make downstream totals double-count
-        // the cached portion, so the field is preserved verbatim instead
-        // (unknown keys are ignored by total computation).
-        if let Some(cache) = usage_block
-            .get("cached_input_tokens")
-            .and_then(Value::as_i64)
-        {
-            usage.insert("cached_input_tokens".to_string(), Value::from(cache));
-        }
-        usage.insert("data_source".to_string(), Value::String("api".to_string()));
-
-        Some(Value::Object(usage))
+        super::token_extraction::CodexTokenCounts::from_payload(payload)
+            .map(|counts| counts.attachment())
     }
 
     fn should_compact_large_message_extra(file_size_bytes: Option<u64>) -> bool {
