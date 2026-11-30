@@ -56,6 +56,13 @@ struct OpenClawDatabaseSource {
     emit: bool,
 }
 
+#[cfg(feature = "openclaw-sqlite")]
+struct OpenClawSqliteScan {
+    sessions: std::collections::HashSet<(PathBuf, String)>,
+    // Keep failures deferred until healthy native and legacy sources stream.
+    read_result: Result<()>,
+}
+
 impl Default for OpenClawConnector {
     fn default() -> Self {
         Self::new()
@@ -575,16 +582,18 @@ impl OpenClawConnector {
     }
 
     /// Scan every discovered SQLite store, emitting conversations via
-    /// `on_conversation` and returning the
-    /// `(physical_agent_directory, session_id)` pairs it produced. Native
-    /// history suppresses only its own physical migration leftovers.
+    /// `on_conversation` and returning its physical migration keys with any
+    /// deferred read failure. Callback errors stop immediately. Native history
+    /// suppresses only its own physical migration leftovers.
     #[cfg(feature = "openclaw-sqlite")]
     fn scan_sqlite_stores(
         ctx: &ScanContext,
         excluded_paths: &[PathBuf],
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
-    ) -> Result<std::collections::HashSet<(PathBuf, String)>> {
+    ) -> Result<OpenClawSqliteScan> {
         let mut seen = std::collections::HashSet::new();
+        let mut first_read_error: Option<anyhow::Error> = None;
+        let mut read_failure_count = 0usize;
         for candidate in Self::sqlite_sources(ctx, excluded_paths) {
             let db = &candidate.source.database.source_path;
             ctx.tick();
@@ -615,12 +624,27 @@ impl OpenClawConnector {
                     tracing::debug!(
                         path = %db.display(),
                         error = %err,
-                        "openclaw: skipping unreadable/unrecognized sqlite store"
+                        "openclaw: failed to read selected sqlite store"
                     );
+                    read_failure_count += 1;
+                    if first_read_error.is_none() {
+                        first_read_error = Some(err.context(format!(
+                            "failed to read OpenClaw SQLite store: {}",
+                            db.display()
+                        )));
+                    }
                 }
             }
         }
-        Ok(seen)
+        let read_result = first_read_error.map_or(Ok(()), |error| {
+            Err(error.context(format!(
+                "openclaw: failed to read {read_failure_count} selected SQLite store(s)"
+            )))
+        });
+        Ok(OpenClawSqliteScan {
+            sessions: seen,
+            read_result,
+        })
     }
 
     /// Flatten `OpenClaw` content blocks into a single string.
@@ -887,7 +911,7 @@ mod sqlite_store {
 
     use std::path::Path;
 
-    use anyhow::{Context, Result, bail};
+    use anyhow::{Context, Result};
     use frankensqlite::compat::{OpenFlags, ParamValue, RowExt};
     use frankensqlite::{Row, SqliteValue};
     use serde_json::Value;
@@ -918,7 +942,7 @@ mod sqlite_store {
         has_compressed_payloads: bool,
     }
 
-    fn admit(db_path: &Path) -> Result<AdmittedStore> {
+    fn admit(db_path: &Path) -> Result<Option<AdmittedStore>> {
         let conn = open_with_flags(
             db_path.to_string_lossy().as_ref(),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -944,12 +968,13 @@ mod sqlite_store {
                 |row| row.get_typed::<String>(0),
             )
             .with_context(|| "failed to read sqlite schema")?;
-        match kinds.first() {
-            Some(ty) if ty == "table" => {}
-            Some(ty) => {
-                bail!("not an OpenClaw agent store: transcript_events is a {ty}, not a table")
-            }
-            None => bail!("not an OpenClaw agent store: missing table transcript_events"),
+        if !kinds.first().is_some_and(|kind| kind == "table") {
+            tracing::debug!(
+                path = %db_path.display(),
+                kind = ?kinds.first(),
+                "openclaw: unsupported transcript_events schema"
+            );
+            return Ok(None);
         }
 
         let cols: Vec<String> = conn
@@ -959,17 +984,22 @@ mod sqlite_store {
             .with_context(|| "failed to read transcript_events columns")?;
         for required in REQUIRED_EVENT_COLS {
             if !cols.iter().any(|c| c == required) {
-                bail!("not an OpenClaw agent store: transcript_events lacks column {required}");
+                tracing::debug!(
+                    path = %db_path.display(),
+                    column = required,
+                    "openclaw: unsupported transcript_events schema"
+                );
+                return Ok(None);
             }
         }
         let has_compressed_payloads = COMPRESSED_EVENT_COLS
             .iter()
             .all(|wanted| cols.iter().any(|c| c == wanted));
 
-        Ok(AdmittedStore {
+        Ok(Some(AdmittedStore {
             conn,
             has_compressed_payloads,
-        })
+        }))
     }
 
     fn non_null(row: &Row, index: usize) -> Option<&SqliteValue> {
@@ -1109,10 +1139,14 @@ mod sqlite_store {
         db_path: &Path,
         agent_directory: &str,
     ) -> Result<Vec<NormalizedConversation>> {
-        let AdmittedStore {
+        let Some(AdmittedStore {
             conn,
             has_compressed_payloads,
-        } = admit(db_path)?;
+        }) = admit(db_path)?
+        else {
+            // A readable, unsupported schema is an intentional admission skip.
+            return Ok(Vec::new());
+        };
         // Legacy stores lack the compressed columns; select NULLs in their
         // place so both shapes share one row decoder.
         let events_sql = if has_compressed_payloads {
@@ -1239,16 +1273,15 @@ impl Connector for OpenClawConnector {
         // OpenClaw 2.0 SQLite stores first: sessions they cover must not be
         // double-indexed from leftover/partially-migrated JSONL files.
         #[cfg(feature = "openclaw-sqlite")]
-        let sqlite_sessions = Self::scan_sqlite_stores(ctx, &excluded_paths, on_conversation)?;
+        let OpenClawSqliteScan {
+            sessions: sqlite_sessions,
+            read_result,
+        } = Self::scan_sqlite_stores(ctx, &excluded_paths, on_conversation)?;
         #[cfg(not(feature = "openclaw-sqlite"))]
         let sqlite_sessions: std::collections::HashSet<(PathBuf, String)> =
             std::collections::HashSet::new();
 
         let roots = Self::source_roots(ctx);
-
-        if roots.is_empty() {
-            return Ok(());
-        }
 
         let mut scanned_agents = 0usize;
         let mut total_sessions = 0usize;
@@ -1372,6 +1405,8 @@ impl Connector for OpenClawConnector {
             "openclaw: completed multi-agent scan"
         );
 
+        #[cfg(feature = "openclaw-sqlite")]
+        read_result?;
         Ok(())
     }
 

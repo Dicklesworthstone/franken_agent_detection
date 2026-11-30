@@ -4,6 +4,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use franken_agent_detection::connectors::sqlite_sync::{Connection, ConnectionExt};
@@ -305,4 +307,114 @@ fn hermes_scope_child() {
         assert!(connector.discover_source_files(&ctx).unwrap().is_empty());
         assert!(connector.scan(&ctx).unwrap().is_empty());
     }
+}
+
+#[test]
+fn corrupt_stores_report_failure_after_healthy_histories_stream() {
+    let temp = tempfile::tempdir().unwrap();
+    let (healthy, _writer) = database(temp.path());
+    let mut roots = Vec::new();
+    let mut broken = Vec::new();
+    for name in ["a-corrupt.db", "b-corrupt.db"] {
+        let path = temp.path().join(name);
+        fs::write(&path, [0x5a_u8; 4096]).unwrap();
+        roots.push(ScanRoot::local(path.clone()));
+        broken.push(path);
+    }
+    roots.push(ScanRoot::local(healthy.clone()));
+    let ctx = ScanContext::with_roots(temp.path().to_path_buf(), roots, None);
+    let connector = HermesConnector::new();
+    let mut emitted = Vec::new();
+    let error = connector
+        .scan_with_callback(&ctx, &mut |conversation| {
+            emitted.push(conversation);
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(emitted.len(), 2);
+    assert!(
+        emitted
+            .iter()
+            .all(|conversation| conversation.source_path.starts_with(&healthy))
+    );
+    assert!(
+        error.to_string().contains("2 selected SQLite store"),
+        "{error:#}"
+    );
+    assert!(
+        format!("{error:#}").contains(&broken[0].display().to_string()),
+        "{error:#}"
+    );
+    assert!(
+        error.chain().count() > 1,
+        "the database error must be retained"
+    );
+    assert!(connector.scan(&ctx).is_err());
+
+    let mut callbacks = 0;
+    let error = connector
+        .scan_with_callback(&ctx, &mut |_| {
+            callbacks += 1;
+            anyhow::bail!("host cancelled")
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "host cancelled");
+    assert_eq!(callbacks, 1);
+}
+
+#[test]
+fn readable_unsupported_schemas_remain_intentional_skips() {
+    let temp = tempfile::tempdir().unwrap();
+    for (name, schema) in [
+        ("foreign.db", "CREATE TABLE unrelated (id TEXT)"),
+        (
+            "older.db",
+            "CREATE TABLE sessions (id TEXT); CREATE TABLE messages (session_id TEXT)",
+        ),
+        (
+            "views.db",
+            "CREATE VIEW sessions AS SELECT 1 AS id; CREATE VIEW messages AS SELECT 1 AS session_id",
+        ),
+    ] {
+        let path = temp.path().join(name);
+        let writer = Connection::open(path.to_str().unwrap()).unwrap();
+        writer.execute_batch(schema).unwrap();
+        drop(writer);
+        assert!(
+            HermesConnector::new()
+                .scan(&context(&path, None))
+                .unwrap()
+                .is_empty(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_selected_store_removed_before_open_is_reported_without_recreating_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let selected = temp.path().join("state.db");
+    fs::write(&selected, b"selected before the progress callback").unwrap();
+    let removed = selected.clone();
+    let ticked = Arc::new(AtomicBool::new(false));
+    let ticked_by_scan = Arc::clone(&ticked);
+    let ctx = context(&selected, None).with_progress_tick(Arc::new(move || {
+        if !ticked_by_scan.swap(true, Ordering::SeqCst) {
+            fs::remove_file(&removed).unwrap();
+        }
+    }));
+    let error = HermesConnector::new().scan(&ctx).unwrap_err();
+    assert!(ticked.load(Ordering::SeqCst));
+    assert!(format!("{error:#}").contains(&selected.display().to_string()));
+    assert!(error.to_string().contains("1 selected SQLite store"));
+    assert!(
+        !selected.exists(),
+        "read-only scans must not recreate a removed store"
+    );
+    assert!(
+        HermesConnector::new()
+            .scan(&context(&selected, None))
+            .unwrap()
+            .is_empty()
+    );
 }

@@ -4,6 +4,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use franken_agent_detection::connectors::sqlite_sync::{Connection, ConnectionExt};
@@ -314,4 +316,115 @@ fn native_scope_child() {
         assert!(connector.discover_source_files(&ctx).unwrap().is_empty());
         assert!(connector.scan(&ctx).unwrap().is_empty());
     }
+}
+
+#[test]
+fn corrupt_stores_report_failure_after_healthy_native_and_legacy_histories_stream() {
+    let temp = tempfile::tempdir().unwrap();
+    let (healthy, _writer) = database(temp.path(), "z-healthy");
+    let mut broken = Vec::new();
+    for agent in ["a-corrupt", "b-corrupt"] {
+        let path = temp
+            .path()
+            .join(".openclaw/agents")
+            .join(agent)
+            .join("agent/openclaw-agent.sqlite");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, [0x5a_u8; 4096]).unwrap();
+        broken.push(path);
+    }
+    let legacy = temp
+        .path()
+        .join(".openclaw/agents/z-legacy/sessions/legacy.jsonl");
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fs::write(
+        &legacy,
+        concat!(
+            r#"{"type":"session","id":"legacy"}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"user","content":"healthy legacy history"}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let ctx = context(temp.path(), None);
+    let connector = OpenClawConnector::new();
+    let mut emitted = Vec::new();
+    let error = connector
+        .scan_with_callback(&ctx, &mut |conversation| {
+            emitted.push(conversation);
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(emitted.len(), 2);
+    assert!(
+        emitted
+            .iter()
+            .any(|conversation| conversation.source_path == healthy)
+    );
+    assert!(
+        emitted
+            .iter()
+            .any(|conversation| conversation.source_path == legacy)
+    );
+    assert!(
+        error.to_string().contains("2 selected SQLite store"),
+        "{error:#}"
+    );
+    assert!(
+        format!("{error:#}").contains(&broken[0].display().to_string()),
+        "{error:#}"
+    );
+    assert!(
+        error.chain().count() > 1,
+        "the database error must be retained"
+    );
+    assert!(connector.scan(&ctx).is_err());
+
+    // A host cancellation must not be hidden by a previously deferred source
+    // error, and it must stop before the following healthy legacy source.
+    let mut callbacks = 0;
+    let error = connector
+        .scan_with_callback(&ctx, &mut |_| {
+            callbacks += 1;
+            anyhow::bail!("host cancelled")
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "host cancelled");
+    assert_eq!(callbacks, 1);
+}
+
+#[test]
+fn a_selected_store_removed_before_open_is_reported_without_recreating_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let selected = temp
+        .path()
+        .join(".openclaw/agents/alice/agent/openclaw-agent.sqlite");
+    fs::create_dir_all(selected.parent().unwrap()).unwrap();
+    fs::write(&selected, b"selected before the progress callback").unwrap();
+    let removed = selected.clone();
+    let ticked = Arc::new(AtomicBool::new(false));
+    let ticked_by_scan = Arc::clone(&ticked);
+    let ctx = context(&selected, None).with_progress_tick(Arc::new(move || {
+        if !ticked_by_scan.swap(true, Ordering::SeqCst) {
+            fs::remove_file(&removed).unwrap();
+        }
+    }));
+    let error = OpenClawConnector::new().scan(&ctx).unwrap_err();
+    assert!(ticked.load(Ordering::SeqCst));
+    assert!(format!("{error:#}").contains(&selected.display().to_string()));
+    assert!(error.to_string().contains("1 selected SQLite store"));
+    assert!(
+        !selected.exists(),
+        "read-only scans must not recreate a removed store"
+    );
+
+    // A file already absent during discovery is outside this scan, unlike a
+    // selected source that failed between discovery and its read.
+    assert!(
+        OpenClawConnector::new()
+            .scan(&context(&selected, None))
+            .unwrap()
+            .is_empty()
+    );
 }

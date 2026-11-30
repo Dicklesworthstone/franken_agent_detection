@@ -566,6 +566,11 @@ unrelated context data directory. Database/sidecar exclusions apply to the
 whole source. Hermes uses the streaming boundary fallback because a later WAL
 cannot be certified by an earlier database-only completion receipt.
 
+OpenClaw and Hermes continue streaming healthy histories before returning a
+native-store read error. Unsupported schemas remain skippable; corrupt stores
+and stores that disappear during traversal are reported to the caller.
+Errors returned by the conversation callback still stop scanning immediately.
+
 ### Feature flags
 
 | Feature | Enables |

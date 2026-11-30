@@ -148,6 +148,77 @@ impl HermesConnector {
             .collect())
     }
 
+    /// Recognize the columns this reader consumes before querying histories.
+    /// A readable foreign or unsupported schema is a skip; failing to inspect
+    /// the schema is a real database error and must reach the scan caller.
+    fn supports_schema(conn: &Connection) -> Result<bool> {
+        const TABLES: &[(&str, &str, &[&str])] = &[
+            (
+                "sessions",
+                "PRAGMA table_info(sessions)",
+                &[
+                    "id",
+                    "source",
+                    "model",
+                    "title",
+                    "parent_session_id",
+                    "started_at",
+                    "ended_at",
+                    "end_reason",
+                    "message_count",
+                    "tool_call_count",
+                    "input_tokens",
+                    "output_tokens",
+                ],
+            ),
+            (
+                "messages",
+                "PRAGMA table_info(messages)",
+                &[
+                    "session_id",
+                    "role",
+                    "content",
+                    "tool_calls",
+                    "tool_name",
+                    "tool_call_id",
+                    "reasoning",
+                    "timestamp",
+                ],
+            ),
+        ];
+        let tables: Vec<(String, String)> = conn
+            .query_map_collect("SELECT name, type FROM sqlite_master", &[], |row| {
+                Ok((row.get_typed(0)?, row.get_typed(1)?))
+            })
+            .context("failed to inspect Hermes SQLite schema")?;
+        for &(table, pragma, required_columns) in TABLES {
+            if !tables
+                .iter()
+                .any(|(name, kind)| name.eq_ignore_ascii_case(table) && kind == "table")
+            {
+                tracing::debug!(table, "hermes sqlite: unsupported table schema");
+                return Ok(false);
+            }
+            let columns: Vec<String> = conn
+                .query_map_collect(pragma, &[], |row| row.get_typed(1))
+                .with_context(|| format!("failed to inspect Hermes {table} columns"))?;
+            for required in required_columns {
+                if !columns
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case(required))
+                {
+                    tracing::debug!(
+                        table,
+                        column = required,
+                        "hermes sqlite: unsupported table schema"
+                    );
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Read complete sessions from one coherent database snapshot. Provider
     /// activity timestamps are not commit clocks: an active session can keep
     /// its original start time while receiving new messages indefinitely.
@@ -162,6 +233,9 @@ impl HermesConnector {
             .with_context(|| "failed to set busy_timeout")?;
 
         conn.read_transaction(|conn| {
+            if !Self::supports_schema(conn)? {
+                return Ok(Vec::new());
+            }
             let sessions: Vec<HermesSession> = conn
                 .query_map_collect(
                     "SELECT id, source, model, title, parent_session_id, \
@@ -399,6 +473,8 @@ impl Connector for HermesConnector {
         // receipt format cannot certify its absence, so use the streaming
         // fallback and select complete stores by their DB/WAL freshness.
         let sources = Self::database_sources(ctx)?;
+        let mut first_read_error: Option<anyhow::Error> = None;
+        let mut read_failure_count = 0usize;
         for source in sources {
             ctx.tick();
             match Self::extract_from_sqlite(&source.database.source_path) {
@@ -413,16 +489,27 @@ impl Connector for HermesConnector {
                         on_conversation(conv)?;
                     }
                 }
-                Err(e) => {
+                Err(error) => {
                     tracing::debug!(
-                        "hermes sqlite: failed to read {}: {e}",
+                        "hermes sqlite: failed to read {}: {error}",
                         source.database.source_path.display()
                     );
+                    read_failure_count += 1;
+                    if first_read_error.is_none() {
+                        first_read_error = Some(error.context(format!(
+                            "failed to read Hermes SQLite store: {}",
+                            source.database.source_path.display()
+                        )));
+                    }
                 }
             }
         }
 
-        Ok(())
+        first_read_error.map_or(Ok(()), |error| {
+            Err(error.context(format!(
+                "hermes: failed to read {read_failure_count} selected SQLite store(s)"
+            )))
+        })
     }
 
     fn scan(&self, ctx: &ScanContext) -> Result<Vec<NormalizedConversation>> {

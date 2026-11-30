@@ -89,6 +89,12 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **OpenClaw and Hermes: report native history read failures.** Stream healthy
+  histories before returning selected database errors, including corruption and
+  stores removed during traversal. Keep unsupported schemas skippable and
+  callback cancellation immediate. OpenClaw also preserves healthy legacy
+  transcript delivery before returning a native-store failure.
+
 - **Copilot CLI: preserve native session identity and tool outcomes.** Chronicle
   session IDs and context workspaces no longer lose to envelope event UUIDs or
   stale hints. Tool completions expose detailed results and failures with call
