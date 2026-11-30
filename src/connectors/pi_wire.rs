@@ -51,6 +51,37 @@ pub fn sessions_dir(home: &Path) -> PathBuf {
     }
 }
 
+/// Check an explicitly configured store without making its basename part of
+/// provider admission. Existing aliases compare by canonical path; a missing
+/// watcher path retains its lexical scope and discovers no source.
+pub(crate) fn path_within_root(path: &Path, root: &Path) -> bool {
+    match (std::fs::canonicalize(path), std::fs::canonicalize(root)) {
+        (Ok(path), Ok(root)) => path.starts_with(root),
+        _ => path.starts_with(root),
+    }
+}
+
+/// A WAL watcher event belongs to its one SQLite session. Other exact source
+/// paths stay exact; never turn a file event into a directory scan.
+pub(crate) fn selected_source_root(root: &super::ScanRoot) -> super::ScanRoot {
+    if root.path.is_dir() {
+        return root.clone();
+    }
+    let Some(name) = root.path.file_name().and_then(|name| name.to_str()) else {
+        return root.clone();
+    };
+    if let Some(database) = name.strip_suffix("-wal")
+        && database.contains('_')
+        && Path::new(database)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("sqlite"))
+    {
+        return root.with_path(root.path.with_file_name(database));
+    }
+    root.clone()
+}
+
 /// Resolve a home path through symlinks so per-file dedupe keys stay stable
 /// regardless of whether a caller reached the store via a symlinked ancestor.
 fn dedupe_home(home: &Path) -> PathBuf {
@@ -1559,7 +1590,13 @@ pub fn scan_roots_with_boundaries(
         if !seen_homes.insert(dedupe_path_key(&canonical_home)) {
             continue;
         }
-        let sessions = sessions_dir(home);
+        // File roots select one source, while its identity remains relative
+        // to the containing directory just as in the previous watcher path.
+        let sessions = if home.is_file() {
+            home.parent().unwrap_or(home).to_path_buf()
+        } else {
+            sessions_dir(home)
+        };
         let tag = |mut conversation: NormalizedConversation| {
             root.apply_workspace_rewrite(&mut conversation);
             if let Some(profile) = profile {

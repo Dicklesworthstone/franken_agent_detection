@@ -193,12 +193,18 @@ impl PiAgentConnector {
             s.contains(".pi/agent") || s.ends_with("/pi-agent") || s.ends_with("\\pi-agent")
         });
 
+        let configured_homes = Self::default_homes();
+        let configured_scope = |path: &Path| {
+            configured_homes.iter().any(|home| {
+                super::pi_wire::path_within_root(path, &Self::sessions_dir(home)) || path == home
+            })
+        };
         let mut homes: Vec<ScanRoot> = Vec::new();
         if ctx.use_default_detection() {
-            if is_pi_agent_dir {
+            if is_pi_agent_dir || configured_scope(&ctx.data_dir) {
                 homes.push(ScanRoot::local(ctx.data_dir.clone()));
             } else {
-                homes.extend(Self::default_homes().into_iter().map(ScanRoot::local));
+                homes.extend(configured_homes.into_iter().map(ScanRoot::local));
             }
         } else {
             for scan_root in &ctx.scan_roots {
@@ -212,7 +218,7 @@ impl PiAgentConnector {
                     scan_root.path.join(".pi/agent/sessions"),
                 ];
                 for candidate in candidates {
-                    if Self::looks_like_root(&candidate) {
+                    if Self::looks_like_root(&candidate) || configured_scope(&candidate) {
                         homes.push(scan_root.with_path(candidate));
                     }
                 }
@@ -222,24 +228,15 @@ impl PiAgentConnector {
                 });
                 homes.extend(derived.into_iter().map(|path| scan_root.with_path(path)));
             }
-
-            if !ctx.scan_roots.iter().any(|r| r.path == ctx.data_dir) {
-                if Self::looks_like_root(&ctx.data_dir) {
-                    homes.push(ScanRoot::local(ctx.data_dir.clone()));
-                }
-                let mut data_candidates = Vec::new();
-                Self::append_explicit_homes(&mut data_candidates, &ctx.data_dir, &|path| {
-                    Self::looks_like_root(path)
-                });
-                homes.extend(data_candidates.into_iter().map(ScanRoot::local));
-            }
         }
 
-        for home in &mut homes {
-            if home.path.is_file() {
-                home.path = home.path.parent().unwrap_or(&home.path).to_path_buf();
-            }
-        }
+        // Explicit roots are the complete requested scope. In particular,
+        // ctx.data_dir must not reintroduce an entire archive beside a file
+        // event, and a missing selected file must not find its siblings.
+        homes = homes
+            .iter()
+            .map(super::pi_wire::selected_source_root)
+            .collect();
 
         let mut seen = HashSet::new();
         homes.retain(|root| {

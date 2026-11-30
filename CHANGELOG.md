@@ -97,6 +97,13 @@ window is since `v0.4.1` (2026-11-21).
   preserves legacy JSON wrappers and dotted aliases. Event reads enforce the
   existing source budget while reading, with regression coverage across scan APIs.
 
+- **Pi and OMP: keep exact source events scoped and share OMP detection roots.**
+  Exact session files no longer expand into sibling histories or the context's
+  unrelated data directory. Native override directories retain their scope,
+  provenance, workspace mappings and profile metadata. OMP detection now uses
+  the scanner's profile resolver, including the default-profile agent-home
+  override and the existing default XDG archive location.
+
 - **JSONL: enforce read budgets before unbounded line allocation.** The shared
   reader bounds each physical line while preserving large finite histories made
   of smaller records. Explicit source budgets enforce existing caps in VS Code

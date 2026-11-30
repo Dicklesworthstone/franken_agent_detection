@@ -55,165 +55,29 @@ impl OmpConnector {
         Self
     }
 
-    /// Normalize and validate an OMP profile name, mirroring upstream
-    /// `normalizeProfileName` (dirs.ts): trim; empty and the literal
-    /// `"default"` mean the default profile (`None`). Where upstream throws
-    /// (invalid syntax, `.`/`..`, trailing dot, Windows reserved device
-    /// names), this returns `None` — matching upstream's *module-load* safe
-    /// path, which falls back to the default profile instead of crashing.
+    #[cfg(test)]
     fn normalize_profile_name(profile: &str) -> Option<String> {
-        let name = profile.trim();
-        if name.is_empty() || name == "default" || name == "." || name == ".." {
-            return None;
-        }
-        if name.ends_with('.') || name.len() > 64 {
-            return None;
-        }
-        let mut chars = name.chars();
-        let first_ok = chars
-            .next()
-            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-        if !first_ok
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c))
-        {
-            return None;
-        }
-        // Windows reserved device basenames (CON, PRN, AUX, NUL, COM0-9,
-        // LPT0-9), including any `BASENAME.<ext>` form, case-insensitive.
-        let base = name.split('.').next().unwrap_or(name);
-        let upper = base.to_ascii_uppercase();
-        let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || (upper.len() == 4
-                && (upper.starts_with("COM") || upper.starts_with("LPT"))
-                && upper.as_bytes()[3].is_ascii_digit());
-        if reserved {
-            return None;
-        }
-        Some(name.to_string())
+        crate::omp_roots::normalize_profile_name(profile)
     }
 
-    /// Resolve the active profile from the two profile env vars, mirroring
-    /// upstream `resolveProfileEnv`: `OMP_PROFILE` is canonical and takes
-    /// precedence whenever it is *set* — an explicitly-empty `OMP_PROFILE`
-    /// selects the default profile rather than falling through to the
-    /// legacy `PI_PROFILE`.
+    #[cfg(test)]
     fn active_profile(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-        env("OMP_PROFILE").map_or_else(
-            || env("PI_PROFILE").and_then(|pi| Self::normalize_profile_name(&pi)),
-            |omp| Self::normalize_profile_name(&omp),
-        )
+        crate::omp_roots::active_profile(env)
     }
 
-    /// Enumerate `<profiles_root>/<name>` subdirectories whose names are
-    /// valid OMP profile names, sorted for determinism.
     fn enumerate_profiles(profiles_root: &Path) -> Vec<(String, PathBuf)> {
-        let mut out: Vec<(String, PathBuf)> = std::fs::read_dir(profiles_root)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.path().is_dir())
-            .filter_map(|entry| {
-                let raw = entry.file_name().to_str()?.to_string();
-                // A directory literally named "default" is not a valid
-                // named profile (upstream maps it to the default profile).
-                Self::normalize_profile_name(&raw).map(|name| (name, entry.path()))
-            })
-            .collect();
-        out.sort();
-        out
+        crate::omp_roots::enumerate_profiles(profiles_root)
     }
 
-    /// Test-accessible derivation of candidate omp agent homes with profile
-    /// provenance, from an explicit home directory and an env lookup —
-    /// split out so precedence stays unit-testable without touching process
-    /// environment.
-    ///
-    /// Mirrors the OMP v18 resolver (upstream `DirResolver` in dirs.ts),
-    /// as an existence-gated union suitable for archive indexing:
-    ///
-    /// 1. `PI_CODING_AGENT_SESSION_DIR` — the exact launch-time sessions
-    ///    dir, attributed to the active profile;
-    /// 2. `PI_CODING_AGENT_DIR` — agent-dir override; upstream ignores it
-    ///    while a named profile is active, so we do too;
-    /// 3. the default agent dir `~/<cfg>/agent`, where `<cfg>` is
-    ///    `PI_CONFIG_DIR` or `.omp`;
-    /// 4. every named-profile agent dir `~/<cfg>/profiles/<name>/agent`;
-    /// 5. XDG roots `$XDG_DATA_HOME/omp` and
-    ///    `$XDG_DATA_HOME/omp/profiles/<name>` when those directories
-    ///    exist (upstream gates XDG on existence; the app-root name is the
-    ///    `omp` constant, not `PI_CONFIG_DIR`). XDG flattens the `agent/`
-    ///    segment, which `pi_wire::sessions_dir` already handles.
-    ///
-    /// Entries 1–3 are pushed unconditionally (scanning tolerates missing
-    /// dirs); 4–5 are enumerated from the filesystem. Callers dedupe by
-    /// canonical path, first-wins, so more-specific provenance stays ahead.
-    // pub: the env-free injection seam for host/test precedence coverage
-    // (cass qu81y) — callers pass a pure lookup closure instead of mutating
-    // process-global OMP_*/PI_* environment.
+    /// Resolve candidate agent homes and named profiles without process-global
+    /// environment changes. Detection consumes the same resolver, including
+    /// launch overrides and the default XDG data directory.
     #[must_use]
     pub fn v18_roots_from(
         home: Option<&Path>,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Vec<(PathBuf, Option<String>)> {
-        let trimmed = |key: &str| {
-            env(key)
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-        };
-        let mut out: Vec<(PathBuf, Option<String>)> = Vec::new();
-        let profile = Self::active_profile(env);
-
-        if let Some(data_root) = trimmed("CASS_OMP_DATA_ROOT") {
-            let root = PathBuf::from(data_root);
-            for (name, dir) in Self::enumerate_profiles(&root.join("profiles")) {
-                out.push((dir.join("agent"), Some(name)));
-            }
-            let agent = root.join("agent");
-            if agent.is_dir() {
-                out.push((agent, None));
-            }
-            out.push((root, profile));
-            return out;
-        }
-
-        if let Some(session_dir) = trimmed("PI_CODING_AGENT_SESSION_DIR") {
-            out.push((PathBuf::from(session_dir), profile.clone()));
-        }
-        if profile.is_none()
-            && let Some(agent_dir) = trimmed("PI_CODING_AGENT_DIR")
-        {
-            out.push((PathBuf::from(agent_dir), None));
-        }
-
-        if let Some(home) = home {
-            // Upstream resolves the config root via Node `path.join(home,
-            // name)`, which keeps even an absolute-looking override *under*
-            // home; Rust `Path::join` would replace the whole path, so
-            // strip leading separators to preserve upstream semantics.
-            let cfg_name = trimmed("PI_CONFIG_DIR")
-                .map(|v| v.trim_start_matches(['/', '\\']).to_string())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| ".omp".to_string());
-            let base = home.join(cfg_name);
-            out.push((base.join("agent"), None));
-            for (name, dir) in Self::enumerate_profiles(&base.join("profiles")) {
-                out.push((dir.join("agent"), Some(name)));
-            }
-        }
-
-        if let Some(xdg_data) = trimmed("XDG_DATA_HOME") {
-            let app_root = PathBuf::from(xdg_data).join("omp");
-            if app_root.is_dir() {
-                for (name, dir) in Self::enumerate_profiles(&app_root.join("profiles")) {
-                    out.push((dir, Some(name)));
-                }
-                out.push((app_root, None));
-            }
-        }
-
-        out
+        crate::omp_roots::homes_from(home, env)
     }
 
     /// All candidate omp agent home directories (with profile provenance)
@@ -257,25 +121,53 @@ impl OmpConnector {
         out
     }
 
+    fn profile_for_path(path: &Path) -> Option<String> {
+        path.ancestors().find_map(|ancestor| {
+            let profiles = ancestor.parent()?;
+            let owner = profiles.parent()?;
+            (profiles.file_name().is_some_and(|name| name == "profiles")
+                && owner
+                    .file_name()
+                    .is_some_and(|name| name == ".omp" || name == "omp"))
+            .then(|| ancestor.file_name().and_then(|name| name.to_str()))
+            .flatten()
+            .and_then(crate::omp_roots::normalize_profile_name)
+        })
+    }
+
     fn source_roots(ctx: &ScanContext) -> Vec<(ScanRoot, Option<String>)> {
         let is_omp_agent_dir = ctx
             .data_dir
             .to_str()
             .is_some_and(|s| s.contains(".omp/agent"));
 
+        let configured_homes = Self::default_homes_tagged();
+        let configured_scope = |path: &Path| {
+            configured_homes
+                .iter()
+                .filter(|(home, _)| {
+                    super::pi_wire::path_within_root(path, &super::pi_wire::sessions_dir(home))
+                        || path == home
+                })
+                .max_by_key(|(home, _)| home.components().count())
+        };
         let mut homes: Vec<(ScanRoot, Option<String>)> = Vec::new();
         if ctx.use_default_detection() {
-            if is_omp_agent_dir {
-                homes.push((ScanRoot::local(ctx.data_dir.clone()), None));
+            if is_omp_agent_dir || configured_scope(&ctx.data_dir).is_some() {
+                let profile = configured_scope(&ctx.data_dir)
+                    .and_then(|(_, profile)| profile.clone())
+                    .or_else(|| Self::profile_for_path(&ctx.data_dir));
+                homes.push((ScanRoot::local(ctx.data_dir.clone()), profile));
             } else {
                 homes.extend(
-                    Self::default_homes_tagged()
+                    configured_homes
                         .into_iter()
                         .map(|(path, profile)| (ScanRoot::local(path), profile)),
                 );
             }
         } else {
-            for scan_root in &ctx.scan_roots {
+            for supplied_root in &ctx.scan_roots {
+                let scan_root = super::pi_wire::selected_source_root(supplied_root);
                 if let Some(mirrored) = scan_root
                     .mirrored_store(&[".omp", "agent", "sessions"])
                     .or_else(|| scan_root.mirrored_store(&[".omp", "agent"]))
@@ -291,25 +183,23 @@ impl OmpConnector {
                     // (Profile candidates are enumerated from the fs, so
                     // they exist by construction; the marker check keeps
                     // unrelated bare scan roots out.)
+                    let configured = configured_scope(&candidate);
                     if candidate.exists()
-                        && (profile.is_some() || Self::looks_like_root(&candidate))
+                        && (profile.is_some()
+                            || Self::looks_like_root(&candidate)
+                            || configured.is_some())
                     {
+                        let profile = profile
+                            .or_else(|| configured.and_then(|(_, profile)| profile.clone()))
+                            .or_else(|| Self::profile_for_path(&candidate));
                         homes.push((scan_root.with_path(candidate), profile));
                     }
                 }
             }
-
-            if !ctx.scan_roots.iter().any(|r| r.path == ctx.data_dir)
-                && Self::looks_like_root(&ctx.data_dir)
-            {
-                homes.push((ScanRoot::local(ctx.data_dir.clone()), None));
-            }
         }
 
         for (home, _) in &mut homes {
-            if home.path.is_file() {
-                home.path = home.path.parent().unwrap_or(&home.path).to_path_buf();
-            }
+            *home = super::pi_wire::selected_source_root(home);
         }
 
         let mut seen = HashSet::new();
@@ -812,7 +702,7 @@ mod tests {
     }
 
     #[test]
-    fn source_roots_demote_file_roots_to_their_parent() {
+    fn source_roots_preserve_exact_file_scope() {
         let dir = tempfile::TempDir::new().unwrap();
         let sessions = dir.path().join(".omp").join("agent").join("sessions");
         fs::create_dir_all(&sessions).unwrap();
@@ -821,12 +711,12 @@ mod tests {
 
         let ctx = ScanContext::with_roots(
             dir.path().join("state"),
-            vec![ScanRoot::local(file_root)],
+            vec![ScanRoot::local(file_root.clone())],
             None,
         );
         let roots = OmpConnector::source_roots(&ctx);
         assert_eq!(roots.len(), 1);
-        assert_eq!(roots[0].0.path, sessions);
+        assert_eq!(roots[0].0.path, file_root);
     }
 
     // =====================================================

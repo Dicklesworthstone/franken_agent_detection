@@ -74,6 +74,19 @@ Setting `PI_CODING_AGENT_DIR` replaces that default agent home while keeping
 the separate sessions override. A missing additive sessions directory does
 not hide an existing default history.
 
+OMP detection and scanning share the same profile resolver. It honors
+`PI_CODING_AGENT_DIR` for the default profile, ignores that override while a
+named profile is active, and lets an explicitly empty `OMP_PROFILE` select the
+default ahead of `PI_PROFILE`. Existing XDG histories are found under
+`XDG_DATA_HOME/omp`, or `~/.local/share/omp` when the variable is unset.
+`CASS_OMP_DATA_ROOT` continues to replace the native locations.
+
+Pi and OMP exact session-file roots select only that file, including files
+under renamed native override directories. Missing or excluded selections do
+not scan sibling sessions or the context's separate data directory. Source
+discovery, streaming scans and completion hooks retain the selected root's
+provenance, workspace mappings and OMP profile.
+
 Custom history stores use the same environment settings as their connectors:
 
 | Agent | Environment settings | Detection policy |

@@ -24,6 +24,7 @@
 
 #[cfg(feature = "connectors")]
 pub mod connectors;
+mod omp_roots;
 pub mod types;
 
 // Re-export core types at crate root for convenience.
@@ -1216,38 +1217,19 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
             maybe_push(&mut out, &[".openhands"]);
         }
         "omp" => {
-            // Oh My Pi (`omp`, https://omp.sh) v18 resolves its store via
-            // profiles + XDG (see connectors::omp). Probe the launch-time
-            // session override first when set, then the sessions directory
-            // (highest-signal), then the parent so detection still fires for
-            // fresh installs that haven't created a session yet, then
-            // named-profile and XDG homes.
-            if let Some(session_dir) = std::env::var("PI_CODING_AGENT_SESSION_DIR")
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-            {
-                out.push(PathBuf::from(session_dir));
-            }
-            let cfg = std::env::var("PI_CONFIG_DIR")
-                .ok()
-                .map(|v| v.trim().trim_start_matches(['/', '\\']).to_string())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| ".omp".to_string());
-            maybe_push(&mut out, &[&cfg, "agent", "sessions"]);
-            maybe_push(&mut out, &[&cfg, "agent"]);
-            maybe_push(&mut out, &[&cfg, "profiles"]);
-            if let Some(xdg) = std::env::var("XDG_DATA_HOME")
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-            {
-                let app = PathBuf::from(xdg).join("omp");
-                out.push(app.join("sessions"));
-                out.push(app);
-            } else {
-                maybe_push(&mut out, &[".local", "share", "omp", "sessions"]);
-                maybe_push(&mut out, &[".local", "share", "omp"]);
+            // Use the scanner's profile-aware root policy even in a
+            // detection-only build. In particular, PI_CODING_AGENT_DIR is
+            // ignored under a named profile and CASS_OMP_DATA_ROOT replaces
+            // native locations.
+            let roots =
+                omp_roots::homes_from(dirs::home_dir().as_deref(), &|key| std::env::var(key).ok());
+            let mut seen = HashSet::new();
+            for (root, _) in roots {
+                for candidate in [root.join("sessions"), root] {
+                    if seen.insert(candidate.clone()) {
+                        out.push(candidate);
+                    }
+                }
             }
         }
         "pi_agent" => {

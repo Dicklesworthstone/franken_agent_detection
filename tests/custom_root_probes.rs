@@ -15,7 +15,7 @@ use tempfile::TempDir;
 const CHILD_ROOT: &str = "FAD_ROOT_PROBE_TEST_ROOT";
 const CHILD_SLUG: &str = "FAD_ROOT_PROBE_TEST_SLUG";
 const CHILD_EXPECTED: &str = "FAD_ROOT_PROBE_TEST_EXPECTED";
-const VARIABLES: [&str; 14] = [
+const VARIABLES: [&str; 17] = [
     "GEMINI_HOME",
     "OPENCODE_STORAGE_ROOT",
     "OPENCODE_SQLITE_DB",
@@ -27,6 +27,9 @@ const VARIABLES: [&str; 14] = [
     "CASS_CURSOR_PROJECTS_ROOT",
     "CASS_OMP_DATA_ROOT",
     "PI_CODING_AGENT_SESSION_DIR",
+    "PI_CODING_AGENT_DIR",
+    "OMP_PROFILE",
+    "PI_PROFILE",
     "PI_CONFIG_DIR",
     "CASS_CODEBUFF_DATA_ROOT",
     "FREEBUFF_CONFIG_DIR",
@@ -70,7 +73,9 @@ fn run_cases(slug: &str, cases: &[ProbeCase<'_>]) {
             command.env_remove(variable);
         }
         for &(variable, value) in variables {
-            if value.trim().is_empty() || variable == "PI_CONFIG_DIR" {
+            if value.trim().is_empty()
+                || matches!(variable, "PI_CONFIG_DIR" | "OMP_PROFILE" | "PI_PROFILE")
+            {
                 command.env(variable, value);
             } else {
                 command.env(variable, root.path().join(value));
@@ -488,6 +493,37 @@ fn omp_custom_roots_and_v18_session_and_config_overrides() {
                 &["home/.omp2/agent/sessions", "home/.omp/agent/sessions"],
                 &[],
                 &["home/.omp2/agent/sessions", "home/.omp2/agent"],
+            ),
+            (
+                &[("PI_CODING_AGENT_DIR", "relocated")],
+                &["relocated/sessions"],
+                &[],
+                &["relocated/sessions", "relocated"],
+            ),
+            (
+                &[
+                    ("PI_CODING_AGENT_DIR", "relocated"),
+                    ("OMP_PROFILE", "work"),
+                ],
+                &["relocated/sessions"],
+                &[],
+                &[],
+            ),
+            (
+                &[("PI_CODING_AGENT_DIR", "relocated"), ("PI_PROFILE", "work")],
+                &["relocated/sessions"],
+                &[],
+                &[],
+            ),
+            (
+                &[
+                    ("PI_CODING_AGENT_DIR", "relocated"),
+                    ("OMP_PROFILE", ""),
+                    ("PI_PROFILE", "work"),
+                ],
+                &["relocated/sessions"],
+                &[],
+                &["relocated/sessions", "relocated"],
             ),
         ],
     );
