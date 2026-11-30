@@ -76,6 +76,17 @@ window is since `v0.4.1` (2026-11-21).
 
 ## [Unreleased]
 
+### Added
+
+- **ChatGPT: import explicitly selected bulk exports.** An exact
+  `conversations.json` can contain a plaintext array of mapping-based or simple
+  conversations. Shared native normalization preserves message IDs, voice text
+  and tool activity. Provider IDs remain intact; missing IDs use deterministic
+  source-qualified fallbacks with collision handling. Bounded, two-pass parsing
+  validates the full array before delivery and emits one conversation at a time.
+  Resume hooks, freshness, exclusions and one truthful source receipt cover the
+  whole export, with regression coverage for cancellation and malformed tails.
+
 ### Fixed
 
 - **Copilot CLI: preserve native session identity and tool outcomes.** Chronicle

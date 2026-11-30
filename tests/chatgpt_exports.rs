@@ -1,0 +1,655 @@
+//! Explicit ChatGPT exports share native normalization and truthful source receipts.
+#![cfg(feature = "chatgpt")]
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, UNIX_EPOCH};
+
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit},
+};
+use franken_agent_detection::{
+    ChatGptConnector, Connector, DiscoveredSourceFile, Origin, Platform, ScanContext, ScanRoot,
+    SourceCompletion, SourceScanHooks,
+};
+use serde_json::{Value, json};
+
+const KEY: [u8; 32] = [0x42; 32];
+const OLD: u64 = 1_700_000_000_000;
+const SINCE: i64 = 1_700_000_005_000;
+const NEW: u64 = 1_700_000_010_000;
+
+fn connector() -> ChatGptConnector {
+    ChatGptConnector::with_encryption_key(KEY)
+}
+
+fn simple(id: Option<&str>, text: &str) -> Value {
+    let mut value = json!({
+        "title": text,
+        "messages": [
+            {"id": "prompt-id", "role": "user", "content": text, "timestamp": OLD},
+            {"id": "answer-id", "role": "assistant", "content": "Answer", "timestamp": OLD + 1}
+        ]
+    });
+    if let Some(id) = id {
+        value["id"] = json!(id);
+    }
+    value
+}
+
+fn mapping() -> Value {
+    json!({
+        "conversation_id": "mapping-conversation", "title": "Voice and tools",
+        "model": "gpt-4",
+        "mapping": {
+            "user-node": {"parent": null, "message": {
+                "id": "voice-message", "author": {"role": "user"},
+                "create_time": 1_700_000_000.0,
+                "content": {"parts": [
+                    "Read this",
+                    {"content_type": "audio_transcription", "text": "spoken request"},
+                    {"content_type": "image_asset_pointer", "text": "not a transcript"}
+                ]}
+            }},
+            "tool-node": {"parent": "user-node", "message": {
+                "id": "tool-message", "author": {"role": "assistant"},
+                "create_time": 1_700_000_001.0, "content": {"parts": []},
+                "metadata": {
+                    "model_slug": "gpt-4",
+                    "tool_calls": [{
+                        "id": "call-1", "function": {
+                            "name": "read_file", "arguments": "{\"path\":\"src/main.rs\"}"
+                        }
+                    }]
+                }
+            }}
+        }
+    })
+}
+
+fn write_export(directory: &Path, entries: &[Value]) -> PathBuf {
+    fs::create_dir_all(directory).unwrap();
+    let source = directory.join("conversations.json");
+    fs::write(&source, serde_json::to_vec(entries).unwrap()).unwrap();
+    source
+}
+
+fn context(path: &Path) -> ScanContext {
+    ScanContext::with_roots(
+        PathBuf::new(),
+        vec![ScanRoot::local(path.to_path_buf())],
+        None,
+    )
+}
+
+fn modified(path: &Path, millis: u64) {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_millis(millis))
+        .unwrap();
+}
+
+#[test]
+fn mapping_and_simple_exports_stream_one_source_with_native_message_semantics() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = write_export(
+        temp.path(),
+        &[
+            mapping(),
+            simple(Some("simple-conversation"), "Second conversation"),
+            json!({"id": "empty-conversation", "messages": []}),
+        ],
+    );
+    let mut bytes = b"\xef\xbb\xbf".to_vec();
+    bytes.extend(fs::read(&source).unwrap());
+    fs::write(&source, &bytes).unwrap();
+    let original_modified = fs::metadata(&source).unwrap().modified().unwrap();
+    let root = ScanRoot::remote(
+        source.clone(),
+        Origin::remote("archive-host"),
+        Some(Platform::Linux),
+    );
+    let ctx = ScanContext::with_roots(PathBuf::new(), vec![root.clone()], None);
+    let connector = connector();
+    let discovered = connector.discover_source_files(&ctx).unwrap();
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].source_path, source);
+    assert_eq!(discovered[0].scan_root, source);
+    assert_eq!(discovered[0].origin, root.origin);
+    assert_eq!(discovered[0].platform, root.platform);
+
+    let delivered = Cell::new(0);
+    let mut emitted = Vec::new();
+    let mut receipts = Vec::new();
+    let mut complete = |receipt: &SourceCompletion| {
+        assert_eq!(delivered.get(), 2);
+        assert_eq!(receipt.source.source_path, source);
+        assert_eq!(receipt.source.origin, root.origin);
+        assert!(receipt.required_sidecars.is_empty());
+        receipts.push(receipt.conversations_emitted);
+        Ok(())
+    };
+    connector
+        .scan_with_source_boundaries(
+            &ctx,
+            &mut SourceScanHooks {
+                should_scan_source: None,
+                on_source_complete: Some(&mut complete),
+            },
+            &mut |conversation| {
+                delivered.set(delivered.get() + 1);
+                emitted.push(conversation);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(receipts, [2]);
+    assert_eq!(emitted.len(), 2);
+    assert_eq!(
+        emitted[0].external_id.as_deref(),
+        Some("mapping-conversation")
+    );
+    assert_eq!(emitted[0].title.as_deref(), Some("Voice and tools"));
+    assert_eq!(emitted[0].messages[0].content, "Read this\nspoken request");
+    assert_eq!(
+        emitted[0].messages[0].extra["chatgpt_message_id"],
+        "voice-message"
+    );
+    assert_eq!(emitted[0].messages[1].content, "[Tool: read_file]");
+    assert_eq!(emitted[0].messages[1].invocations.len(), 1);
+    assert_eq!(emitted[0].messages[1].invocations[0].name, "read_file");
+    assert_eq!(
+        emitted[0].messages[1].invocations[0].arguments,
+        Some(json!({"path": "src/main.rs"}))
+    );
+    assert_eq!(
+        emitted[1].external_id.as_deref(),
+        Some("simple-conversation")
+    );
+    assert_eq!(emitted[1].messages.len(), 2);
+    for (index, conversation) in emitted.iter().enumerate() {
+        assert_eq!(conversation.source_path, source);
+        assert_eq!(conversation.metadata["source"], "chatgpt_export");
+        assert_eq!(conversation.metadata["export_index"], index);
+        assert_eq!(conversation.metadata["encrypted"], false);
+    }
+    assert_eq!(
+        serde_json::to_value(&emitted).unwrap(),
+        serde_json::to_value(connector.scan(&ctx).unwrap()).unwrap()
+    );
+    assert_eq!(fs::read(&source).unwrap(), bytes);
+    assert_eq!(
+        fs::metadata(&source).unwrap().modified().unwrap(),
+        original_modified
+    );
+}
+
+#[test]
+fn only_an_explicit_conventional_export_file_is_admitted() {
+    let temp = tempfile::tempdir().unwrap();
+    let export_dir = temp.path().join("archive");
+    let source = write_export(&export_dir, &[simple(Some("selected"), "Selected")]);
+    write_export(
+        &export_dir.join("nested"),
+        &[simple(Some("nested"), "Unselected nested archive")],
+    );
+    let renamed = export_dir.join("other.json");
+    fs::copy(&source, &renamed).unwrap();
+    let native = temp
+        .path()
+        .join("unrelated/com.openai.chat/conversations-profile");
+    fs::create_dir_all(&native).unwrap();
+    fs::write(
+        native.join("native.json"),
+        simple(Some("native"), "Unselected live history").to_string(),
+    )
+    .unwrap();
+    let connector = connector();
+
+    let ctx = ScanContext::with_roots(native.clone(), vec![ScanRoot::local(source.clone())], None);
+    let conversations = connector.scan(&ctx).unwrap();
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].external_id.as_deref(), Some("selected"));
+    assert_eq!(
+        connector
+            .scan(&ScanContext::local_default(source.clone(), None))
+            .unwrap()
+            .len(),
+        1
+    );
+    for path in [
+        renamed,
+        export_dir,
+        temp.path().join("missing/conversations.json"),
+    ] {
+        let ctx = ScanContext::with_roots(native.clone(), vec![ScanRoot::local(path)], None);
+        assert!(connector.discover_source_files(&ctx).unwrap().is_empty());
+        assert!(connector.scan(&ctx).unwrap().is_empty());
+    }
+    assert!(
+        connector
+            .scan(&ScanContext::local_default(
+                temp.path().join("missing/conversations.json"),
+                None,
+            ))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn missing_ids_are_stable_source_qualified_and_avoid_later_provider_ids() {
+    let temp = tempfile::tempdir().unwrap();
+    let entries = [simple(None, "First"), simple(None, "Second")];
+    let first = write_export(&temp.path().join("first"), &entries);
+    let second = write_export(&temp.path().join("second"), &entries);
+    let connector = connector();
+    let ids = |path: &Path| {
+        connector
+            .scan(&context(path))
+            .unwrap()
+            .into_iter()
+            .map(|conversation| conversation.external_id.unwrap())
+            .collect::<Vec<_>>()
+    };
+    let original = ids(&first);
+    assert_ne!(original[0], original[1]);
+    assert_eq!(ids(&first), original);
+    let other_source = ids(&second);
+    assert!(other_source.iter().all(|id| !original.contains(id)));
+
+    // The provider ID appears after the missing ID that would otherwise use
+    // the same fallback. Preserve the explicit ID and disambiguate the fallback.
+    let mut alias = simple(None, "Alias");
+    alias["id"] = Value::Null;
+    alias["conversation_id"] = json!("native-alias");
+    let entries = [
+        entries[0].clone(),
+        entries[1].clone(),
+        simple(Some(&original[0]), "Explicit provider ID"),
+        alias,
+    ];
+    write_export(first.parent().unwrap(), &entries);
+    let with_collision = ids(&first);
+    assert_ne!(with_collision[0], original[0]);
+    assert_eq!(with_collision[1], original[1]);
+    assert_eq!(with_collision[2], original[0]);
+    assert_eq!(with_collision[3], "native-alias");
+    assert_eq!(with_collision.iter().collect::<HashSet<_>>().len(), 4);
+    assert_eq!(ids(&first), with_collision);
+}
+
+#[test]
+fn malformed_or_unsupported_exports_fail_before_delivery_and_never_complete() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("conversations.json");
+    let valid = simple(Some("valid"), "A complete conversation");
+    let mut cases = vec![
+        b"{}".to_vec(),
+        b"null".to_vec(),
+        b"[null]".to_vec(),
+        br#"[{"messages":{}}]"#.to_vec(),
+        format!("[{valid}, 42]").into_bytes(),
+        format!("[{valid},").into_bytes(),
+        format!("[{valid}] trailing").into_bytes(),
+    ];
+    cases.push(b"[{\"messages\":[],\"title\":\"\xff\"}]".to_vec());
+    for payload in cases {
+        fs::write(&source, &payload).unwrap();
+        let mut emitted = 0;
+        let mut completed = 0;
+        let mut complete = |_: &SourceCompletion| {
+            completed += 1;
+            Ok(())
+        };
+        assert!(
+            connector()
+                .scan_with_source_boundaries(
+                    &context(&source),
+                    &mut SourceScanHooks {
+                        should_scan_source: None,
+                        on_source_complete: Some(&mut complete),
+                    },
+                    &mut |_| {
+                        emitted += 1;
+                        Ok(())
+                    },
+                )
+                .is_err(),
+            "invalid export must report failure"
+        );
+        assert_eq!(emitted, 0);
+        assert_eq!(completed, 0);
+        assert!(connector().scan(&context(&source)).is_err());
+    }
+}
+
+#[test]
+fn valid_empty_exports_complete_with_zero_deliveries() {
+    let temp = tempfile::tempdir().unwrap();
+    for entries in [Vec::new(), vec![json!({"id": "empty", "messages": []})]] {
+        let source = write_export(temp.path(), &entries);
+        let mut counts = Vec::new();
+        let mut complete = |receipt: &SourceCompletion| {
+            counts.push(receipt.conversations_emitted);
+            Ok(())
+        };
+        connector()
+            .scan_with_source_boundaries(
+                &context(&source),
+                &mut SourceScanHooks {
+                    should_scan_source: None,
+                    on_source_complete: Some(&mut complete),
+                },
+                &mut |_| panic!("empty export cannot emit a conversation"),
+            )
+            .unwrap();
+        assert_eq!(counts, [0]);
+    }
+}
+
+#[test]
+fn resume_skip_runs_before_export_read_or_parse() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("conversations.json");
+    fs::write(&source, b"invalid JSON that must not be parsed").unwrap();
+    let mut offered = 0;
+    let mut skip = |found: &DiscoveredSourceFile| {
+        assert_eq!(found.source_path, source);
+        offered += 1;
+        false
+    };
+    connector()
+        .scan_with_source_boundaries(
+            &context(&source),
+            &mut SourceScanHooks {
+                should_scan_source: Some(&mut skip),
+                on_source_complete: Some(&mut |_| panic!("skipped source cannot complete")),
+            },
+            &mut |_| panic!("skipped source cannot emit"),
+        )
+        .unwrap();
+    assert_eq!(offered, 1);
+}
+
+#[test]
+fn sink_errors_stop_immediately_and_preserve_the_original_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = write_export(
+        &temp.path().join("a"),
+        &[
+            simple(Some("first"), "First"),
+            simple(Some("second"), "Second"),
+        ],
+    );
+    let later = write_export(
+        &temp.path().join("z"),
+        &[simple(Some("later"), "Later source")],
+    );
+    let ctx = ScanContext::with_roots(
+        PathBuf::new(),
+        vec![ScanRoot::local(first), ScanRoot::local(later)],
+        None,
+    );
+
+    for fail_completion in [false, true] {
+        let mut offers = 0;
+        let mut delivered = 0;
+        let mut completion_attempts = 0;
+        let mut offer = |_: &DiscoveredSourceFile| {
+            offers += 1;
+            true
+        };
+        let mut complete = |receipt: &SourceCompletion| {
+            completion_attempts += 1;
+            assert_eq!(receipt.conversations_emitted, 2);
+            Err(io::Error::new(io::ErrorKind::ConnectionReset, "completion stopped").into())
+        };
+        let error = connector()
+            .scan_with_source_boundaries(
+                &ctx,
+                &mut SourceScanHooks {
+                    should_scan_source: Some(&mut offer),
+                    on_source_complete: Some(&mut complete),
+                },
+                &mut |_| {
+                    delivered += 1;
+                    if !fail_completion {
+                        return Err(
+                            io::Error::new(io::ErrorKind::BrokenPipe, "delivery stopped").into(),
+                        );
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(offers, 1, "later sources must remain untouched");
+        assert_eq!(delivered, if fail_completion { 2 } else { 1 });
+        assert_eq!(completion_attempts, usize::from(fail_completion));
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            if fail_completion {
+                io::ErrorKind::ConnectionReset
+            } else {
+                io::ErrorKind::BrokenPipe
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            if fail_completion {
+                "completion stopped"
+            } else {
+                "delivery stopped"
+            }
+        );
+    }
+}
+
+#[test]
+fn freshness_replays_complete_exports_and_source_changes_withhold_receipts() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = write_export(
+        temp.path(),
+        &[
+            simple(Some("first"), "First"),
+            simple(Some("second"), "Second"),
+        ],
+    );
+    modified(&source, OLD);
+    let ctx = ScanContext::with_roots(
+        PathBuf::new(),
+        vec![ScanRoot::local(source.clone())],
+        Some(SINCE),
+    );
+    assert!(connector().discover_source_files(&ctx).unwrap().is_empty());
+    assert!(connector().scan(&ctx).unwrap().is_empty());
+
+    modified(&source, NEW);
+    let mut delivered = 0;
+    let mut completed = 0;
+    let mut complete = |_: &SourceCompletion| {
+        completed += 1;
+        Ok(())
+    };
+    connector()
+        .scan_with_source_boundaries(
+            &ctx,
+            &mut SourceScanHooks {
+                should_scan_source: None,
+                on_source_complete: Some(&mut complete),
+            },
+            &mut |conversation| {
+                assert_eq!(conversation.messages.len(), 2);
+                assert_eq!(conversation.messages[0].created_at, Some(OLD as i64));
+                delivered += 1;
+                if delivered == 1 {
+                    modified(&source, NEW + 1000);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(delivered, 2);
+    assert_eq!(completed, 0);
+}
+
+#[test]
+fn oversized_and_vanished_exports_fail_without_delivery_or_completion() {
+    let temp = tempfile::tempdir().unwrap();
+    for vanish in [false, true] {
+        let source = write_export(temp.path(), &[simple(Some("first"), "First")]);
+        if !vanish {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&source)
+                .unwrap()
+                .set_len(100 * 1024 * 1024 + 1)
+                .unwrap();
+        }
+        let mut offers = 0;
+        let mut offered = |found: &DiscoveredSourceFile| {
+            offers += 1;
+            if vanish {
+                fs::remove_file(&found.source_path).unwrap();
+            }
+            true
+        };
+        let error = connector()
+            .scan_with_source_boundaries(
+                &context(&source),
+                &mut SourceScanHooks {
+                    should_scan_source: Some(&mut offered),
+                    on_source_complete: Some(&mut |_| panic!("failed source cannot complete")),
+                },
+                &mut |_| panic!("failed source cannot emit"),
+            )
+            .unwrap_err();
+        assert_eq!(offers, 1);
+        if vanish {
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::NotFound
+            );
+        } else {
+            assert!(error.to_string().contains("100 MiB"));
+        }
+    }
+}
+
+#[test]
+fn native_conversations_named_like_an_export_keep_their_storage_version() {
+    let temp = tempfile::tempdir().unwrap();
+    for (name, encrypted) in [
+        ("conversations-profile", false),
+        ("conversations-v2-profile", true),
+    ] {
+        let directory = temp.path().join(name);
+        fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("conversations.json");
+        let plaintext = serde_json::to_vec(&simple(Some("native"), "Native history")).unwrap();
+        let bytes = if encrypted {
+            let nonce_bytes: [u8; 12] = [0x24; 12];
+            let nonce = Nonce::try_from(nonce_bytes.as_slice()).unwrap();
+            let cipher = Aes256Gcm::new_from_slice(&KEY).unwrap();
+            let encrypted = cipher.encrypt(&nonce, plaintext.as_slice()).unwrap();
+            let mut bytes = nonce_bytes.to_vec();
+            bytes.extend(encrypted);
+            bytes
+        } else {
+            plaintext
+        };
+        fs::write(&source, bytes).unwrap();
+        let conversations = connector().scan(&context(&source)).unwrap();
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].external_id.as_deref(), Some("native"));
+        assert_eq!(conversations[0].metadata["encrypted"], encrypted);
+        assert!(conversations[0].metadata.get("export_index").is_none());
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn aliased_export_roots_share_one_source_and_generated_identity() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("a");
+    let source = write_export(&directory, &[simple(None, "Shared source")]);
+    let alias_dir = temp.path().join("z-alias");
+    symlink(&directory, &alias_dir).unwrap();
+    let alias = alias_dir.join("conversations.json");
+    let connector = connector();
+    let id = connector.scan(&context(&source)).unwrap()[0]
+        .external_id
+        .clone();
+    assert_eq!(connector.scan(&context(&alias)).unwrap()[0].external_id, id);
+    let original = ScanRoot::remote(source.clone(), Origin::remote("original"), None);
+    let ctx = ScanContext::with_roots(
+        PathBuf::new(),
+        vec![ScanRoot::local(alias), original.clone()],
+        None,
+    );
+    let sources = connector.discover_source_files(&ctx).unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].source_path, source);
+    assert_eq!(sources[0].origin, original.origin);
+    assert_eq!(connector.scan(&ctx).unwrap().len(), 1);
+}
+
+#[test]
+fn excluded_export_files_and_parent_directories_never_reach_source_hooks() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = write_export(
+        &temp.path().join("archive"),
+        &[simple(Some("excluded"), "Private archive")],
+    );
+    let home = temp.path().join("empty-home");
+    fs::create_dir_all(&home).unwrap();
+    for excluded in [source.as_path(), source.parent().unwrap()] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "chatgpt_export_exclusion_child", "--nocapture"])
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("APPDATA", home.join("appdata"))
+            .env("LOCALAPPDATA", home.join("local-appdata"))
+            .env_remove("CHATGPT_ENCRYPTION_KEY")
+            .env("CASS_EXCLUDE_PATHS", excluded)
+            .env("FAD_CHATGPT_EXPORT_FIXTURE", &source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn chatgpt_export_exclusion_child() {
+    let Some(source) = std::env::var_os("FAD_CHATGPT_EXPORT_FIXTURE").map(PathBuf::from) else {
+        return;
+    };
+    let ctx = context(&source);
+    assert!(connector().discover_source_files(&ctx).unwrap().is_empty());
+    connector()
+        .scan_with_source_boundaries(
+            &ctx,
+            &mut SourceScanHooks {
+                should_scan_source: Some(&mut |_| panic!("excluded source reached skip hook")),
+                on_source_complete: Some(&mut |_| panic!("excluded source reached completion")),
+            },
+            &mut |_| panic!("excluded source emitted a conversation"),
+        )
+        .unwrap();
+}

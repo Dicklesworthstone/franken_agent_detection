@@ -495,12 +495,44 @@ before source hooks or parsing. Completion receipts follow successful delivery
 and are suppressed if the file changed during the scan. Plain and encrypted
 files enforce the 100 MiB limit during the read, before decryption.
 
+An explicitly selected `conversations.json` file imports a plaintext ChatGPT
+export array containing mapping-based or simple-message conversations. Pass the
+file itself as a scan root; selecting its directory does not discover unrelated
+exports. Native files within `conversations-*` retain their storage-version
+rules, even when named `conversations.json`.
+
+```rust
+use franken_agent_detection::{ChatGptConnector, Connector, ScanContext, ScanRoot};
+use std::path::PathBuf;
+
+fn main() -> anyhow::Result<()> {
+    let ctx = ScanContext::with_roots(
+        PathBuf::new(),
+        vec![ScanRoot::local(PathBuf::from("/archive/conversations.json"))],
+        None,
+    );
+    ChatGptConnector::new().scan_with_callback(&ctx, &mut |conversation| {
+        println!("{:?}: {} messages", conversation.title, conversation.messages.len());
+        Ok(())
+    })
+}
+```
+
+Exports use the same message, voice-transcript and tool normalization as native
+history. Provider conversation IDs are retained; missing IDs get deterministic,
+source-qualified fallbacks. The 100 MiB limit applies to the complete raw file.
+The importer validates the array before delivery, then emits one conversation
+at a time without retaining the normalized corpus. One completion receipt covers
+the whole unchanged export after all callbacks succeed; valid empty exports
+complete with zero conversations. Malformed exports and callback failures return
+an error without a completion receipt.
+
 ### Feature flags
 
 | Feature | Enables |
 |---|---|
 | `connectors` | Connector framework and every connector that needs no extra dependencies |
-| `chatgpt` | ChatGPT desktop, including AES-GCM encrypted v2/v3 conversations |
+| `chatgpt` | ChatGPT desktop (including encrypted v2/v3 conversations) and explicit JSON exports |
 | `antigravity-sqlite` | Optional Antigravity summary titles, workspaces, and parent identities |
 | `cursor`, `opencode`, `goose`, `hermes`, `crush`, `devin`, `shelley` | SQLite-backed stores for those agents |
 | `zcode` | Schema-aware ZCode CLI / Desktop SQLite transcripts |
@@ -609,7 +641,7 @@ selected owner's metadata scope and exclusion policy.
 | `aider` | Aider | `.aider.chat.history.md` |
 | `amp` | Amp | thread JSON |
 | `antigravity` | Antigravity IDE and `agy` CLI | transcripts and conversation stores |
-| `chatgpt` | ChatGPT desktop | conversation JSON (encrypted generations with `chatgpt`) |
+| `chatgpt` | ChatGPT desktop and exports | native conversation JSON and exact `conversations.json` arrays |
 | `claude` | Claude Code | session JSONL (`CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME` aware) |
 | `clawdbot` | Clawdbot | session JSONL |
 | `cline` | Cline | task JSON |

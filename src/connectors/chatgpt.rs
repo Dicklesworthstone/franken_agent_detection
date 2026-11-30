@@ -1,7 +1,10 @@
-//! Connector for ChatGPT desktop app conversation history.
+//! Connector for ChatGPT desktop history and explicitly selected JSON exports.
 //!
 //! ChatGPT stores conversations in:
 //! - macOS: ~/Library/Application Support/com.openai.chat/
+//!
+//! An exact `conversations.json` scan root also imports a plaintext export array.
+//! Export directories and unrelated JSON files are not automatically discovered.
 //!
 //! ## Conversation storage versions:
 //! - v1 (legacy): Plain JSON files in `conversations-{uuid}/` (unencrypted)
@@ -53,6 +56,7 @@ use aes_gcm::{
 };
 use anyhow::{Context, Result};
 use base64::prelude::*;
+use serde::de::{self, SeqAccess, Visitor};
 use serde_json::Value;
 use walkdir::WalkDir;
 
@@ -81,6 +85,34 @@ const KEY_SIZE: usize = 32;
 pub struct ChatGptConnector {
     /// Optional encryption key for v2/v3 conversations
     encryption_key: Option<[u8; KEY_SIZE]>,
+}
+
+/// Deserialize one export entry at a time without retaining the full corpus.
+struct ExportValuesVisitor<'a> {
+    on_value: &'a mut dyn FnMut(Value, usize) -> Result<()>,
+    callback_error: &'a mut Option<anyhow::Error>,
+}
+
+impl<'de> Visitor<'de> for ExportValuesVisitor<'_> {
+    type Value = usize;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an array of ChatGPT conversations")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> std::result::Result<usize, A::Error> {
+        let mut index = 0;
+        while let Some(value) = sequence.next_element::<Value>()? {
+            if let Err(error) = (self.on_value)(value, index) {
+                // Preserve the original sink error rather than replacing it
+                // with serde's text-only error, and stop before the next item.
+                *self.callback_error = Some(error);
+                return Err(de::Error::custom("ChatGPT export processing stopped"));
+            }
+            index += 1;
+        }
+        Ok(index)
+    }
 }
 
 impl Default for ChatGptConnector {
@@ -272,6 +304,14 @@ impl ChatGptConnector {
             .then(|| name.contains("-v2-") || name.contains("-v3-"))
     }
 
+    fn is_export_path(path: &Path) -> bool {
+        path.file_name().is_some_and(|name| name == "conversations.json")
+            && !path.is_dir()
+            // Native storage versions retain their encryption rules even if
+            // an individual native conversation has this filename.
+            && Self::native_file_encryption(path).is_none()
+    }
+
     /// Find conversation directories (both encrypted and unencrypted)
     fn find_conversation_dirs(base: &PathBuf) -> Vec<(PathBuf, bool)> {
         let mut dirs = Vec::new();
@@ -331,7 +371,7 @@ impl ChatGptConnector {
     }
 
     fn append_explicit_roots(roots: &mut Vec<PathBuf>, base: &Path) {
-        if Self::native_file_encryption(base).is_some() {
+        if Self::native_file_encryption(base).is_some() || Self::is_export_path(base) {
             roots.push(base.to_path_buf());
             return;
         }
@@ -372,6 +412,7 @@ impl ChatGptConnector {
     fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let mut roots: Vec<ScanRoot> = if ctx.use_default_detection() {
             if Self::native_file_encryption(&ctx.data_dir).is_some()
+                || Self::is_export_path(&ctx.data_dir)
                 || Self::looks_like_base(&ctx.data_dir)
             {
                 vec![ScanRoot::local(ctx.data_dir.clone())]
@@ -434,6 +475,12 @@ impl ChatGptConnector {
 
         for root in Self::source_roots(ctx) {
             if !root.path.exists() || path_is_excluded(&root.path, excluded_paths) {
+                continue;
+            }
+            if Self::is_export_path(&root.path) {
+                if root.path.is_file() {
+                    visit_file(&root, root.path.clone(), false)?;
+                }
                 continue;
             }
             if let Some(is_encrypted) = Self::native_file_encryption(&root.path) {
@@ -539,6 +586,14 @@ impl ChatGptConnector {
         let val: Value = serde_json::from_str(&content)
             .with_context(|| format!("parse JSON from {}", path.display()))?;
 
+        Ok(Self::project_conversation(&val, path, is_encrypted))
+    }
+
+    fn project_conversation(
+        val: &Value,
+        path: &Path,
+        is_encrypted: bool,
+    ) -> Option<NormalizedConversation> {
         let mut messages = Vec::new();
         let mut started_at: Option<i64> = None;
         let mut ended_at: Option<i64> = None;
@@ -797,15 +852,15 @@ impl ChatGptConnector {
         }
 
         if messages.is_empty() {
-            return Ok(None);
+            return None;
         }
 
-        Ok(Some(NormalizedConversation {
+        Some(NormalizedConversation {
             agent_slug: "chatgpt".to_string(),
             external_id: conv_id,
             title,
             workspace: None, // ChatGPT doesn't have workspace concept
-            source_path: path.clone(),
+            source_path: path.to_path_buf(),
             started_at,
             ended_at,
             metadata: serde_json::json!({
@@ -814,7 +869,99 @@ impl ChatGptConnector {
                 "encrypted": is_encrypted,
             }),
             messages,
-        }))
+        })
+    }
+
+    fn visit_export_values(
+        bytes: &[u8],
+        on_value: &mut dyn FnMut(Value, usize) -> Result<()>,
+    ) -> Result<()> {
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+        let mut callback_error = None;
+        let parsed = serde::Deserializer::deserialize_seq(
+            &mut deserializer,
+            ExportValuesVisitor {
+                on_value,
+                callback_error: &mut callback_error,
+            },
+        );
+        if let Some(error) = callback_error {
+            return Err(error);
+        }
+        parsed?;
+        deserializer.end()?;
+        Ok(())
+    }
+
+    fn export_conversation_id(value: &Value) -> Option<&str> {
+        ["id", "conversation_id"].into_iter().find_map(|key| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+        })
+    }
+
+    fn scan_export(
+        path: &Path,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<usize> {
+        let Some(bytes) =
+            read_capped_bytes(path).with_context(|| format!("read {}", path.display()))?
+        else {
+            anyhow::bail!(
+                "ChatGPT export exceeds the 100 MiB read limit: {}",
+                path.display()
+            );
+        };
+
+        // Validate and reserve provider IDs before delivery: a later explicit
+        // ID must not collide with an earlier generated fallback. Each Value
+        // is discarded before reading the next, never collected as a corpus.
+        let mut reserved_ids = HashSet::new();
+        Self::visit_export_values(&bytes, &mut |value, index| {
+            if !value.get("mapping").is_some_and(Value::is_object)
+                && !value.get("messages").is_some_and(Value::is_array)
+            {
+                anyhow::bail!(
+                    "ChatGPT export entry {index} must contain a mapping object or messages array"
+                );
+            }
+            if let Some(id) = Self::export_conversation_id(&value) {
+                reserved_ids.insert(id.to_string());
+            }
+            Ok(())
+        })
+        .with_context(|| format!("parse ChatGPT export {}", path.display()))?;
+
+        let identity = Self::source_identity(path);
+        let source_key = BASE64_URL_SAFE_NO_PAD.encode(identity.as_os_str().as_encoded_bytes());
+        let mut emitted = 0;
+        Self::visit_export_values(&bytes, &mut |value, index| {
+            let Some(mut conversation) = Self::project_conversation(&value, path, false) else {
+                return Ok(());
+            };
+            conversation.external_id = Some(match Self::export_conversation_id(&value) {
+                Some(id) => id.to_string(),
+                None => {
+                    let base = format!("chatgpt-export:{source_key}:{index}");
+                    let mut id = base.clone();
+                    let mut collision = 0;
+                    while !reserved_ids.insert(id.clone()) {
+                        collision += 1;
+                        id = format!("{base}:{collision}");
+                    }
+                    id
+                }
+            });
+            conversation.metadata["source"] = Value::String("chatgpt_export".to_string());
+            conversation.metadata["export_index"] = serde_json::json!(index);
+            on_conversation(conversation)?;
+            emitted += 1;
+            Ok(())
+        })?;
+        Ok(emitted)
     }
 
     fn extract_message_invocations(
@@ -984,6 +1131,21 @@ impl Connector for ChatGptConnector {
                 return Ok(());
             }
             ctx.tick();
+
+            if Self::is_export_path(&path) {
+                let emitted = Self::scan_export(&path, &mut |mut conversation| {
+                    root.apply_workspace_rewrite(&mut conversation);
+                    on_conversation(conversation)
+                })?;
+                if !discovered.fs_metadata_changed() {
+                    hooks.complete(&SourceCompletion {
+                        source: discovered,
+                        required_sidecars: Vec::new(),
+                        conversations_emitted: emitted,
+                    })?;
+                }
+                return Ok(());
+            }
 
             match self.parse_conversation_file(&path, ctx.since_ts, is_encrypted) {
                 Ok(Some(mut conversation)) => {
