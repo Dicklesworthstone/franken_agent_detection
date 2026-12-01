@@ -89,6 +89,15 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Cursor: ingest committed SQLite corrections and stream coherent histories.**
+  Select database/WAL changes and replay complete old conversations, including
+  archived Composer and legacy chats. Stream one conversation per read snapshot
+  step, propagate callback cancellation immediately, and report real database
+  or bubble-read failures after healthy stores. Preserve exact DB/WAL events,
+  removed-WAL refresh evidence, whole-source exclusions and selected provenance.
+  Isolate copied SQLite stores from Agent transcript siblings, retain valid
+  home mirrors, and keep equal Composer IDs independent across source origins.
+
 - **Continue, OpenClaw and OpenCode: isolate selected remote stores.**
   Reject unresolved, foreign and symlinked mirror selections without scanning
   transport siblings or unrelated local OpenCode databases. Preserve valid

@@ -80,6 +80,8 @@ impl SqliteSource {
 
     #[cfg(any(
         test,
+        feature = "cursor",
+        feature = "opencode",
         feature = "devin",
         feature = "shelley",
         feature = "openclaw-sqlite",

@@ -36,6 +36,7 @@ use frankensqlite::compat::{OpenFlags, RowExt};
 use frankensqlite::params;
 
 use super::jsonl::JsonlLines;
+use super::sqlite_source::{SqliteSource, database_for_wal, sidecar_path};
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
 use serde_json::{Map, Value};
 use walkdir::WalkDir;
@@ -127,10 +128,22 @@ impl CursorConnector {
     fn looks_like_base(path: &Path) -> bool {
         path.join("globalStorage").exists()
             || path.join("workspaceStorage").exists()
+            || path.join("state.vscdb").is_file()
             || path
                 .file_name()
                 .is_some_and(|n| n == "globalStorage" || n == "workspaceStorage")
-            || (path.is_file() && path.file_name().is_some_and(|n| n == "state.vscdb"))
+            || Self::selected_database(path).is_some()
+    }
+
+    /// A watcher can select a WAL after a checkpoint has removed it.
+    fn selected_database(path: &Path) -> Option<PathBuf> {
+        if path.is_dir() {
+            return None;
+        }
+        if path.file_name().is_some_and(|name| name == "state.vscdb") {
+            return Some(path.to_path_buf());
+        }
+        database_for_wal(path).filter(|db| db.file_name().is_some_and(|name| name == "state.vscdb"))
     }
 
     fn append_explicit_roots(roots: &mut Vec<PathBuf>, base: &Path) {
@@ -222,20 +235,20 @@ impl CursorConnector {
         let mut dbs = Vec::new();
 
         // 1. Check if base itself is a DB (explicit file scan)
-        if base.is_file() && base.file_name().is_some_and(|n| n == "state.vscdb") {
-            dbs.push(base.to_path_buf());
+        if let Some(db) = Self::selected_database(base) {
+            dbs.push(db);
             return dbs;
         }
 
         // 2. Check if base contains state.vscdb directly (e.g. pointing at globalStorage)
         let direct_db = base.join("state.vscdb");
-        if direct_db.exists() {
+        if direct_db.is_file() {
             dbs.push(direct_db);
         }
 
         // 3. Check standard layout: globalStorage
         let global_db = base.join("globalStorage/state.vscdb");
-        if global_db.exists() {
+        if global_db.is_file() {
             dbs.push(global_db);
         }
 
@@ -258,64 +271,167 @@ impl CursorConnector {
         dbs
     }
 
-    fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
-        let mut roots: Vec<ScanRoot> = Vec::new();
-        if ctx.use_default_detection() {
+    fn root_specificity(root: &ScanRoot) -> (bool, usize) {
+        let path = std::fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
+        (
+            Self::selected_database(&root.path).is_some()
+                || root.mirrored_source_path.as_deref().is_some_and(|source| {
+                    matches!(
+                        source.rsplit(['/', '\\']).next(),
+                        Some("state.vscdb" | "state.vscdb-wal")
+                    )
+                }),
+            path.components().count(),
+        )
+    }
+
+    fn database_sources(ctx: &ScanContext, excluded: &[PathBuf]) -> Vec<SqliteSource> {
+        let roots = if ctx.use_default_detection() {
             if Self::looks_like_base(&ctx.data_dir) {
-                roots.push(ScanRoot::local(ctx.data_dir.clone()));
-            } else if let Some(default_base) = Self::app_support_dir() {
-                roots.push(ScanRoot::local(default_base));
+                vec![ScanRoot::local(ctx.data_dir.clone())]
+            } else {
+                Self::app_support_dir()
+                    .map(ScanRoot::local)
+                    .into_iter()
+                    .collect()
             }
         } else {
-            for scan_root in &ctx.scan_roots {
-                // Some(empty) is a recognized but rejected/missing mirror.
-                // Do not retry its unsafe shape through local-layout probes.
-                let candidates = storage_roots::mirrored_db_files(scan_root).unwrap_or_else(|| {
-                    let mut candidates = Vec::new();
-                    Self::append_explicit_roots(&mut candidates, &scan_root.path);
-                    candidates
-                });
-                roots.extend(candidates.into_iter().map(|path| scan_root.with_path(path)));
+            // data_dir is the host's state, not another explicit history root.
+            ctx.scan_roots.clone()
+        };
+        let mut candidates = Vec::new();
+        for root in roots {
+            if path_is_excluded(&root.path, excluded) {
+                continue;
             }
+            let mut databases = Vec::new();
+            if let Some(db) = Self::selected_database(&root.path) {
+                // Watchers can retain the directory's mirror metadata while
+                // replacing its physical selection with an exact file event.
+                let removed_wal = root.origin.is_remote()
+                    && root.mirrored_source_path.as_deref().is_some_and(|source| {
+                        source.rsplit(['/', '\\']).next() == Some("state.vscdb-wal")
+                    })
+                    && !sidecar_path(&db, "-wal").exists();
+                databases.push((db, removed_wal));
+            } else if root.origin.is_remote() && root.mirrored_source_path.is_some() {
+                if let Some(files) = storage_roots::mirrored_db_files(&root) {
+                    databases.extend(files.into_iter().map(|db| (db, false)));
+                } else {
+                    let removed_wal_alias = root
+                        .mirrored_source_path
+                        .as_deref()
+                        .filter(|source| {
+                            source.rsplit(['/', '\\']).next() == Some("state.vscdb-wal")
+                        })
+                        .and_then(|source| source.strip_suffix("-wal"))
+                        .map(|source| root.clone().with_mirrored_source_path(source));
+                    for store in [
+                        &["Cursor", "User", "globalStorage"][..],
+                        &["Cursor", "User", "workspaceStorage"][..],
+                    ] {
+                        if let Some(file) = root.mirrored_file_in_store(store)
+                            && let Some(db) = Self::selected_database(&file.path)
+                        {
+                            databases.push((db, false));
+                        }
+                        if let Some(file) = removed_wal_alias
+                            .as_ref()
+                            .and_then(|alias| alias.mirrored_file_in_store(store))
+                            && !sidecar_path(&file.path, "-wal").exists()
+                        {
+                            // The copied WAL may already have disappeared.
+                            // Resolve only its adjacent, provider-owned DB.
+                            databases.push((file.path, true));
+                        }
+                    }
+                    // Whole-home copies may retain the home basename inside
+                    // the transport container. Keep the resolver's scope.
+                    for store in [
+                        &[".config", "Cursor", "User"][..],
+                        &["Library", "Application Support", "Cursor", "User"][..],
+                        &["AppData", "Roaming", "Cursor", "User"][..],
+                    ] {
+                        if let Some(base) = root.mirrored_store(store) {
+                            databases.extend(
+                                Self::find_db_files(&base).into_iter().map(|db| (db, false)),
+                            );
+                        }
+                    }
+                }
+            } else {
+                let mut bases = Vec::new();
+                Self::append_explicit_roots(&mut bases, &root.path);
+                for base in bases {
+                    databases.extend(Self::find_db_files(&base).into_iter().map(|db| (db, false)));
+                }
+            }
+            databases.sort();
+            databases.dedup();
+            candidates.extend(
+                databases
+                    .into_iter()
+                    .map(|(db, removed_wal)| (root.clone(), db, removed_wal)),
+            );
         }
 
-        roots.sort_by(|a, b| a.path.cmp(&b.path));
-        roots.dedup_by(|a, b| a.path == b.path);
-        roots
+        let mut sources: Vec<SqliteSource> = Vec::new();
+        let mut positions = HashMap::<PathBuf, usize>::new();
+        let mut removed_wal_databases = HashSet::new();
+        for (root, db, removed_wal) in candidates {
+            if root.origin.is_remote() && root.mirrored_source_path.is_some() {
+                // Exact file copies need their SQLite sibling bundle. Other
+                // mirrors must stay below the supplied transport container.
+                let boundary = if Self::selected_database(&root.path).is_some() {
+                    root.path.parent().unwrap_or(&root.path)
+                } else {
+                    &root.path
+                };
+                if !storage_roots::regular_mirror_file(boundary, &db)
+                    || ["-wal", "-shm"].into_iter().any(|suffix| {
+                        std::fs::symlink_metadata(sidecar_path(&db, suffix))
+                            .is_ok_and(|metadata| !metadata.is_file())
+                    })
+                {
+                    continue;
+                }
+            }
+            let Some(source) = SqliteSource::new("cursor", root, db, excluded) else {
+                continue;
+            };
+            let key = std::fs::canonicalize(&source.database.source_path)
+                .unwrap_or_else(|_| dedupe_path_key(&source.database.source_path));
+            if removed_wal {
+                removed_wal_databases.insert(key.clone());
+            }
+            if let Some(&index) = positions.get(&key) {
+                if Self::root_specificity(&source.root)
+                    > Self::root_specificity(&sources[index].root)
+                {
+                    sources[index] = source;
+                }
+            } else {
+                positions.insert(key, sources.len());
+                sources.push(source);
+            }
+        }
+        sources.retain(|source| {
+            source.modified_since(ctx)
+                || (!removed_wal_databases.is_empty()
+                    && removed_wal_databases.contains(
+                        &std::fs::canonicalize(&source.database.source_path)
+                            .unwrap_or_else(|_| dedupe_path_key(&source.database.source_path)),
+                    ))
+        });
+        sources
     }
 
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
-        let mut out = Vec::new();
-        let mut seen_files = HashSet::new();
-        for root in Self::source_roots(ctx) {
-            if path_is_excluded(&root.path, &excluded_paths) {
-                continue;
-            }
-            for db_path in Self::find_db_files(&root.path) {
-                if path_is_excluded(&db_path, &excluded_paths) {
-                    continue;
-                }
-                if !seen_files.insert(dedupe_path_key(&db_path)) {
-                    continue;
-                }
-                if !file_modified_since(&db_path, ctx.since_ts) {
-                    continue;
-                }
-                out.push(
-                    DiscoveredSourceFile::new(
-                        "cursor",
-                        &root,
-                        db_path,
-                        DiscoveredSourceRole::SqliteDatabase,
-                        true,
-                    )
-                    .with_fs_metadata(),
-                );
-            }
-        }
-        // Cursor Agent transcripts (gh #306) — mirror scan_agent_transcripts so
-        // discovery covers every scanned source (conformance contract).
+        let mut out = Self::database_sources(ctx, &excluded_paths)
+            .iter()
+            .flat_map(|source| source.files().cloned())
+            .collect();
         Self::discover_agent_sources(ctx, &excluded_paths, &mut out);
         Ok(out)
     }
@@ -360,58 +476,27 @@ impl CursorConnector {
     /// Returns a map keyed by bubbleId for efficient O(1) lookup.
     /// This lazy-loads only the bubbles needed for one conversation,
     /// avoiding loading all bubbles into memory.
-    fn fetch_bubble_data_for_composer(conn: &Connection, composer_id: &str) -> BubbleDataMap {
-        let mut bubble_map = BubbleDataMap::new();
-
-        // Optimization: Use range query instead of LIKE for prefix matching.
-        // This guarantees SQLite uses the index on the `key` column.
-        // Prefix: `bubbleId:{composerId}:`
-        // Range: >= prefix AND < prefix_next
-        let prefix = format!("bubbleId:{}:", composer_id);
+    fn fetch_bubble_data_for_composer(
+        conn: &Connection,
+        composer_id: &str,
+    ) -> Result<BubbleDataMap> {
+        let prefix = format!("bubbleId:{composer_id}:");
         let limit = Self::prefix_upper_bound(&prefix);
-
-        let prefix_len = prefix.len();
-
-        // Filter out NULL-value rows (same rationale as the composerData
-        // query in extract_from_db): Cursor inserts internal markers with
-        // no chat payload, and `row.get_typed(1)?` on NULL aborts the whole
-        // query_map_collect — silently emptying this conversation's bubble
-        // map so the entire chat is dropped as message-less.
-        match conn.query_map_collect(
+        let rows: Vec<(String, String)> = conn.query_map_collect(
             "SELECT key, value FROM cursorDiskKV WHERE key >= ? AND key < ? AND value IS NOT NULL",
             params![prefix.as_str(), limit.as_str()],
-            |row| {
-                let key: String = row.get_typed(0)?;
-                let value: String = row.get_typed(1)?;
-                Ok((key, value))
-            },
-        ) {
-            Ok(rows) => {
-                for (key, value) in rows {
-                    // Key format: bubbleId:{composerId}:{bubbleId}
-                    // Extract just the bubbleId part
-                    if key.len() > prefix_len {
-                        let bubble_id = &key[prefix_len..];
-                        if let Ok(parsed) = serde_json::from_str::<Value>(&value) {
-                            bubble_map.insert(bubble_id.to_string(), parsed);
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                // A failed bubble range-query must not be silently
-                // indistinguishable from a composer with no bubbles:
-                // parse_composer_data would drop the whole chat as
-                // message-less (same class as the composerData query fix).
-                tracing::warn!(
-                    composer = %composer_id,
-                    error = %e,
-                    "cursor: bubbleData query failed; messages from this conversation may be missing"
-                );
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+        ).with_context(|| format!("failed to read Cursor bubbles for {composer_id}"))?;
+        let mut bubbles = BubbleDataMap::new();
+        for (key, value) in rows {
+            if let Some(id) = key.strip_prefix(&prefix)
+                && !id.is_empty()
+                && let Ok(parsed) = serde_json::from_str::<Value>(&value)
+            {
+                bubbles.insert(id.to_owned(), parsed);
             }
         }
-
-        bubble_map
+        Ok(bubbles)
     }
 
     /// Extract workspace from bubble data.
@@ -492,85 +577,109 @@ impl CursorConnector {
         None
     }
 
-    /// Extract chat sessions from a SQLite database
+    /// Test compatibility helper. Connector scans select by commit freshness
+    /// and pass no activity-time cutoff to the streaming reader.
+    #[cfg(test)]
     fn extract_from_db(
         db_path: &Path,
         since_ts: Option<i64>,
     ) -> Result<Vec<NormalizedConversation>> {
+        let mut conversations = Vec::new();
+        Self::stream_from_db(db_path, since_ts, &[], None, &mut |conversation| {
+            conversations.push(conversation);
+            Ok(())
+        })?;
+        Ok(conversations)
+    }
+
+    /// Only keys are collected up front. Payloads and bubbles are read for one
+    /// conversation at a time within the same database snapshot.
+    fn stream_from_db(
+        db_path: &Path,
+        since_ts: Option<i64>,
+        excluded: &[PathBuf],
+        progress_tick: Option<&(dyn Fn() + Send + Sync)>,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
         let conn = open_with_flags(
             db_path.to_string_lossy().as_ref(),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .with_context(|| format!("failed to open Cursor db: {}", db_path.display()))?;
-
-        // Set busy timeout to 5 seconds to avoid locking errors when Cursor is running
         conn.execute("PRAGMA busy_timeout = 5000;")
-            .with_context(|| "failed to set busy_timeout")?;
+            .context("failed to set busy_timeout on Cursor db")?;
 
-        let mut convs = Vec::new();
-        let mut seen_ids = HashSet::new();
+        conn.read_transaction(|conn| {
+            let tables: Vec<String> = conn
+                .query_map_collect(
+                    "SELECT name FROM sqlite_master WHERE type='table'",
+                    &[],
+                    |row| row.get_typed(0),
+                )
+                .context("failed to inspect Cursor SQLite schema")?;
+            let mut seen_ids = HashSet::new();
 
-        // Try cursorDiskKV table for composerData entries
-        let composer_prefix = "composerData:";
-        let composer_limit = Self::prefix_upper_bound(composer_prefix);
-        // Surface query errors at warn level: a corrupted page or missing
-        // table must not be indistinguishable from a legitimately empty DB.
-        match conn.query_map_collect(
-            // Filter out NULL-value rows: Cursor inserts internal markers with no
-            // chat payload, and `row.get_typed(1)?` on NULL aborts the whole
-            // query_map_collect — silently turning every row into zero conversations.
-            "SELECT key, value FROM cursorDiskKV WHERE key >= ? AND key < ? AND value IS NOT NULL",
-            params![composer_prefix, composer_limit.as_str()],
-            |row| {
-                let key: String = row.get_typed(0)?;
-                let value: String = row.get_typed(1)?;
-                Ok((key, value))
-            },
-        ) {
-            Ok(rows) => {
-                for (key, value) in rows {
-                    if let Some(conv) = Self::parse_composer_data(
-                        &key,
-                        &value,
-                        db_path,
-                        since_ts,
-                        &mut seen_ids,
-                        Some(&conn),
+            // Either table may be absent in a supported Cursor version. An
+            // existing but unreadable table must report a real failure.
+            if tables.iter().any(|table| table.eq_ignore_ascii_case("cursorDiskKV")) {
+                let prefix = "composerData:";
+                let limit = Self::prefix_upper_bound(prefix);
+                let keys: Vec<String> = conn.query_map_collect(
+                    "SELECT key FROM cursorDiskKV WHERE key >= ? AND key < ? AND value IS NOT NULL ORDER BY key",
+                    params![prefix, limit.as_str()],
+                    |row| row.get_typed(0),
+                ).context("failed to enumerate Cursor composers")?;
+                for key in keys {
+                    let Some(id) = key.strip_prefix(prefix) else {
+                        continue;
+                    };
+                    if path_is_excluded(&db_path.join(urlencoding::encode(id).as_ref()), excluded) {
+                        continue;
+                    }
+                    if let Some(tick) = progress_tick {
+                        tick();
+                    }
+                    let value: String = conn.query_row_map(
+                        "SELECT value FROM cursorDiskKV WHERE key = ?",
+                        params![key.as_str()],
+                        |row| row.get_typed(0),
+                    ).with_context(|| format!("failed to read Cursor composer {id}"))?;
+                    if let Some(conversation) = Self::read_composer_data(
+                        &key, &value, db_path, since_ts, &mut seen_ids, Some(conn),
+                    )? {
+                        on_conversation(conversation)?;
+                    }
+                }
+            }
+
+            if tables.iter().any(|table| table.eq_ignore_ascii_case("ItemTable")) {
+                let keys: Vec<String> = conn.query_map_collect(
+                    "SELECT key FROM ItemTable WHERE (key LIKE '%aichat%chatdata%' OR key LIKE '%composer%') AND value IS NOT NULL ORDER BY key",
+                    &[],
+                    |row| row.get_typed(0),
+                ).context("failed to enumerate legacy Cursor chats")?;
+                for key in keys {
+                    let id = format!("aichat-{key}");
+                    if path_is_excluded(&db_path.join(urlencoding::encode(&id).as_ref()), excluded) {
+                        continue;
+                    }
+                    if let Some(tick) = progress_tick {
+                        tick();
+                    }
+                    let value: String = conn.query_row_map(
+                        "SELECT value FROM ItemTable WHERE key = ?",
+                        params![key.as_str()],
+                        |row| row.get_typed(0),
+                    ).with_context(|| format!("failed to read legacy Cursor chat {key}"))?;
+                    if let Some(conversation) = Self::parse_aichat_data(
+                        &key, &value, db_path, since_ts, &mut seen_ids,
                     ) {
-                        convs.push(conv);
+                        on_conversation(conversation)?;
                     }
                 }
             }
-            Err(e) => {
-                tracing::warn!(db = %db_path.display(), error = %e, "cursor: composerData query failed; conversations from this store may be missing");
-            }
-        }
-
-        // Also try ItemTable for legacy aichat data
-        match conn.query_map_collect(
-            "SELECT key, value FROM ItemTable WHERE (key LIKE '%aichat%chatdata%' OR key LIKE '%composer%') AND value IS NOT NULL",
-            params![],
-            |row| {
-                let key: String = row.get_typed(0)?;
-                let value: String = row.get_typed(1)?;
-                Ok((key, value))
-            },
-        ) {
-            Ok(rows) => {
-                for (key, value) in rows {
-                    if let Some(conv) =
-                        Self::parse_aichat_data(&key, &value, db_path, since_ts, &mut seen_ids)
-                    {
-                        convs.push(conv);
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!(db = %db_path.display(), error = %e, "cursor: ItemTable query failed; legacy conversations from this store may be missing");
-            }
-        }
-
-        Ok(convs)
+            Ok(())
+        })
     }
 
     /// Parse composerData JSON into a conversation.
@@ -580,6 +689,7 @@ impl CursorConnector {
     /// - v0.3x (tabs): `tabs` → `bubbles` structure
     /// - v0.2x (conversationMap): `conversationMap` → `bubbles` structure
     /// - Simple: `text`/`richText` fields only
+    #[cfg(test)]
     fn parse_composer_data(
         key: &str,
         value: &str,
@@ -588,8 +698,50 @@ impl CursorConnector {
         seen_ids: &mut HashSet<String>,
         conn: Option<&Connection>,
     ) -> Option<NormalizedConversation> {
-        let val: Value = serde_json::from_str(value).ok()?;
+        Self::read_composer_data(key, value, db_path, since_ts, seen_ids, conn)
+            .ok()
+            .flatten()
+    }
 
+    fn read_composer_data(
+        key: &str,
+        value: &str,
+        db_path: &Path,
+        since_ts: Option<i64>,
+        seen_ids: &mut HashSet<String>,
+        conn: Option<&Connection>,
+    ) -> Result<Option<NormalizedConversation>> {
+        let Ok(val) = serde_json::from_str::<Value>(value) else {
+            return Ok(None);
+        };
+        let bubbles = if val
+            .get("fullConversationHeadersOnly")
+            .is_some_and(Value::is_array)
+            && let Some(conn) = conn
+            && let Some(id) = key.strip_prefix("composerData:")
+        {
+            Some(Self::fetch_bubble_data_for_composer(conn, id)?)
+        } else {
+            None
+        };
+        Ok(Self::parse_composer_value(
+            key,
+            &val,
+            db_path,
+            since_ts,
+            seen_ids,
+            bubbles.as_ref(),
+        ))
+    }
+
+    fn parse_composer_value(
+        key: &str,
+        val: &Value,
+        db_path: &Path,
+        since_ts: Option<i64>,
+        seen_ids: &mut HashSet<String>,
+        bubbles: Option<&BubbleDataMap>,
+    ) -> Option<NormalizedConversation> {
         // Extract composer ID from key (composerData:{uuid})
         let composer_id = key.strip_prefix("composerData:")?.to_string();
 
@@ -610,16 +762,12 @@ impl CursorConnector {
         // This format stores only bubble IDs in composerData, with actual content
         // in separate bubbleId:{composerId}:{bubbleId} keys
         // Note: requires a database connection to fetch bubble content
-        if let (Some(headers), Some(conn)) = (
+        if let (Some(headers), Some(bubble_map)) = (
             val.get("fullConversationHeadersOnly")
                 .and_then(|v| v.as_array()),
-            conn,
+            bubbles,
         ) {
-            // Lazy-load bubble data for this composer
-            let bubble_map = Self::fetch_bubble_data_for_composer(conn, &composer_id);
-
-            // Extract workspace from bubbles
-            workspace = Self::extract_workspace_from_bubbles(&bubble_map);
+            workspace = Self::extract_workspace_from_bubbles(bubble_map);
 
             // Parse each header reference
             for header in headers {
@@ -1093,12 +1241,13 @@ impl CursorConnector {
     /// Cursor base scopes the whole scan to that base (so fixture/mirror
     /// scans stay hermetic); otherwise default detection uses
     /// `~/.cursor/projects`, with `CASS_CURSOR_PROJECTS_ROOT` still taking
-    /// precedence for CI; explicit scan roots (e.g. remote mirrors) are
-    /// walked as-is.
+    /// precedence for CI. Marked remote roots resolve only their copied
+    /// `.cursor/projects` scope; other explicit roots retain structural discovery.
     fn agent_scan_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let mut roots: Vec<ScanRoot> = if ctx.use_default_detection() {
-            if Self::looks_like_base(&ctx.data_dir)
-                && env_path_nonempty("CASS_CURSOR_PROJECTS_ROOT").is_none()
+            if Self::selected_database(&ctx.data_dir).is_some()
+                || (Self::looks_like_base(&ctx.data_dir)
+                    && env_path_nonempty("CASS_CURSOR_PROJECTS_ROOT").is_none())
             {
                 vec![ScanRoot::local(ctx.data_dir.clone())]
             } else {
@@ -1108,7 +1257,17 @@ impl CursorConnector {
                     .collect()
             }
         } else {
-            ctx.scan_roots.clone()
+            ctx.scan_roots
+                .iter()
+                .filter_map(|root| {
+                    if root.origin.is_remote() && root.mirrored_source_path.is_some() {
+                        root.mirrored_store(&[".cursor", "projects"])
+                            .map(|projects| root.with_path(projects))
+                    } else {
+                        Some(root.clone())
+                    }
+                })
+                .collect()
         };
         roots.sort_by(|a, b| a.path.cmp(&b.path));
         roots.dedup_by(|a, b| a.path == b.path);
@@ -1537,70 +1696,59 @@ impl CursorConnector {
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
-        // The same composer id can be mirrored across DBs (globalStorage vs
-        // workspaceStorage, explicit overlapping roots, backups). extract_from_db
-        // only dedupes within one store, so span a session-id set across ALL
-        // stores here — first occurrence wins (candidate order is
-        // explicit/data_dir before defaults). Conversations with no
-        // external_id pass through: dropping them would trade a duplicate bug
-        // for a loss bug. Mirrors the opencode connector's spanning dedupe.
-        let mut seen_db_session_ids: HashSet<String> = HashSet::new();
+        let mut seen_db_session_ids = HashSet::new();
+        let mut first_error = None;
+        let mut failures = 0usize;
 
-        // Composer (`state.vscdb` -> `composerData:*`) — unchanged behavior.
-        let roots = Self::source_roots(ctx);
-
-        for root in roots {
-            if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
-                continue;
+        for source in Self::database_sources(ctx, &excluded_paths) {
+            let db = &source.database.source_path;
+            ctx.tick();
+            let mut callback_failed = false;
+            let result = Self::stream_from_db(
+                db,
+                // Database/WAL freshness selected this store. Provider
+                // activity timestamps cannot detect edits to old history.
+                None,
+                &excluded_paths,
+                ctx.progress_tick.as_deref(),
+                &mut |mut conversation| {
+                    if conversation.external_id.as_ref().is_some_and(|id| {
+                        !seen_db_session_ids
+                            .insert((source.root.origin.source_id.clone(), id.clone()))
+                    }) {
+                        return Ok(());
+                    }
+                    conversation.metadata["origin"] = serde_json::to_value(&source.root.origin)?;
+                    source.root.apply_workspace_rewrite(&mut conversation);
+                    let result = on_conversation(conversation);
+                    callback_failed = result.is_err();
+                    result
+                },
+            );
+            if callback_failed {
+                return result;
             }
-
-            let db_files = Self::find_db_files(&root.path);
-
-            for db_path in db_files {
-                if path_is_excluded(&db_path, &excluded_paths) {
-                    continue;
-                }
-                // Skip files not modified since last scan
-                if !file_modified_since(&db_path, ctx.since_ts) {
-                    continue;
-                }
-                ctx.tick();
-
-                match Self::extract_from_db(&db_path, ctx.since_ts) {
-                    Ok(convs) => {
-                        let mut kept = 0;
-                        for mut conv in convs {
-                            match conv.external_id.as_ref() {
-                                Some(id) if !seen_db_session_ids.insert(id.clone()) => {
-                                    continue;
-                                }
-                                _ => {}
-                            }
-                            root.apply_workspace_rewrite(&mut conv);
-                            kept += 1;
-                            on_conversation(conv)?;
-                        }
-                        tracing::debug!(
-                            path = %db_path.display(),
-                            count = kept,
-                            "cursor extracted conversations"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            path = %db_path.display(),
-                            error = %e,
-                            "cursor failed to extract from db"
-                        );
-                    }
+            if let Err(error) = result {
+                failures += 1;
+                tracing::warn!(
+                    path = %db.display(),
+                    error = %format_args!("{error:#}"),
+                    "cursor: failed to read selected SQLite store"
+                );
+                if first_error.is_none() {
+                    first_error = Some(
+                        error.context(format!("failed to read Cursor store {}", db.display())),
+                    );
                 }
             }
         }
 
-        // Cursor Agent transcripts (gh #306) — additive second source.
         Self::scan_agent_transcripts_with_callback(ctx, &excluded_paths, on_conversation)?;
-
-        Ok(())
+        first_error.map_or(Ok(()), |error| {
+            Err(error.context(format!(
+                "cursor: failed to read {failures} selected SQLite store(s)"
+            )))
+        })
     }
 }
 
@@ -1654,6 +1802,39 @@ mod tests {
         conn.execute("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT)")
             .unwrap();
         conn
+    }
+
+    #[test]
+    fn virtual_source_exclusions_apply_before_loading_payloads() {
+        let temp = TempDir::new().unwrap();
+        let db = temp.path().join("state.vscdb");
+        let writer = create_test_db(&db);
+        writer
+            .execute_compat(
+                "INSERT INTO cursorDiskKV VALUES ('composerData:allowed', ?1)",
+                params![json!({"text":"allowed conversation"}).to_string()],
+            )
+            .unwrap();
+        writer
+            .execute("INSERT INTO cursorDiskKV VALUES ('composerData:excluded', X'FF')")
+            .unwrap();
+        writer
+            .execute("INSERT INTO ItemTable VALUES ('composer.excluded', X'FF')")
+            .unwrap();
+        let mut delivered = Vec::new();
+        CursorConnector::stream_from_db(
+            &db,
+            None,
+            &[db.join("excluded"), db.join("aichat-composer.excluded")],
+            None,
+            &mut |conversation| {
+                delivered.push(conversation);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].external_id.as_deref(), Some("allowed"));
     }
 
     #[test]

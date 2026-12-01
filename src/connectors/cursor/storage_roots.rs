@@ -80,7 +80,7 @@ pub(super) fn mirrored_db_files(root: &ScanRoot) -> Option<Vec<PathBuf>> {
 /// Only admit existing regular files reached without links below the transport
 /// boundary. Checking the canonical endpoint alone would accept internal aliases
 /// and could let an alias broaden a single-workspace request to other stores.
-fn regular_mirror_file(container: &Path, file: &Path) -> bool {
+pub(super) fn regular_mirror_file(container: &Path, file: &Path) -> bool {
     if container
         .components()
         .any(|part| matches!(part, Component::ParentDir))

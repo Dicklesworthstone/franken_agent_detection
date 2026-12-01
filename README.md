@@ -328,6 +328,16 @@ before opening the store. Devin's standalone `extract_from_sqlite(db, since_ts)`
 helper retains its existing session-time filter for compatibility; the connector
 scan APIs use commit freshness. Shelley continues to reject remote SQLite copies.
 
+Cursor likewise selects `state.vscdb` histories using database/WAL freshness
+and reconstructs complete Composer and legacy chat conversations inside one
+read transaction. It emits one conversation before loading the next payload,
+and returns actual database or bubble-query failures after healthy stores have
+streamed. Exact DB/WAL events, including removed WALs and copied-file events,
+retain scope and workspace rewrites. Database/WAL/SHM exclusions cover the
+whole source, and marked SQLite mirrors do not scan unrelated Agent transcripts.
+Composer IDs deduplicate within `origin.source_id`, so equal IDs from different
+hosts remain independent. SQLite conversation metadata includes its origin.
+
 All 30 store-based
 connectors resolve remote mirror containers via `ScanRoot::mirrored_store`
 (the remaining 4 project/explicit-root connectors — `aider`, `chatgpt`,
