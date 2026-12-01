@@ -297,7 +297,7 @@ source hooks or parsing. All 34 connectors support streaming callback scans
 reconstruction sources expose per-source lifecycle boundary hooks (`supports_source_boundaries() == true` via
 `scan_with_source_boundaries()`). The cross-source connectors `cline`, `copilot`,
 `cursor`, `opencode`, and `qwen` correlate or deduplicate across files/DBs.
-`antigravity`, `codebuff`, `crush`, `factory`, `goose`, `grok`, `hermes`,
+`antigravity`, `codebuff`, `crush`, `devin`, `factory`, `goose`, `grok`, `hermes`,
 `kimi`, `kiro`, and `openhands` also depend on metadata, WAL, or event files that can appear after indexing. These connectors report
 `supports_source_boundaries() == false` and use the streaming fallback without
 consulting incomplete resume receipts. OpenClaw also uses this fallback when
@@ -308,6 +308,17 @@ Pi and OMP likewise use the streaming fallback when `pi-sqlite` is enabled,
 because a SQLite WAL may appear after an initial database-only scan. Their
 JSONL-only builds retain source-boundary hooks. SQLite exclusions cover the
 whole database/WAL/SHM source, including excluded sidecars that do not yet exist.
+Devin selects changed histories from database/WAL freshness and reconstructs
+complete conversations in a coherent read transaction. Historical corrections
+remain visible even when session and message timestamps stay old. Callback
+scans deliver one conversation before reconstructing the next; consumer errors
+stop immediately, while source failures are returned after healthy selected
+stores have streamed. Exact database and WAL events retain their source scope
+and workspace rewrites, and database/WAL/SHM exclusions apply before opening the
+store. The standalone `DevinConnector::extract_from_sqlite(db, since_ts)` helper
+retains its existing session-time filter for compatibility; the connector scan
+APIs use commit freshness.
+
 All 30 store-based
 connectors resolve remote mirror containers via `ScanRoot::mirrored_store`
 (the remaining 4 project/explicit-root connectors — `aider`, `chatgpt`,

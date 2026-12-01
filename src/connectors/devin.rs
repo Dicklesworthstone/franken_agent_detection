@@ -50,14 +50,13 @@ use frankensqlite::compat::{OpenFlags, RowExt};
 use frankensqlite::params;
 
 #[cfg(feature = "devin")]
-use super::scan::{
-    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
-    SourceScanHooks,
-};
+use super::scan::{DiscoveredSourceFile, ScanContext, ScanRoot};
+#[cfg(feature = "devin")]
+use super::sqlite_source::{SqliteSource, database_for_wal};
 #[cfg(feature = "devin")]
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
 #[cfg(feature = "devin")]
-use super::utils::{env_path_nonempty, path_is_excluded, unwrap_skill_invocations};
+use super::utils::{dedupe_path_key, env_path_nonempty, unwrap_skill_invocations};
 #[cfg(feature = "devin")]
 use crate::types::{NormalizedInvocation, NormalizedMessage};
 
@@ -93,7 +92,7 @@ impl DevinConnector {
     /// its `cli` directory, or the `devin` data root.
     #[must_use]
     pub fn database_path_from_root(root: &std::path::Path) -> PathBuf {
-        if root.extension().is_some_and(|ext| ext == "db") {
+        if !root.is_dir() && root.extension().is_some_and(|ext| ext == "db") {
             return root.to_path_buf();
         }
         let direct = root.join("sessions.db");
@@ -143,61 +142,158 @@ impl DevinConnector {
 
 #[cfg(feature = "devin")]
 impl DevinConnector {
-    /// Database candidates for a scan, in precedence order:
-    /// a `.db` data_dir; default detection (a store under data_dir scopes the
-    /// scan, then the env override, then the default location); or, with
-    /// explicit roots, every root that resolves to a store.
-    fn database_candidates(ctx: &ScanContext) -> Vec<(ScanRoot, PathBuf)> {
-        let mut candidates: Vec<(ScanRoot, PathBuf)> = Vec::new();
-        if ctx.data_dir.extension().is_some_and(|ext| ext == "db") {
-            candidates.push((ScanRoot::local(ctx.data_dir.clone()), ctx.data_dir.clone()));
-        } else if ctx.use_default_detection() {
+    /// Exact database/WAL selections stay scoped, including deletion events.
+    fn selected_database(path: &Path) -> Option<PathBuf> {
+        if path.is_dir() {
+            return None;
+        }
+        database_for_wal(path)
+            .filter(|db| db.extension().is_some_and(|ext| ext == "db"))
+            .or_else(|| {
+                path.extension()
+                    .is_some_and(|ext| ext == "db")
+                    .then(|| path.to_path_buf())
+            })
+    }
+
+    fn root_specificity(root: &ScanRoot) -> (bool, usize) {
+        let path = std::fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
+        (
+            Self::selected_database(&root.path).is_some(),
+            path.components().count(),
+        )
+    }
+
+    fn database_sources(ctx: &ScanContext) -> Result<Vec<SqliteSource>> {
+        let excluded = excluded_scan_paths_from_env()?;
+        let mut candidates = Vec::new();
+        if ctx.use_default_detection() {
             let scoped = (!ctx.data_dir.as_os_str().is_empty())
                 .then(|| Self::database_path_from_root(&ctx.data_dir))
                 .filter(|db| db.is_file());
-            if let Some(db) = scoped {
-                candidates.push((ScanRoot::local(db.clone()), db));
+            if let Some(db) = Self::selected_database(&ctx.data_dir) {
+                candidates.push((ScanRoot::local(ctx.data_dir.clone()), db));
+            } else if let Some(db) = scoped {
+                candidates.push((ScanRoot::local(ctx.data_dir.clone()), db));
             } else if let Some(root) = env_path_nonempty(DEVIN_DATA_ROOT_ENV) {
-                let db = Self::database_path_from_root(&root);
-                candidates.push((ScanRoot::local(db.clone()), db));
+                let db = Self::selected_database(&root)
+                    .unwrap_or_else(|| Self::database_path_from_root(&root));
+                candidates.push((ScanRoot::local(root), db));
             } else if let Some(db) = Self::default_database_path() {
                 candidates.push((ScanRoot::local(db.clone()), db));
             }
         } else {
-            for scan_root in &ctx.scan_roots {
-                if let Some(mirrored) =
-                    scan_root.mirrored_store(&[".local", "share", "devin", "cli"])
-                {
-                    candidates.push((scan_root.clone(), mirrored.join("sessions.db")));
+            // Explicit sources never import the host's unrelated data_dir.
+            for root in &ctx.scan_roots {
+                if root.mirrored_source_path.is_some() {
+                    if let Some(db) = root
+                        .mirrored_file()
+                        .and_then(|path| Self::selected_database(&path))
+                    {
+                        candidates.push((root.clone(), db));
+                    }
+                    for store in [
+                        &[".local", "share", "devin", "cli"][..],
+                        &["devin", "cli"][..],
+                    ] {
+                        if let Some(mirrored) = root.mirrored_store(store) {
+                            candidates.push((root.clone(), mirrored.join("sessions.db")));
+                        }
+                    }
+                    continue;
                 }
-                let db = Self::database_path_from_root(&scan_root.path);
-                candidates.push((scan_root.clone(), db));
+                let db = Self::selected_database(&root.path)
+                    .unwrap_or_else(|| Self::database_path_from_root(&root.path));
+                candidates.push((root.clone(), db));
             }
         }
-        let mut seen = HashSet::new();
-        candidates.retain(|(_, db)| db.is_file() && seen.insert(db.clone()));
-        candidates
+
+        // Deduplicate physical databases before freshness filtering. A more
+        // specific selected root supplies its provenance and rewrite rules.
+        let mut positions: HashMap<PathBuf, usize> = HashMap::new();
+        let mut sources: Vec<SqliteSource> = Vec::new();
+        for (root, db) in candidates {
+            let Some(source) = SqliteSource::new("devin", root, db, &excluded) else {
+                continue;
+            };
+            let key = std::fs::canonicalize(&source.database.source_path)
+                .unwrap_or_else(|_| dedupe_path_key(&source.database.source_path));
+            if let Some(&index) = positions.get(&key) {
+                if Self::root_specificity(&source.root)
+                    > Self::root_specificity(&sources[index].root)
+                {
+                    sources[index] = source;
+                }
+            } else {
+                positions.insert(key, sources.len());
+                sources.push(source);
+            }
+        }
+        sources.retain(|source| source.modified_since(ctx));
+        Ok(sources)
     }
 
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
-        let excluded_paths = excluded_scan_paths_from_env()?;
-        Ok(Self::database_candidates(ctx)
-            .into_iter()
-            .filter(|(root, db)| {
-                !path_is_excluded(&root.path, &excluded_paths)
-                    && !path_is_excluded(db, &excluded_paths)
-            })
-            .map(|(root, db)| {
-                DiscoveredSourceFile::new(
-                    "devin",
-                    &root,
-                    db,
-                    DiscoveredSourceRole::SqliteDatabase,
-                    true,
-                )
-                .with_fs_metadata()
-            })
+        Ok(Self::database_sources(ctx)?
+            .iter()
+            .flat_map(|source| source.files().cloned())
             .collect())
+    }
+
+    /// Readable foreign schemas are skips, but I/O and corruption errors must
+    /// reach the caller. The optional hidden column remains backwards compatible.
+    fn supports_schema(conn: &Connection) -> Result<bool> {
+        const TABLES: &[(&str, &str, &[&str])] = &[
+            (
+                "sessions",
+                "PRAGMA table_info(sessions)",
+                &[
+                    "id",
+                    "title",
+                    "working_directory",
+                    "model",
+                    "agent_mode",
+                    "created_at",
+                    "last_activity_at",
+                    "main_chain_id",
+                ],
+            ),
+            (
+                "message_nodes",
+                "PRAGMA table_info(message_nodes)",
+                &[
+                    "node_id",
+                    "session_id",
+                    "parent_node_id",
+                    "chat_message",
+                    "created_at",
+                ],
+            ),
+        ];
+        let tables: Vec<(String, String)> = conn
+            .query_map_collect("SELECT name, type FROM sqlite_master", &[], |row| {
+                Ok((row.get_typed(0)?, row.get_typed(1)?))
+            })
+            .context("failed to inspect Devin SQLite schema")?;
+        for &(table, pragma, required) in TABLES {
+            if !tables
+                .iter()
+                .any(|(name, kind)| name.eq_ignore_ascii_case(table) && kind == "table")
+            {
+                return Ok(false);
+            }
+            let columns: Vec<String> = conn
+                .query_map_collect(pragma, &[], |row| row.get_typed(1))
+                .with_context(|| format!("failed to inspect Devin {table} columns"))?;
+            if !required.iter().all(|name| {
+                columns
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case(name))
+            }) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Read every visible session's main chain from one store.
@@ -209,6 +305,22 @@ impl DevinConnector {
         db_path: &Path,
         since_ts: Option<i64>,
     ) -> Result<Vec<NormalizedConversation>> {
+        let mut conversations = Vec::new();
+        Self::stream_sqlite(db_path, since_ts, &mut |conversation| {
+            conversations.push(conversation);
+            Ok(())
+        })?;
+        Ok(conversations)
+    }
+
+    /// Keep one database snapshot while emitting each complete session before
+    /// loading the next one's messages. This bounds normalized data by one
+    /// session and lets callback cancellation stop subsequent reconstruction.
+    fn stream_sqlite(
+        db_path: &Path,
+        since_ts: Option<i64>,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
         let conn = open_with_flags(
             db_path.to_string_lossy().as_ref(),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -217,84 +329,88 @@ impl DevinConnector {
         conn.execute("PRAGMA busy_timeout = 5000;")
             .context("failed to set busy_timeout on Devin db")?;
 
-        let sessions = Self::load_sessions(&conn)?;
-        let mut conversations = Vec::with_capacity(sessions.len());
-        let mut seen_ids = HashSet::new();
-        for session in sessions {
-            if session.id.is_empty() || !seen_ids.insert(session.id.clone()) {
-                continue;
+        conn.read_transaction(|conn| {
+            if !Self::supports_schema(conn)? {
+                return Ok(());
             }
-            let started_at = epoch_seconds_to_ms(session.created_at);
-            let ended_at = epoch_seconds_to_ms(session.last_activity_at);
-            if let Some(since) = since_ts
-                && ended_at.or(started_at).unwrap_or(0) < since
-            {
-                continue;
-            }
-            let Some(main_chain_id) = session.main_chain_id else {
-                continue;
-            };
-            let chain = Self::load_main_chain(&conn, &session.id, main_chain_id)?;
-            let mut messages = Vec::new();
-            for node in &chain.nodes {
-                if let Some(message) = message_from_chat_message(
-                    &node.chat_message,
-                    epoch_seconds_to_ms(node.created_at),
-                    session.model.as_deref(),
-                ) {
-                    messages.push(message);
+            let sessions = Self::load_sessions(conn)?;
+            let mut seen_ids = HashSet::new();
+            for session in sessions {
+                if session.id.is_empty() || !seen_ids.insert(session.id.clone()) {
+                    continue;
                 }
-            }
-            if messages.is_empty() {
-                continue;
-            }
-            for (idx, message) in messages.iter_mut().enumerate() {
-                message.idx = i64::try_from(idx).unwrap_or(i64::MAX);
-            }
+                let started_at = epoch_seconds_to_ms(session.created_at);
+                let ended_at = epoch_seconds_to_ms(session.last_activity_at);
+                if let Some(since) = since_ts
+                    && ended_at.or(started_at).unwrap_or(0) < since
+                {
+                    continue;
+                }
+                let Some(main_chain_id) = session.main_chain_id else {
+                    continue;
+                };
+                let chain = Self::load_main_chain(conn, &session.id, main_chain_id)?;
+                let mut messages = Vec::new();
+                for node in &chain.nodes {
+                    if let Some(message) = message_from_chat_message(
+                        &node.chat_message,
+                        epoch_seconds_to_ms(node.created_at),
+                        session.model.as_deref(),
+                    ) {
+                        messages.push(message);
+                    }
+                }
+                if messages.is_empty() {
+                    continue;
+                }
+                for (idx, message) in messages.iter_mut().enumerate() {
+                    message.idx = i64::try_from(idx).unwrap_or(i64::MAX);
+                }
 
-            let title = session
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    messages
-                        .iter()
-                        .find(|message| message.role == "user")
-                        .and_then(|message| message.content.lines().next())
-                        .map(|line| line.chars().take(100).collect())
-                });
-            let workspace = session
-                .working_directory
-                .as_deref()
-                .map(str::trim)
-                .filter(|dir| !dir.is_empty())
-                .map(PathBuf::from);
-            let message_started_at = messages.iter().filter_map(|m| m.created_at).min();
-            let message_ended_at = messages.iter().filter_map(|m| m.created_at).max();
+                let title = session
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        messages
+                            .iter()
+                            .find(|message| message.role == "user")
+                            .and_then(|message| message.content.lines().next())
+                            .map(|line| line.chars().take(100).collect())
+                    });
+                let workspace = session
+                    .working_directory
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|dir| !dir.is_empty())
+                    .map(PathBuf::from);
+                let message_started_at = messages.iter().filter_map(|m| m.created_at).min();
+                let message_ended_at = messages.iter().filter_map(|m| m.created_at).max();
 
-            conversations.push(NormalizedConversation {
-                agent_slug: "devin".into(),
-                external_id: Some(session.id.clone()),
-                title,
-                workspace,
-                source_path: db_path.join(urlencoding::encode(&session.id).as_ref()),
-                started_at: started_at.or(message_started_at),
-                ended_at: ended_at.or(message_ended_at),
-                metadata: serde_json::json!({
-                    "session_id": session.id,
-                    "model": session.model,
-                    "agent_mode": session.agent_mode,
-                    "main_chain_id": main_chain_id,
-                    "main_chain_nodes": chain.nodes.len(),
-                    "off_chain_nodes": chain.off_chain_nodes,
-                    "source": "sqlite",
-                }),
-                messages,
-            });
-        }
-        Ok(conversations)
+                on_conversation(NormalizedConversation {
+                    agent_slug: "devin".into(),
+                    external_id: Some(session.id.clone()),
+                    title,
+                    workspace,
+                    source_path: db_path.join(urlencoding::encode(&session.id).as_ref()),
+                    started_at: started_at.or(message_started_at),
+                    ended_at: ended_at.or(message_ended_at),
+                    metadata: serde_json::json!({
+                        "session_id": session.id,
+                        "model": session.model,
+                        "agent_mode": session.agent_mode,
+                        "main_chain_id": main_chain_id,
+                        "main_chain_nodes": chain.nodes.len(),
+                        "off_chain_nodes": chain.off_chain_nodes,
+                        "source": "sqlite",
+                    }),
+                    messages,
+                })?;
+            }
+            Ok(())
+        })
     }
 
     fn load_sessions(conn: &Connection) -> Result<Vec<DevinSession>> {
@@ -316,14 +432,14 @@ impl DevinConnector {
         // never appear in `devin list`. Older stores may predate the column,
         // so fall back to an unfiltered read rather than failing the scan.
         match conn.query_map_collect(
-            &format!("SELECT {COLUMNS} FROM sessions WHERE COALESCE(hidden, 0) = 0"),
+            &format!("SELECT {COLUMNS} FROM sessions WHERE COALESCE(hidden, 0) = 0 ORDER BY id"),
             params![],
             map_row,
         ) {
             Ok(rows) => Ok(rows),
             Err(filtered_err) => conn
                 .query_map_collect(
-                    &format!("SELECT {COLUMNS} FROM sessions"),
+                    &format!("SELECT {COLUMNS} FROM sessions ORDER BY id"),
                     params![],
                     map_row,
                 )
@@ -632,62 +748,50 @@ impl Connector for DevinConnector {
         cfg!(feature = "devin")
     }
 
-    fn supports_source_boundaries(&self) -> bool {
-        cfg!(feature = "devin")
-    }
-
     #[cfg(feature = "devin")]
     fn scan_with_callback(
         &self,
-        ctx: &super::scan::ScanContext,
-        on_conversation: &mut dyn FnMut(NormalizedConversation) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        self.scan_with_source_boundaries(ctx, &mut SourceScanHooks::default(), on_conversation)
-    }
-
-    #[cfg(feature = "devin")]
-    fn scan_with_source_boundaries(
-        &self,
-        ctx: &super::scan::ScanContext,
-        hooks: &mut SourceScanHooks<'_>,
-        on_conversation: &mut dyn FnMut(NormalizedConversation) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        let sources = Self::discover_sources(ctx)?;
-        for source in sources {
-            if !hooks.should_scan(&source) {
-                continue;
-            }
+        ctx: &ScanContext,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
+        // A WAL can first appear after a database-only scan. Current source
+        // receipts cannot certify that absence, so retain the conservative
+        // boundary fallback and use the database/WAL commit freshness instead.
+        let mut first_read_error = None;
+        let mut read_failure_count = 0usize;
+        for source in Self::database_sources(ctx)? {
             ctx.tick();
-            match Self::extract_from_sqlite(&source.source_path, ctx.since_ts) {
-                Ok(found) => {
-                    tracing::debug!(
-                        "devin sqlite: found {} sessions in {}",
-                        found.len(),
-                        source.source_path.display()
-                    );
-                    let mut conversations_emitted = 0usize;
-                    for mut conv in found {
-                        ctx.apply_workspace_rewrite_for_path(&source.scan_root, &mut conv);
-                        on_conversation(conv)?;
-                        conversations_emitted += 1;
-                    }
-                    if conversations_emitted > 0 && !source.fs_metadata_changed() {
-                        hooks.complete(&SourceCompletion {
-                            source,
-                            required_sidecars: Vec::new(),
-                            conversations_emitted,
-                        })?;
-                    }
+            let mut callback_failed = false;
+            let result =
+                Self::stream_sqlite(&source.database.source_path, None, &mut |mut conv| {
+                    conv.metadata["origin"] = serde_json::to_value(&source.root.origin)?;
+                    source.root.apply_workspace_rewrite(&mut conv);
+                    let result = on_conversation(conv);
+                    callback_failed = result.is_err();
+                    result
+                });
+            if let Err(error) = result {
+                if callback_failed {
+                    return Err(error);
                 }
-                Err(err) => {
-                    tracing::debug!(
-                        "devin sqlite: failed to read {}: {err:#}",
-                        source.source_path.display()
-                    );
+                read_failure_count += 1;
+                tracing::debug!(
+                    "devin sqlite: failed to read {}: {error:#}",
+                    source.database.source_path.display()
+                );
+                if first_read_error.is_none() {
+                    first_read_error = Some(error.context(format!(
+                        "failed to read Devin SQLite store: {}",
+                        source.database.source_path.display()
+                    )));
                 }
             }
         }
-        Ok(())
+        first_read_error.map_or(Ok(()), |error| {
+            Err(error.context(format!(
+                "devin: failed to read {read_failure_count} selected SQLite store(s)"
+            )))
+        })
     }
 
     #[cfg(feature = "devin")]
@@ -727,6 +831,7 @@ impl Connector for DevinConnector {
 
 #[cfg(all(test, feature = "devin"))]
 mod tests {
+    use super::super::scan::DiscoveredSourceRole;
     use super::*;
     use serde_json::json;
     use tempfile::TempDir;
@@ -1137,7 +1242,7 @@ mod tests {
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].source_path, db_path);
         assert_eq!(sources[0].role, DiscoveredSourceRole::SqliteDatabase);
-        assert_eq!(sources[0].scan_root, devin_root);
+        assert_eq!(sources[0].scan_root, db_path);
 
         // Default detection with a store under data_dir scopes the scan to it.
         let scoped = ScanContext::local_default(devin_root.clone(), None);

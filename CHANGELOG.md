@@ -89,6 +89,13 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Devin: ingest changed SQLite histories without losing old-session edits.**
+  Select database/WAL changes together, discover and exclude the complete source,
+  and stream full conversations from one read transaction. Exact file events and
+  overlapping path aliases retain scope and the narrowest provenance. Defer source
+  failures until healthy delivery, propagate callback cancellation immediately,
+  and replace database-only resume receipts with the conservative streaming fallback.
+
 - **Goose: keep native and migrated histories current and isolated.** Read
   complete changed sessions from a coherent database/WAL snapshot and stream
   them individually. Retain native ownership during incremental reconciliation

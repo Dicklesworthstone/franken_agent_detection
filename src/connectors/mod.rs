@@ -50,6 +50,7 @@ pub mod scan;
 #[cfg(feature = "shelley")]
 pub mod shelley;
 #[cfg(any(
+    feature = "devin",
     feature = "openclaw-sqlite",
     feature = "hermes",
     feature = "crush",
