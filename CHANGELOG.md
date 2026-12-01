@@ -89,10 +89,19 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **OpenCode: replay native corrections and preserve migration ownership.**
+  Use database/WAL freshness to reconstruct complete 1.x and 2.x histories.
+  Inventory native session IDs even when the store is unchanged or a session
+  has no messages, preventing stale native and legacy copies from replacing it.
+  Namespace ownership by source, retain selected provenance and rewrites, and
+  stream one conversation at a time from a coherent transaction. Stop on
+  consumer cancellation, deliver healthy stores before returning native read
+  failures, and suppress corresponding migration leftovers after a failed read.
+
 - **Cursor: ingest committed SQLite corrections and stream coherent histories.**
   Select database/WAL changes and replay complete old conversations, including
-  archived Composer and legacy chats. Stream one conversation per read snapshot
-  step, propagate callback cancellation immediately, and report real database
+  archived Composer and legacy chats. Stream conversations from one coherent
+  snapshot, propagate callback cancellation immediately, and report real database
   or bubble-read failures after healthy stores. Preserve exact DB/WAL events,
   removed-WAL refresh evidence, whole-source exclusions and selected provenance.
   Isolate copied SQLite stores from Agent transcript siblings, retain valid

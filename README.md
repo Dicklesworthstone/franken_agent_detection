@@ -338,6 +338,17 @@ whole source, and marked SQLite mirrors do not scan unrelated Agent transcripts.
 Composer IDs deduplicate within `origin.source_id`, so equal IDs from different
 hosts remain independent. SQLite conversation metadata includes its origin.
 
+OpenCode uses database/WAL freshness to replay complete native 1.x and 2.x
+histories, including corrections whose session timestamps remain old. One read
+transaction inventories native session IDs and streams one conversation before
+loading the next. Unchanged stores still establish native ownership without
+decoding message payloads, and empty native sessions suppress stale migrated
+copies. Ownership follows `origin.source_id` across native databases and legacy
+JSON, keeping separate sources independent. Selected provenance and workspace
+rewrites agree with that ownership. Consumer cancellation stops immediately;
+native read failures are reported after healthy sources stream, without making
+the failed store's adjacent migration leftovers authoritative.
+
 All 30 store-based
 connectors resolve remote mirror containers via `ScanRoot::mirrored_store`
 (the remaining 4 project/explicit-root connectors — `aider`, `chatgpt`,

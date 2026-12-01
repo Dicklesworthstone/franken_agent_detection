@@ -35,7 +35,7 @@ use anyhow::{Context, Result};
 use frankensqlite::compat::{OpenFlags, ParamValue, RowExt};
 use frankensqlite::{Row, SqliteValue, params};
 
-use super::sqlite_source::{SqliteSource, database_for_wal};
+use super::sqlite_source::{SqliteSource, database_for_wal, sidecar_path};
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
 use super::utils::read_capped;
 
@@ -74,6 +74,16 @@ use crate::types::{
 };
 
 pub struct OpenCodeConnector;
+
+struct SqliteReadOptions<'a> {
+    emit: bool,
+    // Direct extraction tests retain their activity-time query semantics.
+    // Connector scans use database/WAL freshness and always pass None.
+    since_ts: Option<i64>,
+    progress_tick: Option<&'a (dyn Fn() + Send + Sync)>,
+    excluded_paths: &'a [PathBuf],
+    previously_owned_ids: Option<&'a HashSet<String>>,
+}
 
 impl Default for OpenCodeConnector {
     fn default() -> Self {
@@ -219,7 +229,7 @@ impl OpenCodeConnector {
         let is_roaming = Self::is_appdata_roaming(base);
         let is_opencode = file_name.is_some_and(|n| n == "opencode");
 
-        if base.extension().is_some_and(|ext| ext == "db") {
+        if !base.is_dir() && base.extension().is_some_and(|ext| ext == "db") {
             out.push(base.to_path_buf());
         } else {
             out.push(base.join("opencode.db"));
@@ -274,11 +284,11 @@ impl OpenCodeConnector {
     /// A watcher may report a WAL after a checkpoint has removed it.
     fn only_wal_events(ctx: &ScanContext) -> bool {
         if ctx.use_default_detection() {
-            database_for_wal(&ctx.data_dir).is_some()
+            !ctx.data_dir.is_dir() && database_for_wal(&ctx.data_dir).is_some()
         } else {
             ctx.scan_roots
                 .iter()
-                .all(|root| database_for_wal(&root.path).is_some())
+                .all(|root| !root.path.is_dir() && database_for_wal(&root.path).is_some())
         }
     }
 
@@ -319,10 +329,32 @@ impl OpenCodeConnector {
         roots
     }
 
+    /// Explicit selections own provenance before data_dir/default fallbacks;
+    /// exact events and narrower roots win when physical sources overlap.
+    fn root_priority(root: &ScanRoot, priority: u8) -> (u8, bool, usize) {
+        let exact = (!root.path.is_dir()
+            && (root
+                .path
+                .extension()
+                .is_some_and(|extension| extension == "db")
+                || database_for_wal(&root.path).is_some()))
+            || root.mirrored_source_path.as_deref().is_some_and(|source| {
+                matches!(
+                    source.rsplit(['/', '\\']).next(),
+                    Some("opencode.db" | "opencode.db-wal")
+                )
+            });
+        let path = fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
+        (priority, exact, path.components().count())
+    }
+
     fn sqlite_sources(ctx: &ScanContext, excluded_paths: &[PathBuf]) -> Vec<SqliteSource> {
-        let mut candidates: Vec<ScanRoot> = Vec::new();
+        let mut candidates = Vec::<(ScanRoot, PathBuf, u8)>::new();
         let wal_events_only = Self::only_wal_events(ctx);
         let wal_database = |path: &Path| {
+            if path.is_dir() {
+                return None;
+            }
             database_for_wal(path).filter(|db| {
                 db.file_name().is_some_and(|name| name == "opencode.db")
                     || db == &ctx.data_dir
@@ -335,102 +367,195 @@ impl OpenCodeConnector {
             && !ctx.data_dir.as_os_str().is_empty()
             && !path_is_excluded(&ctx.data_dir, excluded_paths)
         {
-            if let Some(db) = wal_database(&ctx.data_dir) {
-                candidates.push(ScanRoot::local(db));
-            } else if ctx.data_dir.extension().is_some_and(|ext| ext == "db") {
-                candidates.push(ScanRoot::local(ctx.data_dir.clone()));
+            let database = if let Some(db) = wal_database(&ctx.data_dir) {
+                Some(db)
+            } else if !ctx.data_dir.is_dir()
+                && ctx
+                    .data_dir
+                    .extension()
+                    .is_some_and(|extension| extension == "db")
+            {
+                Some(ctx.data_dir.clone())
             } else if !wal_events_only {
-                candidates.push(ScanRoot::local(ctx.data_dir.join("opencode.db")));
+                Some(ctx.data_dir.join("opencode.db"))
+            } else {
+                None
+            };
+            if let Some(database) = database {
+                candidates.push((ScanRoot::local(ctx.data_dir.clone()), database, 1));
             }
         }
-        for scan_root in &ctx.scan_roots {
-            if path_is_excluded(&scan_root.path, excluded_paths) {
+        for root in &ctx.scan_roots {
+            if path_is_excluded(&root.path, excluded_paths) {
                 continue;
             }
             let exact_file =
-                fs::symlink_metadata(&scan_root.path).is_ok_and(|metadata| metadata.is_file());
-            let exact_wal = !scan_root.path.is_dir() && database_for_wal(&scan_root.path).is_some();
-            if scan_root.origin.is_remote()
-                && scan_root.mirrored_source_path.is_some()
+                fs::symlink_metadata(&root.path).is_ok_and(|metadata| metadata.is_file());
+            let exact_wal = !root.path.is_dir() && database_for_wal(&root.path).is_some();
+            if root.origin.is_remote()
+                && root.mirrored_source_path.is_some()
                 && !exact_file
                 && !exact_wal
             {
-                candidates.extend(Self::mirrored_sqlite_roots(scan_root));
+                candidates.extend(
+                    Self::mirrored_sqlite_roots(root)
+                        .into_iter()
+                        .map(|resolved| (root.clone(), resolved.path, 2)),
+                );
                 continue;
             }
-            if database_for_wal(&scan_root.path).is_some() {
-                if let Some(db) = wal_database(&scan_root.path) {
-                    candidates.push(scan_root.with_path(db));
+            if exact_wal {
+                if let Some(database) = wal_database(&root.path) {
+                    candidates.push((root.clone(), database, 2));
                 }
                 continue;
             }
             let mut paths = Vec::new();
-            Self::append_explicit_db_candidates(&mut paths, &scan_root.path);
-            candidates.extend(paths.into_iter().map(|path| scan_root.with_path(path)));
+            Self::append_explicit_db_candidates(&mut paths, &root.path);
+            candidates.extend(paths.into_iter().map(|path| (root.clone(), path, 2)));
         }
         if !wal_events_only && Self::allow_local_default_dbs(ctx) {
             candidates.extend(
                 Self::sqlite_db_candidates()
                     .into_iter()
-                    .map(ScanRoot::local),
+                    .map(|path| (ScanRoot::local(path.clone()), path, 0)),
             );
         }
 
-        let mut seen = HashSet::new();
-        candidates
-            .into_iter()
-            .filter_map(|root| {
-                let db = root.path.clone();
-                let source = SqliteSource::new("opencode", root, db.clone(), excluded_paths)?;
-                seen.insert(fs::canonicalize(&db).unwrap_or(db))
-                    .then_some(source)
-            })
-            .collect()
+        let mut sources = Vec::<(SqliteSource, u8, usize)>::new();
+        let mut positions = HashMap::<PathBuf, usize>::new();
+        for (ordinal, (root, database, priority)) in candidates.into_iter().enumerate() {
+            let Some(source) =
+                SqliteSource::new("opencode", root, database.clone(), excluded_paths)
+            else {
+                continue;
+            };
+            let key = fs::canonicalize(&database).unwrap_or(database);
+            if let Some(&index) = positions.get(&key) {
+                if Self::root_priority(&source.root, priority)
+                    > Self::root_priority(&sources[index].0.root, sources[index].1)
+                {
+                    let order = if priority == sources[index].1 {
+                        sources[index].2
+                    } else {
+                        ordinal
+                    };
+                    sources[index] = (source, priority, order);
+                }
+            } else {
+                positions.insert(key, sources.len());
+                sources.push((source, priority, ordinal));
+            }
+        }
+        // A configured source owns migrated IDs before unrelated data_dir or
+        // automatic defaults. Preserve caller order within each priority.
+        sources.sort_by_key(|(_, priority, ordinal)| (std::cmp::Reverse(*priority), *ordinal));
+        sources.into_iter().map(|(source, _, _)| source).collect()
     }
 
     fn storage_source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
-        let mut storage_roots: Vec<ScanRoot> = Vec::new();
+        let mut candidates = Vec::<(ScanRoot, PathBuf, u8)>::new();
         if ctx.use_default_detection() {
             if ctx.data_dir.exists() && looks_like_opencode_storage(&ctx.data_dir) {
-                storage_roots.push(ScanRoot::local(ctx.data_dir.clone()));
-            } else if let Some(root) = Self::storage_root() {
-                storage_roots.push(ScanRoot::local(root));
+                candidates.push((
+                    ScanRoot::local(ctx.data_dir.clone()),
+                    ctx.data_dir.clone(),
+                    1,
+                ));
+            } else if let Some(path) = Self::storage_root() {
+                candidates.push((ScanRoot::local(path.clone()), path, 0));
             }
         } else {
             if Self::allow_local_default_dbs(ctx)
                 && ctx.data_dir.exists()
                 && looks_like_opencode_storage(&ctx.data_dir)
             {
-                storage_roots.push(ScanRoot::local(ctx.data_dir.clone()));
+                candidates.push((
+                    ScanRoot::local(ctx.data_dir.clone()),
+                    ctx.data_dir.clone(),
+                    1,
+                ));
             }
-            for scan_root in &ctx.scan_roots {
-                let mut candidates = Vec::new();
-                if scan_root.origin.is_remote() && scan_root.mirrored_source_path.is_some() {
+            for root in &ctx.scan_roots {
+                let mut paths = Vec::new();
+                if root.origin.is_remote() && root.mirrored_source_path.is_some() {
                     for store in [
                         &[".local", "share", "opencode", "storage"][..],
                         &[".config", "opencode", "storage"][..],
                         &["Library", "Application Support", "opencode", "storage"][..],
                         &["AppData", "Roaming", "opencode", "storage"][..],
                     ] {
-                        if let Some(mirrored) = scan_root.mirrored_store(store) {
-                            candidates.push(mirrored);
+                        if let Some(mirrored) = root.mirrored_store(store) {
+                            paths.push(mirrored);
                         }
                     }
                 } else {
-                    candidates.push(scan_root.path.clone());
-                    Self::append_explicit_storage_candidates(&mut candidates, &scan_root.path);
+                    paths.push(root.path.clone());
+                    Self::append_explicit_storage_candidates(&mut paths, &root.path);
                 }
-                for candidate in candidates {
-                    if candidate.exists() && looks_like_opencode_storage(&candidate) {
-                        storage_roots.push(scan_root.with_path(candidate));
-                    }
-                }
+                candidates.extend(
+                    paths
+                        .into_iter()
+                        .filter(|path| path.exists() && looks_like_opencode_storage(path))
+                        .map(|path| (root.clone(), path, 2)),
+                );
             }
         }
 
-        storage_roots.sort_by(|a, b| a.path.cmp(&b.path));
-        storage_roots.dedup_by(|a, b| a.path == b.path);
-        storage_roots
+        let mut roots = Vec::<(ScanRoot, (u8, bool, usize))>::new();
+        let mut positions = HashMap::<PathBuf, usize>::new();
+        for (root, path, priority) in candidates {
+            let rank = Self::root_priority(&root, priority);
+            let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let derived = root.with_path(path);
+            if let Some(&index) = positions.get(&key) {
+                if rank > roots[index].1 {
+                    roots[index] = (derived, rank);
+                }
+            } else {
+                positions.insert(key, roots.len());
+                roots.push((derived, rank));
+            }
+        }
+        roots.sort_by(|left, right| {
+            right
+                .1
+                .0
+                .cmp(&left.1.0)
+                .then_with(|| left.0.path.cmp(&right.0.path))
+        });
+        roots.into_iter().map(|(root, _)| root).collect()
+    }
+
+    fn source_modified_since(source: &SqliteSource, ctx: &ScanContext) -> bool {
+        if source.modified_since(ctx) {
+            return true;
+        }
+        // A copied WAL event can survive in identity metadata after checkpoint
+        // removal. Resolve only that event's owned database in its transport.
+        let selected_database = fs::canonicalize(&source.database.source_path)
+            .unwrap_or_else(|_| source.database.source_path.clone());
+        ctx.scan_roots.iter().any(|root| {
+            let copied_wal = [
+                &[".local", "share", "opencode"][..],
+                &[".config", "opencode"][..],
+                &["Library", "Application Support", "opencode"][..],
+                &["AppData", "Roaming", "opencode"][..],
+            ]
+            .into_iter()
+            .any(|store| {
+                root.mirrored_source_suffix(store)
+                    .is_some_and(|suffix| suffix.as_slice() == ["opencode.db-wal"])
+            });
+            copied_wal
+                && Self::mirrored_sqlite_roots(root)
+                    .into_iter()
+                    .any(|resolved| {
+                        !sidecar_path(&resolved.path, "-wal").exists()
+                            && fs::canonicalize(&resolved.path).unwrap_or(resolved.path)
+                                == selected_database
+                    })
+        })
     }
 
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
@@ -588,129 +713,156 @@ impl OpenCodeConnector {
         }
     }
 
-    /// Extract sessions from OpenCode's SQLite database (v1.2+).
-    ///
-    /// Schema: session(id, title, directory, project_id, time_created, time_updated),
-    ///         message(id, session_id, data JSON), part(id, message_id, session_id, data JSON)
+    /// Collect the internal activity-time query used by extraction fixtures.
+    /// Production scans select complete snapshots using database/WAL freshness.
+    #[cfg(test)]
     fn extract_from_sqlite(
         db_path: &Path,
         since_ts: Option<i64>,
         progress_tick: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<Vec<NormalizedConversation>> {
+        let mut conversations = Vec::new();
+        Self::stream_from_sqlite(
+            db_path,
+            &SqliteReadOptions {
+                emit: true,
+                since_ts,
+                progress_tick,
+                excluded_paths: &[],
+                previously_owned_ids: None,
+            },
+            &mut HashSet::new(),
+            &mut |conversation| {
+                conversations.push(conversation);
+                Ok(())
+            },
+        )?;
+        Ok(conversations)
+    }
+
+    /// Inventory native ownership and stream one coherent committed snapshot.
+    /// The inventory is filled before decoding messages, so an empty or
+    /// subsequently unreadable native transcript cannot resurrect legacy JSON.
+    fn stream_from_sqlite(
+        db_path: &Path,
+        options: &SqliteReadOptions<'_>,
+        native_ids: &mut HashSet<String>,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
         let conn = open_with_flags(
             db_path.to_string_lossy().as_ref(),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .with_context(|| format!("failed to open OpenCode db: {}", db_path.display()))?;
-
         conn.execute("PRAGMA busy_timeout = 5000;")
             .with_context(|| "failed to set busy_timeout")?;
-
         conn.read_transaction(|conn| {
-            Self::read_sqlite_transcripts(conn, db_path, since_ts, progress_tick)
+            Self::stream_sqlite_transcripts(conn, db_path, options, native_ids, on_conversation)
         })
     }
 
-    fn read_sqlite_transcripts(
+    fn stream_sqlite_transcripts(
         conn: &Connection,
         db_path: &Path,
-        since_ts: Option<i64>,
-        progress_tick: Option<&(dyn Fn() + Send + Sync)>,
-    ) -> Result<Vec<NormalizedConversation>> {
+        options: &SqliteReadOptions<'_>,
+        native_ids: &mut HashSet<String>,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
         let Some(schema) = OpenCodeSchema::inspect(conn)? else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let mut sessions = Vec::new();
         // Migrated sessions can have both rows. Give 2.x metadata priority.
-        for table in schema.session_tables {
+        for table in &schema.session_tables {
             sessions.extend(Self::load_sqlite_sessions(conn, table)?);
         }
+        native_ids.extend(sessions.iter().map(|session| session.id.clone()));
+        if !options.emit {
+            // Unchanged stores still own their sessions, but need no message
+            // or part reads merely to reject stale migration leftovers.
+            return Ok(());
+        }
 
-        // #372: on an incremental scan, restrict the (expensive) message/part
-        // decode to the sessions that could possibly clear the cutoff, instead
-        // of decoding the whole DB and filtering afterwards. The predicate is
-        // exactly the one the post-decode filter below applies via `ended_at`
-        // (which prefers `session.time_updated`): keep a session iff its update
-        // time is unknown — in which case the per-message time filter still
-        // decides — or at/after the cutoff. Sessions whose known update time is
-        // before the cutoff are dropped here without loading their messages or
-        // parts, and the post-decode filter remains as a correctness backstop.
-        let keep_session_ids: Option<HashSet<String>> = since_ts.map(|since| {
-            sessions
-                .iter()
-                .filter(|session| {
-                    session
-                        .time_updated_raw
-                        .as_ref()
-                        .and_then(normalize_sqlite_ts_value)
-                        // Same −1s mtime-granularity slack as
-                        // file_modified_since, so a session touched within
-                        // the slack window is not skipped on every
-                        // subsequent incremental scan.
-                        .is_none_or(|updated| updated >= since.saturating_sub(1_000))
-                })
-                .map(|session| session.id.clone())
-                .collect()
-        });
-
-        let mut messages_by_session = if schema.v1_messages {
-            Self::load_sqlite_messages_by_session(conn, keep_session_ids.as_ref(), progress_tick)?
-        } else {
-            HashMap::new()
-        };
-        let mut v2_messages_by_session = if schema.v2_messages {
-            Self::load_sqlite_v2_messages_by_session(
-                conn,
-                keep_session_ids.as_ref(),
-                progress_tick,
-            )?
-        } else {
-            HashMap::new()
-        };
-        let mut convs = Vec::new();
         let mut seen_ids = HashSet::new();
-
         for (session_index, session) in sessions.into_iter().enumerate() {
-            opencode_scan_tick(progress_tick, session_index);
-            if !seen_ids.insert(session.id.clone()) {
+            opencode_scan_tick(options.progress_tick, session_index);
+            if !seen_ids.insert(session.id.clone())
+                || options
+                    .previously_owned_ids
+                    .is_some_and(|ids| ids.contains(&session.id))
+            {
+                continue;
+            }
+            let source_path = db_path.join(urlencoding::encode(&session.id).as_ref());
+            if path_is_excluded(&source_path, options.excluded_paths) {
+                continue;
+            }
+            let session_updated_ms = session
+                .time_updated_raw
+                .as_ref()
+                .and_then(normalize_sqlite_ts_value);
+            if let Some(since) = options.since_ts
+                && session_updated_ms.is_some_and(|updated| updated < since.saturating_sub(1_000))
+            {
                 continue;
             }
 
-            // A session with a 2.x transcript is read from it; the 1.x rows a
-            // migration left behind for the same id are not indexed twice.
-            let v1_messages = messages_by_session.remove(&session.id).unwrap_or_default();
-            let (messages, schema) = match v2_messages_by_session.remove(&session.id) {
-                Some(v2_messages) if !v2_messages.is_empty() => (v2_messages, "v2"),
-                _ => (v1_messages, "v1"),
+            // Only this conversation's payload is decoded before its callback.
+            // The existing indexed/batched readers avoid retaining the whole
+            // database and let cancellation stop before the next session.
+            let session_ids = HashSet::from([session.id.clone()]);
+            let v2_messages = if schema.v2_messages {
+                Self::load_sqlite_v2_messages_by_session(
+                    conn,
+                    Some(&session_ids),
+                    options.progress_tick,
+                )?
+                .remove(&session.id)
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let (messages, schema_name) = if !v2_messages.is_empty() {
+                (v2_messages, "v2")
+            } else if schema.v1_messages {
+                (
+                    Self::load_sqlite_messages_by_session(
+                        conn,
+                        Some(&session_ids),
+                        options.progress_tick,
+                    )?
+                    .remove(&session.id)
+                    .unwrap_or_default(),
+                    "v1",
+                )
+            } else {
+                (Vec::new(), "v2")
             };
             if messages.is_empty() {
                 continue;
             }
 
-            let msg_started_at = messages.iter().filter_map(|m| m.created_at).min();
-            let msg_ended_at = messages.iter().filter_map(|m| m.created_at).max();
-
+            let msg_started_at = messages
+                .iter()
+                .filter_map(|message| message.created_at)
+                .min();
+            let msg_ended_at = messages
+                .iter()
+                .filter_map(|message| message.created_at)
+                .max();
             let session_created_ms = session
                 .time_created_raw
                 .as_ref()
                 .and_then(normalize_sqlite_ts_value);
-            let session_updated_ms = session
-                .time_updated_raw
-                .as_ref()
-                .and_then(normalize_sqlite_ts_value);
-
             let started_at = session_created_ms.or(msg_started_at);
             let ended_at = session_updated_ms.or(msg_ended_at).or(started_at);
 
-            // Filter by since_ts in Rust (can't reliably filter in SQL when
-            // timestamp column format is unknown). Sessions whose timestamps
-            // are ALL unparseable must stay: pruning them on latest=0 would
-            // drop them from every incremental scan forever (the flat-file
-            // path guards this blind spot with mtimes; SQLite rows have no
-            // such fallback). Only KNOWN-old sessions are pruned.
-            if let Some(since) = since_ts
-                && let Some(latest) = ended_at.or(started_at)
-                && latest < since.saturating_sub(1_000)
+            // This cutoff applies only to the collecting extraction fixture
+            // API; filesystem-selected production snapshots keep old history.
+            if let Some(since) = options.since_ts
+                && ended_at
+                    .or(started_at)
+                    .is_some_and(|latest| latest < since.saturating_sub(1_000))
             {
                 continue;
             }
@@ -719,29 +871,27 @@ impl OpenCodeConnector {
             let title = session.title.or_else(|| {
                 messages
                     .first()
-                    .and_then(|m| m.content.lines().next())
-                    .map(|s| s.chars().take(100).collect())
+                    .and_then(|message| message.content.lines().next())
+                    .map(|line| line.chars().take(100).collect())
             });
-
-            convs.push(NormalizedConversation {
+            on_conversation(NormalizedConversation {
                 agent_slug: "opencode".into(),
                 external_id: Some(session.id.clone()),
                 title,
                 workspace,
-                source_path: db_path.join(urlencoding::encode(&session.id).as_ref()),
+                source_path,
                 started_at,
                 ended_at,
                 metadata: serde_json::json!({
                     "session_id": session.id,
                     "project_id": session.project_id,
                     "source": "sqlite",
-                    "opencode_schema": schema,
+                    "opencode_schema": schema_name,
                 }),
                 messages,
-            });
+            })?;
         }
-
-        Ok(convs)
+        Ok(())
     }
 
     /// Session rows from `table` (`session` or `session_v2`). Timestamps are read
@@ -754,7 +904,7 @@ impl OpenCodeConnector {
             // one NULL/BLOB id aborts the whole row collect — dropping every
             // conversation in the store.
             &format!(
-                "SELECT id, title, directory, project_id, time_created, time_updated FROM {table} WHERE id IS NOT NULL"
+                "SELECT id, title, directory, project_id, time_created, time_updated FROM {table} WHERE id IS NOT NULL ORDER BY id"
             ),
             params![],
             |row| {
@@ -883,9 +1033,9 @@ impl OpenCodeConnector {
         keep_session_ids: Option<&HashSet<String>>,
         progress_tick: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<HashMap<String, Vec<NormalizedMessage>>> {
-        // Load the message rows first (no ORDER BY — they are re-sorted per
-        // session below), restricted to the kept sessions on an incremental
-        // scan so old sessions' messages are never read or decoded (#372).
+        // Read only the selected sessions' rows, then order each transcript
+        // below. Streaming callers pass one ID so later conversations remain
+        // unread until the current callback succeeds.
         let rows: Vec<SqliteMessageRow> = match keep_session_ids {
             None => conn.query_map_collect(
                 // `data IS NOT NULL`: internal marker rows carry no payload
@@ -1036,9 +1186,8 @@ impl OpenCodeConnector {
         message_ids: Option<&HashSet<String>>,
         progress_tick: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<HashMap<String, Vec<PartInfo>>> {
-        // No ORDER BY — parts are re-sorted per message below. On an incremental
-        // scan only the kept messages' parts are read/decoded (#372: the `part`
-        // table is the largest, so this is the dominant saving).
+        // Only the current conversation's messages need parts. Chunk their
+        // indexed IDs within SQLite's parameter limit, then restore part order.
         let rows: Vec<(String, String)> = match message_ids {
             None => conn.query_map_collect(
                     "SELECT message_id, data FROM part WHERE data IS NOT NULL AND message_id IS NOT NULL",
@@ -1280,53 +1429,67 @@ impl Connector for OpenCodeConnector {
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
-        // Session ids seen across ALL db candidates: stale migrated copies
-        // (e.g. ~/.config/opencode/opencode.db left behind after a move to
-        // ~/.local/share) share session ids with the live store, and
-        // emitting both double-indexes every conversation. First-wins by
-        // candidate priority order (explicit/data_dir before defaults).
-        let mut seen_db_session_ids: HashSet<String> = HashSet::new();
-
+        // Migrated copies share IDs within one source. Separate remote
+        // origins can legitimately contain the same ID and must both survive.
+        let mut native_ids = HashMap::<String, HashSet<String>>::new();
+        let mut seen_ids = HashSet::<(String, String)>::new();
+        let mut failed_native_directories = HashSet::<(String, PathBuf)>::new();
         let mut sqlite_result = Ok(());
+
         for source in Self::sqlite_sources(ctx, &excluded_paths) {
-            let db = source.database.source_path;
-            match Self::extract_from_sqlite(&db, ctx.since_ts, ctx.progress_tick.as_deref()) {
-                Ok(sqlite_convs) => {
-                    let fresh_count = sqlite_convs.len();
-                    for mut conv in sqlite_convs {
-                        if ctx.scan_roots.iter().any(|root| db.starts_with(&root.path)) {
-                            ctx.apply_workspace_rewrite_for_path(&db, &mut conv);
-                        } else {
-                            // A WAL event is a sibling of its owning database.
-                            source.root.apply_workspace_rewrite(&mut conv);
-                        }
-                        if conv
-                            .external_id
-                            .as_ref()
-                            .is_none_or(|id| seen_db_session_ids.insert(id.clone()))
-                        {
-                            on_conversation(conv)?;
-                        }
+            let db = &source.database.source_path;
+            let source_id = &source.root.origin.source_id;
+            let mut owned_ids = HashSet::new();
+            let mut callback_failed = false;
+            ctx.tick();
+            let result = Self::stream_from_sqlite(
+                db,
+                &SqliteReadOptions {
+                    emit: Self::source_modified_since(&source, ctx),
+                    since_ts: None,
+                    progress_tick: ctx.progress_tick.as_deref(),
+                    excluded_paths: &excluded_paths,
+                    previously_owned_ids: native_ids.get(source_id),
+                },
+                &mut owned_ids,
+                &mut |mut conversation| {
+                    if conversation
+                        .external_id
+                        .as_ref()
+                        .is_some_and(|id| !seen_ids.insert((source_id.clone(), id.clone())))
+                    {
+                        return Ok(());
                     }
-                    tracing::debug!(
-                        "opencode sqlite: found {fresh_count} sessions in {}",
-                        db.display()
-                    );
+                    conversation.metadata["origin"] = serde_json::to_value(&source.root.origin)?;
+                    source.root.apply_workspace_rewrite(&mut conversation);
+                    let emitted = on_conversation(conversation);
+                    callback_failed = emitted.is_err();
+                    emitted
+                },
+            );
+            native_ids
+                .entry(source_id.clone())
+                .or_default()
+                .extend(owned_ids);
+            if callback_failed {
+                return result;
+            }
+            if let Err(error) = result {
+                if let Some(directory) = db.parent() {
+                    failed_native_directories.insert((
+                        source_id.clone(),
+                        fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf()),
+                    ));
                 }
-                Err(e) => {
-                    // The whole chain: the outer context alone ("failed to
-                    // query OpenCode sessions from session") hid the engine
-                    // error behind exports failing under a live writer (cass
-                    // GH #519).
-                    tracing::warn!(
-                        db = %db.display(),
-                        error = %format_args!("{e:#}"),
-                        "opencode sqlite: failed to read store; conversations from it may be missing"
-                    );
-                    if sqlite_result.is_ok() {
-                        let context = format!("failed to read OpenCode store {}", db.display());
-                        sqlite_result = Err(e.context(context));
-                    }
+                tracing::warn!(
+                    db = %db.display(),
+                    error = %format_args!("{error:#}"),
+                    "opencode sqlite: failed to read store; conversations from it may be missing"
+                );
+                if sqlite_result.is_ok() {
+                    sqlite_result =
+                        Err(error
+                            .context(format!("failed to read OpenCode store {}", db.display(),)));
                 }
             }
         }
@@ -1335,15 +1498,26 @@ impl Connector for OpenCodeConnector {
             return sqlite_result;
         }
 
-        // Collect seen IDs from SQLite results to avoid duplicates with JSON
-        let mut seen_ids: HashSet<String> = seen_db_session_ids;
-
         // --- Phase 2: Fall back to JSON file storage (pre-v1.2) ---
         // Use the same scoped roots as discovery, retaining their provenance.
         let mut seen_session_files: HashSet<PathBuf> = HashSet::new();
 
         for root in Self::storage_source_roots(ctx) {
             if path_is_excluded(&root.path, &excluded_paths) {
+                continue;
+            }
+            let failed_native_store = |directory: &Path| {
+                failed_native_directories.contains(&(
+                    root.origin.source_id.clone(),
+                    fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf()),
+                ))
+            };
+            if failed_native_store(&root.path)
+                || (root.path.file_name().is_some_and(|name| name == "storage")
+                    && root.path.parent().is_some_and(failed_native_store))
+            {
+                // An unreadable native store does not make its migration
+                // leftovers authoritative. Unrelated stores still stream.
                 continue;
             }
             let session_dir = root.path.join("session");
@@ -1391,8 +1565,12 @@ impl Connector for OpenCodeConnector {
                     }
                 };
 
-                // Deduplicate by session ID
-                if !seen_ids.insert(session.id.clone()) {
+                let session_key = (root.origin.source_id.clone(), session.id.clone());
+                if native_ids
+                    .get(&root.origin.source_id)
+                    .is_some_and(|ids| ids.contains(&session.id))
+                    || seen_ids.contains(&session_key)
+                {
                     continue;
                 }
 
@@ -1409,6 +1587,7 @@ impl Connector for OpenCodeConnector {
                 if messages.is_empty() {
                     continue;
                 }
+                seen_ids.insert(session_key);
 
                 // Build normalized conversation
                 let msg_started_at = messages.iter().filter_map(|m| m.created_at).min();
@@ -1448,6 +1627,7 @@ impl Connector for OpenCodeConnector {
                     }),
                     messages,
                 };
+                conv.metadata["origin"] = serde_json::to_value(&root.origin)?;
                 root.apply_workspace_rewrite(&mut conv);
                 on_conversation(conv)?;
             }
@@ -5670,7 +5850,7 @@ mod tests {
             );
             let conversations = OpenCodeConnector.scan(&ctx).unwrap();
             assert_eq!(conversations.len(), 1, "{source}");
-            assert_eq!(conversations[0].source_path, selected);
+            assert_eq!(conversations[0].source_path, selected.join("selected"));
             assert_eq!(conversations[0].external_id.as_deref(), Some("selected"));
             assert_eq!(
                 conversations[0].workspace,
@@ -5809,5 +5989,67 @@ mod tests {
                 .is_empty()
         );
         assert!(OpenCodeConnector.scan(&ctx).unwrap().is_empty());
+    }
+
+    #[test]
+    fn explicit_native_order_survives_upgrading_an_earlier_data_dir_fallback() {
+        let temp = TempDir::new().unwrap();
+        let first = temp.path().join("first/opencode.db");
+        let second = temp.path().join("second/opencode.db");
+        for path in [&first, &second] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"selection-only fixture").unwrap();
+        }
+        let named_root = |path: &Path| {
+            let mut root = ScanRoot::local(path.to_path_buf());
+            root.origin.source_id = "named-local-source".to_string();
+            root.with_rewrite("/remote", "/selected")
+        };
+        let ctx = ScanContext::with_roots(
+            second.parent().unwrap().to_path_buf(),
+            vec![named_root(&first), named_root(&second)],
+            None,
+        );
+        let sources = OpenCodeConnector::sqlite_sources(&ctx, &[]);
+        assert!(sources.len() >= 2);
+        assert_eq!(sources[0].database.source_path, first);
+        assert_eq!(sources[1].database.source_path, second);
+        for source in &sources[..2] {
+            assert_eq!(source.database.origin.source_id, "named-local-source");
+            assert_eq!(
+                source
+                    .root
+                    .rewrite_workspace("/remote/work", Some("opencode")),
+                "/selected/work",
+            );
+        }
+    }
+
+    #[test]
+    fn database_and_wal_suffix_directories_remain_directory_scopes() {
+        for name in ["snapshot.db", "snapshot-wal"] {
+            let temp = TempDir::new().unwrap();
+            let directory = temp.path().join(name);
+            fs::create_dir_all(&directory).unwrap();
+            let database = directory.join("opencode.db");
+            fs::write(&database, b"selection-only fixture").unwrap();
+            seed_scope_legacy(&directory, "legacy");
+            let ctx = ScanContext::with_roots(
+                PathBuf::new(),
+                vec![ScanRoot::remote(
+                    directory.clone(),
+                    crate::types::Origin::remote("fixture"),
+                    None,
+                )],
+                None,
+            );
+            assert!(!OpenCodeConnector::only_wal_events(&ctx), "{name}");
+            let sources = OpenCodeConnector::sqlite_sources(&ctx, &[]);
+            assert_eq!(sources.len(), 1, "{name}");
+            assert_eq!(sources[0].database.source_path, database);
+            let legacy = OpenCodeConnector::storage_source_roots(&ctx);
+            assert_eq!(legacy.len(), 1, "{name}");
+            assert_eq!(legacy[0].path, directory);
+        }
     }
 }
