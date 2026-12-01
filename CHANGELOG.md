@@ -89,6 +89,15 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Cline: refresh metadata changes and preserve selected history integrity.**
+  Re-read complete native and migrated tasks after legacy metadata-only updates.
+  Exact native metadata creation, update and deletion events stay scoped, with
+  specific-root provenance and workspace mappings preserved across aliases.
+  Detect sources changing during admission/read, report actual read failures
+  after healthy delivery, and stop immediately on consumer cancellation.
+  Preserve SDK manifest-name collisions, optional metadata and malformed or
+  oversized snapshot fallbacks; native UI fallback retains its own mappings.
+
 - **Amp, Clawdbot, Cline, Copilot CLI, Kiro and Muse: isolate remote mirrors.**
   Explicit remote source identities no longer fall back to unrelated container
   histories when the selection is missing, malformed, foreign or symlinked.

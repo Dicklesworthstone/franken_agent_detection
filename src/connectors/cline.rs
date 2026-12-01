@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
@@ -37,15 +37,38 @@ struct ClineSource {
 impl ClineSource {
     fn changed_since(&self, since: Option<i64>) -> bool {
         file_modified_since(&self.primary.source_path, since)
-            || (self.sdk
-                && self
-                    .metadata
-                    .as_ref()
-                    .is_some_and(|metadata| file_modified_since(&metadata.source_path, since)))
+            || self
+                .metadata
+                .as_ref()
+                .is_some_and(|metadata| file_modified_since(&metadata.source_path, since))
+            // A removed optional sidecar has no mtime left. Its selected
+            // event still requires reconstruction without the old metadata.
+            || (self.metadata.is_none()
+                && ClineConnector::is_metadata_event(&self.root.path))
             || self
                 .legacy
                 .as_ref()
                 .is_some_and(|legacy| legacy.changed_since(since))
+    }
+
+    fn snapshot_changed(&self) -> bool {
+        self.primary.fs_metadata_changed()
+            || self.metadata.as_ref().map_or_else(
+                || {
+                    let path = ClineConnector::sdk_manifest_path(&self.primary.source_path)
+                        .unwrap_or_else(|| {
+                            self.primary
+                                .source_path
+                                .with_file_name("task_metadata.json")
+                        });
+                    path.is_file()
+                },
+                DiscoveredSourceFile::fs_metadata_changed,
+            )
+            || self
+                .legacy
+                .as_ref()
+                .is_some_and(|legacy| legacy.snapshot_changed())
     }
 
     fn into_discovered(self, out: &mut Vec<DiscoveredSourceFile>) {
@@ -112,6 +135,11 @@ impl ClineConnector {
         if path
             .file_name()
             .is_some_and(|n| n == "settings" || n == "settings.json")
+            && !path
+                .parent()
+                .is_some_and(|parent| parent.file_name().is_some_and(|name| name == "tasks"))
+            && Self::task_source(path).is_none()
+            && Self::sdk_task_source(path).is_none()
         {
             path.parent().unwrap_or(path).to_path_buf()
         } else {
@@ -221,6 +249,13 @@ impl ClineConnector {
                 }
             }
         }
+    }
+
+    fn is_metadata_event(path: &Path) -> bool {
+        !path.is_dir()
+            && path
+                .file_name()
+                .is_some_and(|name| name == "task_metadata.json")
     }
 
     fn is_message_path(path: &Path) -> bool {
@@ -333,6 +368,7 @@ impl ClineConnector {
 
     fn looks_like_storage(path: &Path) -> bool {
         if Self::is_message_path(path)
+            || Self::is_metadata_event(path)
             || path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
                 n.contains("claude-dev") || n.contains("roo-cline") || n == "tasks"
             })
@@ -469,7 +505,8 @@ impl ClineConnector {
                             let mut extension_store = store.to_vec();
                             extension_store.push(extension);
                             if let Some(file) = root.mirrored_file_in_store(&extension_store)
-                                && Self::is_message_path(&file.path)
+                                && (Self::is_message_path(&file.path)
+                                    || Self::is_metadata_event(&file.path))
                             {
                                 explicit.push(file);
                             }
@@ -490,12 +527,53 @@ impl ClineConnector {
             explicit
         };
 
-        roots.sort_by(|a, b| a.path.cmp(&b.path));
+        // Specific file events carry provenance and, for deleted sidecars,
+        // change evidence that a broad root cannot recover. Resolve parents
+        // as well so short directory aliases keep their actual specificity.
+        roots.sort_by_cached_key(|root| {
+            let resolved = fs::canonicalize(&root.path).ok().or_else(|| {
+                Some(
+                    fs::canonicalize(root.path.parent()?)
+                        .ok()?
+                        .join(root.path.file_name()?),
+                )
+            });
+            let exact = !root.path.is_dir()
+                && (Self::is_message_path(&root.path)
+                    || Self::sdk_message_id(&root.path).is_some()
+                    || Self::sdk_manifest_source(&root.path).is_some());
+            (
+                std::cmp::Reverse((
+                    Self::is_metadata_event(&root.path),
+                    exact,
+                    resolved
+                        .as_deref()
+                        .unwrap_or(&root.path)
+                        .components()
+                        .count(),
+                )),
+                root.path.clone(),
+            )
+        });
         roots.dedup_by(|a, b| a.path == b.path);
         roots
     }
 
     fn source_files(root: &Path) -> Vec<PathBuf> {
+        if Self::is_metadata_event(root) {
+            // SDK session IDs may themselves be "task_metadata". Preserve
+            // that manifest pairing without changing native transcript precedence.
+            if let Some(source) = Self::sdk_manifest_source(root) {
+                return vec![source];
+            }
+            // Creation, update and deletion events select only the owning
+            // task's preferred transcript, never adjacent task directories.
+            return root
+                .parent()
+                .and_then(Self::task_source)
+                .into_iter()
+                .collect();
+        }
         // A copied task directory can itself have a transcript-like name.
         // Only a non-directory spelling selects an exact transcript file;
         // existing task directories still resolve their contained history.
@@ -596,13 +674,9 @@ impl ClineConnector {
                 if path_is_excluded(&meta_path, &excluded_paths) {
                     continue;
                 }
-                let migrated = sdk
-                    && read_json(&meta_path).is_some_and(|manifest| {
-                        manifest.get("version").and_then(Value::as_u64) == Some(1)
-                            && manifest.get("session_id").and_then(Value::as_str)
-                                == Self::sdk_message_id(&file)
-                            && is_migrated_sdk(&manifest)
-                    });
+                // Capture the sidecar before probing migration. If the
+                // provider replaces it during admission, the snapshot checks
+                // must compare against the version that informed pairing.
                 let metadata = meta_path.is_file().then(|| {
                     DiscoveredSourceFile::new(
                         "cline",
@@ -613,6 +687,16 @@ impl ClineConnector {
                     )
                     .with_fs_metadata()
                 });
+                let migrated = sdk
+                    && metadata
+                        .as_ref()
+                        .and_then(|metadata| read_json(&metadata.source_path).ok().flatten())
+                        .is_some_and(|manifest| {
+                            manifest.get("version").and_then(Value::as_u64) == Some(1)
+                                && manifest.get("session_id").and_then(Value::as_str)
+                                    == Self::sdk_message_id(&file)
+                                && is_migrated_sdk(&manifest)
+                        });
                 out.push(ClineSource {
                     root: root.clone(),
                     primary,
@@ -720,14 +804,61 @@ impl Connector for ClineConnector {
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
+        let mut first_read_error = None;
+        let mut read_failure_count = 0usize;
         for source in &Self::source_groups(ctx)? {
             ctx.tick();
-            if let Some(mut conv) = parse_source_group(source) {
-                source.root.apply_workspace_rewrite(&mut conv);
-                on_conversation(conv)?;
+            let parsed: Result<Option<NormalizedConversation>> = (|| {
+                ensure!(
+                    !source.snapshot_changed(),
+                    "Cline source changed before reading: {}",
+                    source.primary.source_path.display()
+                );
+                let conversation = parse_source_group(source)?;
+                ensure!(
+                    !source.snapshot_changed(),
+                    "Cline source changed while reading: {}",
+                    source.primary.source_path.display()
+                );
+                Ok(conversation)
+            })();
+            match parsed {
+                Ok(Some(mut conv)) => {
+                    // A malformed migrated SDK snapshot can fall back to its
+                    // native UI. That transcript keeps its own root mappings.
+                    let root = source
+                        .legacy
+                        .as_deref()
+                        .filter(|legacy| conv.source_path == legacy.primary.source_path)
+                        .map_or(&source.root, |legacy| &legacy.root);
+                    conv.metadata["origin"] = serde_json::to_value(&root.origin)?;
+                    root.apply_workspace_rewrite(&mut conv);
+                    // Consumer cancellation must not be deferred with a
+                    // source failure or allow another source to be opened.
+                    on_conversation(conv)?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    read_failure_count += 1;
+                    tracing::debug!(
+                        path = %source.primary.source_path.display(),
+                        error = %error,
+                        "cline: failed to read selected session"
+                    );
+                    if first_read_error.is_none() {
+                        first_read_error = Some(error.context(format!(
+                            "failed to read Cline session: {}",
+                            source.primary.source_path.display()
+                        )));
+                    }
+                }
             }
         }
-        Ok(())
+        first_read_error.map_or(Ok(()), |error| {
+            Err(error.context(format!(
+                "cline: failed to read {read_failure_count} selected source(s)"
+            )))
+        })
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
@@ -735,23 +866,18 @@ impl Connector for ClineConnector {
     }
 }
 
-fn read_json(path: &Path) -> Option<Value> {
-    let text = match read_capped(path) {
-        Ok(Some(text)) => text,
-        Ok(None) => {
-            tracing::debug!(path = %path.display(), "cline: file exceeds the scan size cap; skipping");
-            return None;
-        }
-        Err(error) => {
-            tracing::debug!(path = %path.display(), %error, "cline: skipping unreadable file");
-            return None;
-        }
+fn read_json(path: &Path) -> Result<Option<Value>> {
+    let Some(text) = read_capped(path)
+        .with_context(|| format!("cannot read Cline source: {}", path.display()))?
+    else {
+        tracing::debug!(path = %path.display(), "cline: file exceeds the scan size cap; skipping");
+        return Ok(None);
     };
     match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
-        Ok(value) => Some(value),
+        Ok(value) => Ok(Some(value)),
         Err(error) => {
             tracing::debug!(path = %path.display(), %error, "cline: skipping malformed JSON");
-            None
+            Ok(None)
         }
     }
 }
@@ -767,23 +893,35 @@ fn is_migrated_sdk(manifest: &Value) -> bool {
             == Some(true)
 }
 
-fn parse_source_group(source: &ClineSource) -> Option<NormalizedConversation> {
-    if !source.sdk {
-        let mut conversation = parse_legacy_session(&source.primary.source_path)?;
-        if let Some(task_id) = source.root.mirrored_file_parent_name() {
-            conversation.external_id = Some(task_id.to_owned());
-        }
-        return Some(conversation);
+fn parse_legacy_source(source: &ClineSource) -> Result<Option<NormalizedConversation>> {
+    let mut conversation = parse_legacy_session(
+        &source.primary.source_path,
+        source
+            .metadata
+            .as_ref()
+            .map(|metadata| metadata.source_path.as_path()),
+    )?;
+    if let Some(conversation) = &mut conversation
+        && let Some(task_id) = source.root.mirrored_file_parent_name()
+    {
+        conversation.external_id = Some(task_id.to_owned());
     }
-    let Some(mut sdk) = parse_sdk_session(&source.primary.source_path) else {
+    Ok(conversation)
+}
+
+fn parse_source_group(source: &ClineSource) -> Result<Option<NormalizedConversation>> {
+    if !source.sdk {
+        return parse_legacy_source(source);
+    }
+    let Some(mut sdk) = parse_sdk_session(&source.primary.source_path)? else {
         // A partial/invalid SDK write must not hide the readable original.
         return source
             .legacy
             .as_ref()
-            .and_then(|legacy| parse_legacy_session(&legacy.primary.source_path));
+            .map_or(Ok(None), |legacy| parse_legacy_source(legacy));
     };
     let Some(legacy_source) = source.legacy.as_ref() else {
-        return Some(sdk);
+        return Ok(Some(sdk));
     };
     if legacy_source
         .primary
@@ -794,10 +932,10 @@ fn parse_source_group(source: &ClineSource) -> Option<NormalizedConversation> {
         // The SDK's migrated prefix already contains the API-history context
         // and cumulative legacy usage. Only the UI history supplies the full
         // transcript needed for Cline's own resume-boundary replacement.
-        return Some(sdk);
+        return Ok(Some(sdk));
     }
-    let Some(legacy) = parse_legacy_session(&legacy_source.primary.source_path) else {
-        return Some(sdk);
+    let Some(legacy) = parse_legacy_source(legacy_source)? else {
+        return Ok(Some(sdk));
     };
     let Some(boundary) = sdk.messages.iter().position(|message| {
         message
@@ -808,7 +946,7 @@ fn parse_source_group(source: &ClineSource) -> Option<NormalizedConversation> {
     }) else {
         tracing::debug!(path = %sdk.source_path.display(), "cline: migrated SDK snapshot lacks an unambiguous legacy resume boundary; keeping its saved snapshot");
         sdk.metadata["legacy_merge"] = Value::from("missing_resume_boundary");
-        return Some(sdk);
+        return Ok(Some(sdk));
     };
     let resumed = sdk.messages.split_off(boundary + 1);
     sdk.messages = legacy.messages;
@@ -827,7 +965,7 @@ fn parse_source_group(source: &ClineSource) -> Option<NormalizedConversation> {
     sdk.metadata["legacy_merge"] = Value::from("ui_history");
     sdk.metadata["legacy_source_path"] =
         Value::from(legacy_source.primary.source_path.to_string_lossy().as_ref());
-    Some(sdk)
+    Ok(Some(sdk))
 }
 
 fn nonblank_string(value: Option<&Value>) -> Option<&str> {
@@ -839,10 +977,19 @@ fn nonblank_string(value: Option<&Value>) -> Option<&str> {
 /// Read the canonical persisted SDK transcript, not its compacted model
 /// context, database index, teammate output or runtime-generated projections.
 /// Format: cline/cline c3a4057, core/services/session-{artifacts,data}.ts.
-fn parse_sdk_session(file: &Path) -> Option<NormalizedConversation> {
-    let session_id = ClineConnector::sdk_message_id(file)?;
-    let manifest = read_json(&ClineConnector::sdk_manifest_path(file)?)?;
-    let snapshot = read_json(file)?;
+fn parse_sdk_session(file: &Path) -> Result<Option<NormalizedConversation>> {
+    let Some(session_id) = ClineConnector::sdk_message_id(file) else {
+        return Ok(None);
+    };
+    let Some(manifest_path) = ClineConnector::sdk_manifest_path(file) else {
+        return Ok(None);
+    };
+    let Some(manifest) = read_json(&manifest_path)? else {
+        return Ok(None);
+    };
+    let Some(snapshot) = read_json(file)? else {
+        return Ok(None);
+    };
     let valid = manifest.get("version").and_then(Value::as_u64) == Some(1)
         && manifest.get("session_id").and_then(Value::as_str) == Some(session_id)
         && snapshot.get("version").and_then(Value::as_u64) == Some(1)
@@ -857,9 +1004,11 @@ fn parse_sdk_session(file: &Path) -> Option<NormalizedConversation> {
             == manifest.get("source").and_then(Value::as_str);
     if !valid {
         tracing::debug!(path = %file.display(), "cline: skipping unsupported SDK version, agent kind or mismatched session identity");
-        return None;
+        return Ok(None);
     }
-    let records = snapshot.get("messages")?.as_array()?;
+    let Some(records) = snapshot.get("messages").and_then(Value::as_array) else {
+        return Ok(None);
+    };
     let mut messages = Vec::new();
     for record in records {
         if let Some(message) = sdk_message(record, &manifest, session_id, messages.len()) {
@@ -867,7 +1016,7 @@ fn parse_sdk_session(file: &Path) -> Option<NormalizedConversation> {
         }
     }
     if messages.is_empty() {
-        return None;
+        return Ok(None);
     }
     // This is an ordered snapshot, not a stream of timestamped UI events.
     // Preserve its order even when missing/clock-skewed timestamps occur.
@@ -883,7 +1032,7 @@ fn parse_sdk_session(file: &Path) -> Option<NormalizedConversation> {
     let workspace = nonblank_string(manifest.get("cwd"))
         .or_else(|| nonblank_string(manifest.get("workspace_root")))
         .map(PathBuf::from);
-    Some(NormalizedConversation {
+    Ok(Some(NormalizedConversation {
         agent_slug: "cline".into(),
         external_id: Some(session_id.into()),
         title,
@@ -904,7 +1053,7 @@ fn parse_sdk_session(file: &Path) -> Option<NormalizedConversation> {
             "migrated_from_legacy": is_migrated_sdk(&manifest),
         }),
         messages,
-    })
+    }))
 }
 
 fn sdk_message(
@@ -1095,15 +1244,20 @@ fn sdk_content(value: &Value) -> String {
 }
 
 #[allow(clippy::too_many_lines)]
-fn parse_legacy_session(file: &Path) -> Option<NormalizedConversation> {
-    let path = file.parent()?;
+fn parse_legacy_session(
+    file: &Path,
+    metadata_path: Option<&Path>,
+) -> Result<Option<NormalizedConversation>> {
+    let Some(path) = file.parent() else {
+        return Ok(None);
+    };
     let task_id = path
         .file_name()
         .and_then(|s| s.to_str())
         .map(std::string::ToString::to_string);
-    let meta_path = path.join("task_metadata.json");
-
-    let val = read_json(file)?;
+    let Some(val) = read_json(file)? else {
+        return Ok(None);
+    };
 
     let mut messages = Vec::new();
     if let Some(arr) = val.as_array() {
@@ -1172,7 +1326,7 @@ fn parse_legacy_session(file: &Path) -> Option<NormalizedConversation> {
     }
 
     if messages.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     // Sort by timestamp (missing timestamps go last), preserving original order
@@ -1185,9 +1339,10 @@ fn parse_legacy_session(file: &Path) -> Option<NormalizedConversation> {
     // Re-index
     crate::types::reindex_messages(&mut messages);
 
-    let (mut title, workspace) = if meta_path.exists()
-        && let Some(v) = read_json(&meta_path)
-    {
+    // Only admitted sidecars may contribute metadata. A file that appears
+    // after discovery causes a retry instead of entering an unchecked read.
+    let metadata = metadata_path.map(read_json).transpose()?.flatten();
+    let (mut title, workspace) = if let Some(v) = metadata {
         let title = v
             .get("title")
             .and_then(|t| t.as_str())
@@ -1214,7 +1369,7 @@ fn parse_legacy_session(file: &Path) -> Option<NormalizedConversation> {
             .map(|s| s.chars().take(100).collect());
     }
 
-    Some(NormalizedConversation {
+    Ok(Some(NormalizedConversation {
         agent_slug: "cline".to_string(),
         external_id: task_id,
         title,
@@ -1224,7 +1379,7 @@ fn parse_legacy_session(file: &Path) -> Option<NormalizedConversation> {
         ended_at: messages.iter().filter_map(|m| m.created_at).max(),
         metadata: serde_json::json!({"source": "cline"}),
         messages,
-    })
+    }))
 }
 
 fn normalized_role(item: &Value) -> &str {

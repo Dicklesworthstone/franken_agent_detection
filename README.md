@@ -253,6 +253,15 @@ scope, and overlapping roots share one task selection. Native `ask` / `say`
 records expose user, assistant and tool roles while preserving their raw
 subtypes.
 
+Changes to legacy `task_metadata.json` re-read the complete task. Exact native
+metadata creation, update and deletion events select only their owning history,
+including removal of an old title or workspace. Specific file events retain
+their provenance and workspace mappings across overlapping directory aliases.
+Source changes during admission or reading require a retry; read failures are
+reported after healthy selected tasks have streamed, and consumer cancellation
+stops immediately. Malformed JSON and oversized snapshots retain their existing
+skip and migration-fallback behavior.
+
 Cline also reads version-1 SDK lead-session snapshots at
 `~/.cline/data/sessions/<id>/<id>.messages.json`, together with their neighboring
 `<id>.json` manifests. `CLINE_SESSION_DATA_DIR` selects the sessions directory;

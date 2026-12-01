@@ -727,7 +727,14 @@ fn legacy_exact_transcripts_and_tasks_under_a_sessions_archive_remain_readable()
                     conversation.messages[0].content,
                     "Archived legacy transcript"
                 );
-                assert_eq!(conversation.metadata, json!({"source":"cline"}));
+                let origin = ctx
+                    .scan_roots
+                    .first()
+                    .map_or_else(Origin::local, |root| root.origin.clone());
+                assert_eq!(
+                    conversation.metadata,
+                    json!({"source":"cline", "origin":origin})
+                );
             }
         }
     }
@@ -846,4 +853,87 @@ fn sdk_migration_does_not_replace_roo_history_with_the_same_task_id() {
             .iter()
             .all(|conversation| conversation.metadata.get("legacy_merge").is_none())
     );
+}
+
+#[test]
+fn sdk_session_named_task_metadata_keeps_exact_manifest_selection() {
+    let root = TempDir::new().unwrap();
+    let (file, meta) = write_sdk(
+        root.path(),
+        "task_metadata",
+        json!([{"role":"user","content":"SDK metadata-name collision"}]),
+    );
+    for selected in [file.clone(), meta] {
+        let ctx = context(std::slice::from_ref(&selected), None);
+        let sources = ClineConnector::new().discover_source_files(&ctx).unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].source_path, file);
+        let conversation = single(&ctx);
+        assert_eq!(conversation.external_id.as_deref(), Some("task_metadata"));
+        assert_eq!(
+            conversation.messages[0].content,
+            "SDK metadata-name collision"
+        );
+    }
+}
+
+#[test]
+fn migrated_session_refreshes_when_only_native_optional_metadata_changes() {
+    let root = TempDir::new().unwrap();
+    let (file, manifest, ui) = write_migrated(root.path(), "metadata-refresh");
+    for path in [&file, &manifest, &ui] {
+        set_modified(path, 100);
+    }
+    let metadata = ui.with_file_name("task_metadata.json");
+    write_json(
+        &metadata,
+        &json!({"title":"Corrected native title","cwd":"/remote/native"}),
+    );
+    set_modified(&metadata, 300);
+    let ctx = context(&[root.path().to_path_buf()], Some(200_000));
+    let sources = ClineConnector::new().discover_source_files(&ctx).unwrap();
+    assert_eq!(sources.len(), 4);
+    assert!(sources.iter().any(|source| source.source_path == metadata));
+    let conversation = single(&ctx);
+    assert_eq!(conversation.source_path, file);
+    assert_eq!(conversation.metadata["legacy_merge"], "ui_history");
+    assert_eq!(conversation.messages.len(), 5);
+    assert_eq!(api_total(&conversation), 175);
+    set_modified(&metadata, 100);
+    assert!(scan(&ctx).is_empty());
+}
+
+#[test]
+fn malformed_sdk_fallback_uses_the_native_transcripts_workspace_mapping() {
+    let root = TempDir::new().unwrap();
+    let (file, _, ui) = write_migrated(root.path(), "fallback-provenance");
+    write_json(
+        &ui.with_file_name("task_metadata.json"),
+        &json!({"title":"Native fallback","cwd":"/remote/legacy"}),
+    );
+    fs::write(&file, b"{truncated").unwrap();
+    let origin = Origin::remote("same-provider-host");
+    let ctx = ScanContext::with_roots(
+        root.path().join("unused"),
+        vec![
+            ScanRoot::remote(file, origin.clone(), Some(Platform::Linux))
+                .with_rewrite("/remote", "/sdk-mapped"),
+            ScanRoot::remote(ui.clone(), origin.clone(), Some(Platform::Linux))
+                .with_rewrite("/remote", "/legacy-mapped"),
+        ],
+        None,
+    );
+    let conversation = single(&ctx);
+    assert_eq!(conversation.source_path, ui);
+    assert_eq!(conversation.title.as_deref(), Some("Native fallback"));
+    assert_eq!(
+        conversation.workspace.as_deref(),
+        Some(Path::new("/legacy-mapped/legacy"))
+    );
+    assert_eq!(
+        conversation.metadata["cass"]["workspace_original"],
+        "/remote/legacy"
+    );
+    assert_eq!(conversation.metadata["origin"], json!(origin));
+    assert_eq!(api_total(&conversation), 120);
 }
