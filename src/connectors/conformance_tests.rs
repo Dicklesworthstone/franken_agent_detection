@@ -772,6 +772,7 @@ mod conformance {
                     "opencode",
                     "openhands",
                     "qwen",
+                    "shelley",
                 ];
                 let expected_boundaries = !cross_source_connectors.contains(&slug)
                     && !(slug == "openclaw" && cfg!(feature = "openclaw-sqlite"))
@@ -1347,6 +1348,7 @@ mod conformance {
                     "opencode",
                     "openhands",
                     "qwen",
+                    "shelley",
                 ];
                 let expected_boundaries = !cross_source_connectors.contains(&slug)
                     && !(slug == "openclaw" && cfg!(feature = "openclaw-sqlite"))

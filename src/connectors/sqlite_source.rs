@@ -81,6 +81,7 @@ impl SqliteSource {
     #[cfg(any(
         test,
         feature = "devin",
+        feature = "shelley",
         feature = "openclaw-sqlite",
         feature = "hermes",
         feature = "crush",
@@ -103,7 +104,14 @@ impl SqliteSource {
         let is_removed_wal = |path: &Path| {
             !path.exists()
                 && database_for_wal(path).is_some_and(|database| {
-                    dedupe_path_key(&database) == dedupe_path_key(&self.database.source_path)
+                    // The selected event can use a different directory alias
+                    // from the deduplicated source. Resolve the still-existing
+                    // databases here; the WAL itself is already gone.
+                    let event_database = std::fs::canonicalize(&database)
+                        .unwrap_or_else(|_| dedupe_path_key(&database));
+                    let source_database = std::fs::canonicalize(&self.database.source_path)
+                        .unwrap_or_else(|_| dedupe_path_key(&self.database.source_path));
+                    event_database == source_database
                 })
         };
         if ctx.use_default_detection() {
@@ -248,6 +256,29 @@ mod tests {
         );
         assert!(source.modified_since(&ctx));
         ctx.scan_roots[0].path = temp.path().join("other.db-wal");
+        assert!(!source.modified_since(&ctx));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removed_wal_events_match_database_directory_aliases() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("store");
+        fs::create_dir(&directory).unwrap();
+        let database = directory.join("session.db");
+        fs::write(&database, b"database").unwrap();
+        modified(&database, 1_000);
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&directory, &alias).unwrap();
+        let source =
+            SqliteSource::new("fixture", ScanRoot::local(database.clone()), database, &[]).unwrap();
+        let mut ctx = ScanContext::with_roots(
+            temp.path().to_path_buf(),
+            vec![ScanRoot::local(alias.join("session.db-wal"))],
+            Some(5_000),
+        );
+        assert!(source.modified_since(&ctx));
+        ctx.scan_roots[0].path = alias.join("other.db-wal");
         assert!(!source.modified_since(&ctx));
     }
 }

@@ -44,6 +44,7 @@ use frankensqlite::compat::{OpenFlags, ParamValue, RowExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::sqlite_source::{SqliteSource, database_for_wal};
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
 use super::utils::{
     env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded, unwrap_skill_invocations,
@@ -53,10 +54,7 @@ use crate::types::{
     DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
 };
 
-use super::scan::{
-    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
-    SourceScanHooks,
-};
+use super::scan::{DiscoveredSourceFile, ScanContext, ScanRoot};
 
 /// Pre-deserialization cap for a raw JSON column value.
 const MAX_RAW_FIELD_BYTES: usize = 8 * 1024 * 1024;
@@ -74,8 +72,6 @@ const MAX_RENDER_DEPTH: usize = 32;
 const MESSAGE_BATCH_ROWS: usize = 512;
 /// Title bound when derived from the first user message.
 const MAX_TITLE_CHARS: usize = 120;
-/// Incremental-scan overlap window (ms) applied to `since_ts`.
-const SINCE_OVERLAP_MS: i64 = 2_000;
 
 /// Environment override naming one explicit Shelley database.
 pub const SHELLEY_DB_ENV: &str = "CASS_SHELLEY_DB";
@@ -106,17 +102,37 @@ enum CandidateKind {
 #[derive(Debug, Clone)]
 struct Candidate {
     root: ScanRoot,
+    database: PathBuf,
     kind: CandidateKind,
 }
 
 fn dedupe_candidates(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    candidates.retain(|candidate| {
-        let canonical = std::fs::canonicalize(&candidate.root.path)
-            .unwrap_or_else(|_| candidate.root.path.clone());
-        seen.insert(canonical)
+    // Exact events own a database before broader roots, independent of their
+    // input order. Preserve the selected root's provenance and rewrite rules.
+    candidates.sort_by_key(|candidate| {
+        (
+            candidate.kind != CandidateKind::Explicit,
+            std::cmp::Reverse(candidate.root.path.components().count()),
+        )
     });
+    let mut seen = HashSet::new();
+    candidates.retain(|candidate| seen.insert(canonical_db_path(candidate.database.clone())));
     candidates
+}
+
+/// Exact database and WAL selections stay exact even after a watch event
+/// removes the selected file. Shelley permits arbitrary configured filenames.
+fn selected_database(path: &Path) -> Option<PathBuf> {
+    if path.is_dir() {
+        return None;
+    }
+    database_for_wal(path).or_else(|| {
+        (path.is_file()
+            || path
+                .extension()
+                .is_some_and(|ext| ext == "db" || ext == "sqlite" || ext == "sqlite3"))
+        .then(|| path.to_path_buf())
+    })
 }
 
 /// Default local candidate paths, in priority order (pure; injectable for
@@ -142,158 +158,100 @@ impl ShelleyConnector {
         Self
     }
 
-    /// Expand scan-context roots into candidate database paths.
-    ///
-    /// Priority (cass gh#415): explicit file roots (any filename), explicit
-    /// directory roots (`<root>/shelley.db`, `<root>/.config/shelley/shelley.db`),
-    /// `CASS_SHELLEY_DB`, the cass preset, then `./shelley.db` and
-    /// `~/shelley.db`. When any supplied root is remote, local defaults are
-    /// NOT added.
+    /// Expand explicitly selected files, WAL events and directory roots without
+    /// adding unrelated local stores. Defaults apply only without scan roots.
     fn candidate_roots(ctx: &ScanContext) -> Vec<Candidate> {
-        let mut out: Vec<Candidate> = Vec::new();
-
+        let mut out = Vec::new();
         if ctx.use_default_detection() {
-            if ctx.data_dir.extension().is_some_and(|ext| ext == "db") {
-                // cass fixture/scoped convention: a *.db data_dir IS the database.
+            let explicit =
+                selected_database(&ctx.data_dir).or_else(|| env_path_nonempty(SHELLEY_DB_ENV));
+            if let Some(database) = explicit {
                 out.push(Candidate {
-                    root: ScanRoot::local(ctx.data_dir.clone()),
+                    root: ScanRoot::local(database.clone()),
+                    database,
                     kind: CandidateKind::Explicit,
                 });
-                return dedupe_candidates(out);
-            }
-            if let Some(env_db) = env_path_nonempty(SHELLEY_DB_ENV) {
-                out.push(Candidate {
-                    root: ScanRoot::local(env_db),
-                    kind: CandidateKind::Explicit,
-                });
-                return dedupe_candidates(out);
+                return out;
             }
             let scoped = ctx.data_dir.join("shelley.db");
             if !ctx.data_dir.as_os_str().is_empty() && scoped.is_file() {
-                // A shelley.db under data_dir scopes the scan to it (mirrors
-                // the crush data_dir convention).
                 out.push(Candidate {
-                    root: ScanRoot::local(scoped),
+                    root: ScanRoot::local(ctx.data_dir.clone()),
+                    database: scoped,
                     kind: CandidateKind::Auto,
                 });
-                return dedupe_candidates(out);
+                return out;
             }
-            for path in default_local_candidates(
+            for database in default_local_candidates(
                 dirs::home_dir().as_deref(),
                 std::env::current_dir().ok().as_deref(),
             ) {
                 out.push(Candidate {
-                    root: ScanRoot::local(path),
+                    root: ScanRoot::local(database.clone()),
+                    database,
                     kind: CandidateKind::Auto,
                 });
             }
-            return dedupe_candidates(out);
-        }
-
-        // Explicit scan roots first so supplied ScanRoot provenance,
-        // workspace_rewrites, and mirrored_source_path are preserved.
-        for scan_root in &ctx.scan_roots {
-            if scan_root.path.is_file() {
-                out.push(Candidate {
-                    root: scan_root.clone(),
-                    kind: CandidateKind::Explicit,
-                });
-                continue;
-            }
-            if let Some(mirrored) = scan_root.mirrored_store(&[".config", "shelley"]) {
-                out.push(Candidate {
-                    root: scan_root.with_path(mirrored.join("shelley.db")),
-                    kind: CandidateKind::Auto,
-                });
-            }
-            out.push(Candidate {
-                root: scan_root.with_path(scan_root.path.join("shelley.db")),
-                kind: CandidateKind::Auto,
-            });
-            out.push(Candidate {
-                root: scan_root.with_path(
-                    scan_root
-                        .path
-                        .join(".config")
-                        .join("shelley")
-                        .join("shelley.db"),
-                ),
-                kind: CandidateKind::Auto,
-            });
-        }
-        if ctx.data_dir.extension().is_some_and(|ext| ext == "db") {
-            out.push(Candidate {
-                root: ScanRoot::local(ctx.data_dir.clone()),
-                kind: CandidateKind::Explicit,
-            });
         } else {
-            let scoped = ctx.data_dir.join("shelley.db");
-            if scoped.is_file() {
-                out.push(Candidate {
-                    root: ScanRoot::local(scoped),
-                    kind: CandidateKind::Auto,
-                });
+            for root in &ctx.scan_roots {
+                if let Some(database) = selected_database(&root.path) {
+                    out.push(Candidate {
+                        root: root.clone(),
+                        database,
+                        kind: CandidateKind::Explicit,
+                    });
+                    continue;
+                }
+                if root.mirrored_source_path.is_some() {
+                    if let Some(mirrored) = root.mirrored_store(&[".config", "shelley"]) {
+                        out.push(Candidate {
+                            root: root.clone(),
+                            database: mirrored.join("shelley.db"),
+                            kind: CandidateKind::Auto,
+                        });
+                    }
+                    continue;
+                }
+                for relative in ["shelley.db", ".config/shelley/shelley.db"] {
+                    out.push(Candidate {
+                        root: root.clone(),
+                        database: root.path.join(relative),
+                        kind: CandidateKind::Auto,
+                    });
+                }
             }
         }
         dedupe_candidates(out)
     }
 
+    fn source(candidate: &Candidate, excluded: &[PathBuf]) -> Option<SqliteSource> {
+        // Keep the selected spelling through exclusion and freshness checks,
+        // including removed-WAL events reached through directory aliases.
+        // Discovery and projection publish canonical paths afterwards.
+        SqliteSource::new(
+            "shelley",
+            candidate.root.clone(),
+            candidate.database.clone(),
+            excluded,
+        )
+    }
+
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
-        let excluded_paths = excluded_scan_paths_from_env()?;
+        let excluded = excluded_scan_paths_from_env()?;
         let mut out = Vec::new();
         for candidate in Self::candidate_roots(ctx) {
-            let db = candidate.root.path.clone();
-            if !db.is_file() || path_is_excluded(&db, &excluded_paths) {
+            let Some(source) = Self::source(&candidate, &excluded) else {
                 continue;
-            }
-            // Only surface databases that pass Shelley admission: discovery
-            // must never claim a foreign SQLite file for this provider.
-            if admit_database(&db, candidate.kind).is_err() {
-                continue;
-            }
-            // Scan reports each conversation's `source_path` as the canonical
-            // database path; discovery (and the source completion built in
-            // scan_candidates) must name the same path, or the source-boundary
-            // contract cannot pair a conversation with its source.
-            let db = canonical_db_path(db);
-            if path_is_excluded(&db, &excluded_paths) {
-                continue;
-            }
-            out.push(
-                DiscoveredSourceFile::new(
-                    "shelley",
-                    &candidate.root,
-                    db.clone(),
-                    DiscoveredSourceRole::SqliteDatabase,
-                    true,
-                )
-                .with_fs_metadata(),
-            );
-            let wal = sidecar_path(&db, "-wal");
-            if wal.is_file() {
-                out.push(
-                    DiscoveredSourceFile::new(
-                        "shelley",
-                        &candidate.root,
-                        wal,
-                        DiscoveredSourceRole::MetadataSidecar,
-                        true,
-                    )
-                    .with_fs_metadata(),
-                );
-            }
-            let shm = sidecar_path(&db, "-shm");
-            if shm.is_file() {
-                out.push(
-                    DiscoveredSourceFile::new(
-                        "shelley",
-                        &candidate.root,
-                        shm,
-                        DiscoveredSourceRole::MetadataSidecar,
-                        false,
-                    )
-                    .with_fs_metadata(),
-                );
+            };
+            // Schema admission must never open a bundle with an excluded
+            // database or sidecar, including a WAL not yet created.
+            if source.modified_since(ctx)
+                && admit_database(&source.database.source_path, candidate.kind).is_ok()
+            {
+                out.extend(source.files().cloned().map(|mut file| {
+                    file.source_path = canonical_db_path(file.source_path);
+                    file
+                }));
             }
         }
         Ok(out)
@@ -301,118 +259,83 @@ impl ShelleyConnector {
 
     fn scan_candidates(
         ctx: &ScanContext,
-        hooks: &mut SourceScanHooks<'_>,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
-        let excluded_paths = excluded_scan_paths_from_env()?;
-        let mut seen_external: HashSet<String> = HashSet::new();
+        let excluded = excluded_scan_paths_from_env()?;
+        let mut first_error = None;
+        let mut failure_count = 0usize;
+        let mut record_failure = |error: anyhow::Error, path: &Path| {
+            failure_count += 1;
+            tracing::debug!(path = %path.display(), "shelley: source read failed: {error:#}");
+            if first_error.is_none() {
+                first_error = Some(error.context(format!(
+                    "shelley: failed to read configured database {}",
+                    path.display()
+                )));
+            }
+        };
         for candidate in Self::candidate_roots(ctx) {
-            let db = candidate.root.path.clone();
-            if path_is_excluded(&db, &excluded_paths) {
+            let db = &candidate.database;
+            if path_is_excluded(&candidate.root.path, &excluded) || path_is_excluded(db, &excluded)
+            {
                 continue;
             }
             if !db.is_file() {
                 if candidate.kind == CandidateKind::Explicit {
-                    bail!(
-                        "shelley: configured database does not exist: {}",
-                        db.display()
+                    record_failure(
+                        anyhow::anyhow!("configured database does not exist: {}", db.display()),
+                        db,
                     );
                 }
                 continue;
             }
-            if candidate.root.origin.is_remote() {
-                // A synced copy of a live SQLite database + WAL is not a
-                // consistent snapshot; refuse rather than index stale or torn
-                // contents (cass gh#415 first-implementation rule).
-                match admit_database(&db, CandidateKind::Explicit) {
-                    Ok(_) => bail!(
-                        "shelley: remote Shelley databases are not supported yet: {} \
-                         (a live SQLite database and its WAL cannot be synced as one \
-                         consistent bundle; index it on the remote host instead)",
-                        db.display()
-                    ),
-                    Err(_) => continue,
-                }
-            }
-            // Pre-parse source identity, constructed exactly like
-            // discover_sources() — same canonical path, size/mtime observed
-            // BEFORE the database is opened (FAD#22). The predicate runs before
-            // admission so an unchanged database is skipped without even being
-            // opened.
-            let db = canonical_db_path(db);
-            if path_is_excluded(&db, &excluded_paths) {
+            let Some(source) = Self::source(&candidate, &excluded) else {
+                continue;
+            };
+            if !source.modified_since(ctx) {
                 continue;
             }
-            let discovered = DiscoveredSourceFile::new(
-                "shelley",
-                &candidate.root,
-                db.clone(),
-                DiscoveredSourceRole::SqliteDatabase,
-                true,
-            )
-            .with_fs_metadata();
-            let wal = sidecar_path(&db, "-wal");
-            let wal_discovered = wal.is_file().then(|| {
-                DiscoveredSourceFile::new(
-                    "shelley",
-                    &candidate.root,
-                    wal,
-                    DiscoveredSourceRole::MetadataSidecar,
-                    true,
-                )
-                .with_fs_metadata()
-            });
-            if !hooks.should_scan(&discovered) {
-                tracing::debug!(
-                    "shelley: host ledger skipped unchanged database {}",
-                    db.display()
-                );
+            let db = &source.database.source_path;
+            if source.root.origin.is_remote() {
+                // Remote SQLite mirrors are still unsupported. Admission only
+                // identifies the provider so foreign remote files remain skips.
+                if admit_database(db, CandidateKind::Explicit).is_ok() {
+                    record_failure(
+                        anyhow::anyhow!(
+                            "remote Shelley databases are not supported yet: {} \
+                             (a live SQLite database and its WAL cannot be synced as one \
+                             consistent bundle; index it on the remote host instead)",
+                            db.display()
+                        ),
+                        db,
+                    );
+                }
                 continue;
             }
             ctx.tick();
-            match scan_one_database(&db, candidate.kind, ctx.since_ts) {
-                Ok(convs) => {
-                    let mut emitted = 0usize;
-                    for mut conv in convs {
-                        candidate.root.apply_workspace_rewrite(&mut conv);
-                        let key = conv.external_id.clone().unwrap_or_default();
-                        if seen_external.insert(key) {
-                            on_conversation(conv)?;
-                            emitted += 1;
-                        }
-                    }
-                    // Source complete only after EVERY conversation from this
-                    // database was delivered, and only when neither the
-                    // database nor its WAL changed while we were reading.
-                    let changed = discovered.fs_metadata_changed()
-                        || wal_discovered
-                            .as_ref()
-                            .is_some_and(DiscoveredSourceFile::fs_metadata_changed);
-                    if changed {
-                        tracing::debug!(
-                            "shelley: {} changed during scan; completion withheld",
-                            db.display()
-                        );
-                    } else if emitted > 0 {
-                        hooks.complete(&SourceCompletion {
-                            source: discovered,
-                            required_sidecars: wal_discovered.into_iter().collect(),
-                            conversations_emitted: emitted,
-                        })?;
-                    }
-                }
-                Err(err) => {
-                    if candidate.kind == CandidateKind::Explicit {
-                        return Err(err.context(format!(
-                            "shelley: failed to read configured database {}",
-                            db.display()
-                        )));
-                    }
-                    tracing::debug!("shelley: skipping candidate {}: {err:#}", db.display());
+            let mut callback_failed = false;
+            let result = scan_one_database(db, candidate.kind, &mut |mut conversation| {
+                source.root.apply_workspace_rewrite(&mut conversation);
+                let result = on_conversation(conversation);
+                callback_failed = result.is_err();
+                result
+            });
+            if callback_failed {
+                return result;
+            }
+            if let Err(error) = result {
+                if candidate.kind == CandidateKind::Auto && error.is::<NotShelley>() {
+                    tracing::debug!(path = %db.display(), "shelley: foreign candidate: {error}");
+                } else {
+                    record_failure(error, db);
                 }
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), |error| {
+            Err(error.context(format!(
+                "shelley: failed to read {failure_count} selected SQLite store(s)"
+            )))
+        })
     }
 }
 
@@ -423,7 +346,7 @@ impl Connector for ShelleyConnector {
 
     fn scan(&self, ctx: &ScanContext) -> Result<Vec<NormalizedConversation>> {
         let mut convs = Vec::new();
-        Self::scan_candidates(ctx, &mut SourceScanHooks::default(), &mut |conv| {
+        Self::scan_candidates(ctx, &mut |conv| {
             convs.push(conv);
             Ok(())
         })?;
@@ -439,21 +362,11 @@ impl Connector for ShelleyConnector {
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
-        Self::scan_candidates(ctx, &mut SourceScanHooks::default(), on_conversation)
+        Self::scan_candidates(ctx, on_conversation)
     }
 
-    fn supports_source_boundaries(&self) -> bool {
-        true
-    }
-
-    fn scan_with_source_boundaries(
-        &self,
-        ctx: &ScanContext,
-        hooks: &mut SourceScanHooks<'_>,
-        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
-    ) -> Result<()> {
-        Self::scan_candidates(ctx, hooks, on_conversation)
-    }
+    // The trait's no-boundary fallback is intentional. A WAL can appear
+    // after a database-only scan, invalidating any DB-only resume receipt.
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         Self::discover_sources(ctx)
@@ -468,17 +381,15 @@ fn canonical_db_path(db: PathBuf) -> PathBuf {
     std::fs::canonicalize(&db).unwrap_or(db)
 }
 
-fn sidecar_path(db: &Path, suffix: &str) -> PathBuf {
-    let mut name = db
-        .file_name()
-        .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
-    name.push_str(suffix);
-    db.with_file_name(name)
-}
-
 // ---------------------------------------------------------------------------
 // Admission (schema-aware detection)
 // ---------------------------------------------------------------------------
+
+/// A readable database with a foreign or unsupported provider schema is an
+/// admission skip for auto-discovery, distinct from an actual read failure.
+#[derive(Debug, thiserror::Error)]
+#[error("not a Shelley database: {0}")]
+struct NotShelley(String);
 
 struct SchemaPlan {
     conv_cols: HashSet<String>,
@@ -553,8 +464,8 @@ fn admit_database(path: &Path, kind: CandidateKind) -> Result<(Connection, Schem
     for required in ["migrations", "conversations", "messages"] {
         match found.get(required) {
             Some(ty) if ty == "table" => {}
-            Some(ty) => bail!("not a Shelley database: {required} is a {ty}, not a table"),
-            None => bail!("not a Shelley database: missing table {required}"),
+            Some(ty) => bail!(NotShelley(format!("{required} is a {ty}, not a table"))),
+            None => bail!(NotShelley(format!("missing table {required}"))),
         }
     }
 
@@ -563,16 +474,16 @@ fn admit_database(path: &Path, kind: CandidateKind) -> Result<(Connection, Schem
     let migration_cols = table_columns(&conn, "migrations")?;
     for col in REQUIRED_CONV_COLS {
         if !conv_cols.contains(*col) {
-            bail!("not a Shelley database: conversations lacks column {col}");
+            bail!(NotShelley(format!("conversations lacks column {col}")));
         }
     }
     for col in REQUIRED_MSG_COLS {
         if !msg_cols.contains(*col) {
-            bail!("not a Shelley database: messages lacks column {col}");
+            bail!(NotShelley(format!("messages lacks column {col}")));
         }
     }
     if !migration_cols.contains("migration_name") {
-        bail!("not a Shelley database: migrations lacks column migration_name");
+        bail!(NotShelley("migrations lacks column migration_name".into()));
     }
 
     if kind == CandidateKind::Auto {
@@ -583,10 +494,9 @@ fn admit_database(path: &Path, kind: CandidateKind) -> Result<(Connection, Schem
             |row| row.get_typed::<i64>(0),
         )?;
         if base_migrations < 3 {
-            bail!(
-                "not an automatically admissible Shelley database: base migration \
-                 records 001..003 are missing"
-            );
+            bail!(NotShelley(
+                "base migration records 001..003 are missing".into()
+            ));
         }
     }
 
@@ -906,51 +816,39 @@ fn message_activity(conn: &Connection) -> Result<HashMap<String, (i64, Option<i6
         .collect())
 }
 
-#[allow(clippy::too_many_lines)]
+/// Reconstruct complete conversations from one coherent read transaction.
+/// Source commit freshness, rather than provider message timestamps, selects
+/// the database: edits, deletions and backfilled messages can keep old dates.
 fn scan_one_database(
     db_path: &Path,
     kind: CandidateKind,
-    since_ts: Option<i64>,
-) -> Result<Vec<NormalizedConversation>> {
+    on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+) -> Result<()> {
     let (conn, plan) = admit_database(db_path, kind)?;
-    let canonical = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    let canonical = canonical_db_path(db_path.to_path_buf());
     let namespace = database_namespace(&canonical);
 
     conn.read_transaction(|conn| {
         let conversations = load_conversations(conn, &plan)?;
         let activity = message_activity(conn)?;
-        let mut out = Vec::new();
         for conv in conversations {
             let (message_count, last_msg_ts) = activity
                 .get(&conv.conversation_id)
                 .copied()
                 .unwrap_or((0, None));
             if message_count == 0 {
-                // Draft-only or genuinely empty conversation: nothing to index,
-                // and metadata-only records must never create new rows.
+                // Draft-only or genuinely empty conversation: nothing to index.
                 continue;
             }
-            let full = since_ts.is_none_or(|since| {
-                let cutoff = since.saturating_sub(SINCE_OVERLAP_MS);
-                last_msg_ts.is_none_or(|ts| ts >= cutoff)
-                    || conv.created_at.is_some_and(|ts| ts >= cutoff)
-            });
-            let projected = if full {
+            if let Some(projected) =
                 project_conversation(conn, &plan, &conv, &canonical, &namespace, last_msg_ts)?
-            } else {
-                Some(metadata_only_conversation(
-                    &conv,
-                    &canonical,
-                    &namespace,
-                    message_count,
-                    last_msg_ts,
-                ))
-            };
-            if let Some(projected) = projected {
-                out.push(projected);
+            {
+                // Stop immediately on cancellation, before loading the next
+                // conversation. Never retain the entire store's message bodies.
+                on_conversation(projected)?;
             }
         }
-        Ok(out)
+        Ok(())
     })
 }
 
@@ -1053,25 +951,6 @@ fn conversation_shell(
         metadata,
         messages,
     }
-}
-
-fn metadata_only_conversation(
-    conv: &ConvRow,
-    canonical: &Path,
-    namespace: &str,
-    message_count: i64,
-    last_msg_ts: Option<i64>,
-) -> NormalizedConversation {
-    let metadata = conversation_metadata(conv, namespace, message_count, 0, 0, &[], true);
-    conversation_shell(
-        conv,
-        canonical,
-        namespace,
-        conv.slug.clone(),
-        last_msg_ts,
-        metadata,
-        Vec::new(),
-    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1903,6 +1782,8 @@ fn enforce_extra_budget(extra: &mut serde_json::Map<String, Value>) {
 #[cfg(test)]
 #[allow(clippy::similar_names)] // conn/conv/convs fixture bindings are idiomatic here
 mod tests {
+    use super::super::scan::{DiscoveredSourceRole, SourceCompletion, SourceScanHooks};
+    use super::super::sqlite_source::sidecar_path;
     use super::*;
     use frankensqlite::params;
 
@@ -2524,7 +2405,7 @@ mod tests {
     }
 
     #[test]
-    fn incremental_scan_emits_metadata_only_records() {
+    fn changed_database_replays_complete_historical_conversations() {
         let tmp = tempfile::TempDir::new().unwrap();
         let db_path = build_fixture(tmp.path(), "s.db", false);
         let conn = Connection::open(db_path.to_string_lossy().as_ref()).unwrap();
@@ -2558,13 +2439,9 @@ mod tests {
             .iter()
             .find(|c| c.external_id.as_deref().unwrap().ends_with(":c-old"))
             .unwrap();
-        assert!(old.messages.is_empty());
-        assert_eq!(
-            old.metadata
-                .pointer("/shelley/metadata_only")
-                .and_then(Value::as_bool),
-            Some(true)
-        );
+        assert_eq!(old.messages.len(), 1);
+        assert!(old.messages[0].content.contains("ancient history"));
+        assert!(old.metadata.pointer("/shelley/metadata_only").is_none());
         assert_eq!(old.title.as_deref(), Some("old-conv"));
         let new = convs
             .iter()
@@ -2873,62 +2750,34 @@ mod tests {
     }
 
     #[test]
-    fn source_boundaries_complete_only_after_all_conversations() {
+    fn source_boundaries_use_the_streaming_fallback_without_receipts() {
         let tmp = tempfile::TempDir::new().unwrap();
         let db_path = two_conversation_fixture(tmp.path());
         let connector = ShelleyConnector::new();
-        assert!(connector.supports_source_boundaries());
-        let ctx = ScanContext::local_default(db_path.clone(), None);
-
-        let mut completions: Vec<SourceCompletion> = Vec::new();
-        // `emitted` is read by the completion hook and advanced by the
-        // conversation callback, which coexist — share it via Cell.
-        let emitted = std::cell::Cell::new(0usize);
-        let seen_before_completion = std::cell::Cell::new(0usize);
-        {
-            let mut on_complete = |completion: &SourceCompletion| {
-                completions.push(completion.clone());
-                seen_before_completion.set(emitted.get());
-                Ok(())
-            };
-            let mut hooks = SourceScanHooks {
-                should_scan_source: None,
-                on_source_complete: Some(&mut on_complete),
-            };
-            connector
-                .scan_with_source_boundaries(&ctx, &mut hooks, &mut |_conv| {
-                    emitted.set(emitted.get() + 1);
+        assert!(!connector.supports_source_boundaries());
+        let ctx = ScanContext::local_default(db_path, None);
+        let mut emitted = Vec::new();
+        connector
+            .scan_with_source_boundaries(
+                &ctx,
+                &mut SourceScanHooks {
+                    should_scan_source: Some(&mut |_| {
+                        panic!("a DB-only receipt cannot cover a future WAL")
+                    }),
+                    on_source_complete: Some(&mut |_| {
+                        panic!("an incomplete source bundle cannot be certified")
+                    }),
+                },
+                &mut |conv| {
+                    emitted.push(conv);
                     Ok(())
-                })
-                .unwrap();
-        }
-        let emitted = emitted.get();
-        let seen_before_completion = seen_before_completion.get();
-        assert_eq!(emitted, 2);
-        assert_eq!(completions.len(), 1, "one database => one completion");
+                },
+            )
+            .unwrap();
+        assert_eq!(emitted.len(), 2);
         assert_eq!(
-            seen_before_completion, 2,
-            "completion must fire only after BOTH conversations were delivered"
-        );
-        let completion = &completions[0];
-        assert_eq!(completion.conversations_emitted, 2);
-        assert_eq!(completion.source.provider_slug, "shelley");
-        assert_eq!(completion.source.role, DiscoveredSourceRole::SqliteDatabase);
-
-        // Identity must match discover_source_files() exactly.
-        let discovered = connector.discover_source_files(&ctx).unwrap();
-        let primary = &discovered[0];
-        assert_eq!(completion.source.source_path, primary.source_path);
-        assert_eq!(completion.source.provider_slug, primary.provider_slug);
-        assert_eq!(completion.source.origin, primary.origin);
-        assert_eq!(completion.source.size_bytes, primary.size_bytes);
-        assert_eq!(completion.source.modified_at_ms, primary.modified_at_ms);
-        // Required sidecars carry the WAL when one exists on disk.
-        let wal_on_disk = sidecar_path(&db_path, "-wal").is_file();
-        assert_eq!(
-            completion.required_sidecars.is_empty(),
-            !wal_on_disk,
-            "required sidecars must mirror the on-disk WAL presence"
+            serde_json::to_value(&emitted).unwrap(),
+            serde_json::to_value(connector.scan(&ctx).unwrap()).unwrap()
         );
     }
 
@@ -2967,95 +2816,36 @@ mod tests {
     }
 
     #[test]
-    fn skip_predicate_suppresses_parse_and_completion() {
+    fn callback_cancellation_precedes_later_conversation_read_errors() {
         let tmp = tempfile::TempDir::new().unwrap();
         let db_path = two_conversation_fixture(tmp.path());
+        let writer = Connection::open(db_path.to_str().unwrap()).unwrap();
+        writer
+            .execute("UPDATE messages SET sequence_id='invalid' WHERE conversation_id='c2'")
+            .unwrap();
         let connector = ShelleyConnector::new();
-        let ctx = ScanContext::local_default(db_path.clone(), None);
-
-        let mut asked: Vec<PathBuf> = Vec::new();
-        let mut completions = 0usize;
-        let mut emitted = 0usize;
-        {
-            let mut should_scan = |source: &DiscoveredSourceFile| {
-                asked.push(source.source_path.clone());
-                false
-            };
-            let mut on_complete = |_c: &SourceCompletion| {
-                completions += 1;
-                Ok(())
-            };
-            let mut hooks = SourceScanHooks {
-                should_scan_source: Some(&mut should_scan),
-                on_source_complete: Some(&mut on_complete),
-            };
-            connector
-                .scan_with_source_boundaries(&ctx, &mut hooks, &mut |_conv| {
-                    emitted += 1;
-                    Ok(())
-                })
-                .unwrap();
-        }
-        assert_eq!(asked.len(), 1, "predicate consulted once per candidate");
+        let ctx = ScanContext::local_default(db_path, None);
+        let mut emitted = 0;
+        let error = connector
+            .scan_with_callback(&ctx, &mut |_| {
+                emitted += 1;
+                anyhow::bail!("host cancelled before next conversation")
+            })
+            .unwrap_err();
+        assert_eq!(emitted, 1);
+        assert!(error.to_string().contains("host cancelled"));
+        // Continuing instead exposes the malformed second history, after
+        // delivering the first. The collecting API also reports the failure.
+        let mut delivered = 0;
         assert!(
-            asked[0].ends_with("multi.db"),
-            "predicate sees the pre-parse source identity"
-        );
-        assert_eq!(emitted, 0, "skipped source emits no conversations");
-        assert_eq!(completions, 0, "skipped source emits no completion");
-    }
-
-    #[test]
-    fn resume_after_skip_produces_same_conversations_as_clean_scan() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let db_path = two_conversation_fixture(tmp.path());
-        let connector = ShelleyConnector::new();
-        let ctx = ScanContext::local_default(db_path.clone(), None);
-
-        // Clean scan: record the completion fingerprint and conversations.
-        let mut ledger: Option<SourceCompletion> = None;
-        let mut clean_ids: Vec<String> = Vec::new();
-        {
-            let mut on_complete = |completion: &SourceCompletion| {
-                ledger = Some(completion.clone());
-                Ok(())
-            };
-            let mut hooks = SourceScanHooks {
-                should_scan_source: None,
-                on_source_complete: Some(&mut on_complete),
-            };
             connector
-                .scan_with_source_boundaries(&ctx, &mut hooks, &mut |conv| {
-                    clean_ids.push(conv.external_id.clone().unwrap_or_default());
+                .scan_with_callback(&ctx, &mut |_| {
+                    delivered += 1;
                     Ok(())
                 })
-                .unwrap();
-        }
-        let ledger = ledger.expect("clean scan must complete the source");
-        assert_eq!(clean_ids.len(), 2);
-
-        // Resume: the ledger fingerprint still matches => everything skipped.
-        let mut resumed = 0usize;
-        {
-            let mut should_scan = |source: &DiscoveredSourceFile| {
-                !(source.source_path == ledger.source.source_path
-                    && source.size_bytes == ledger.source.size_bytes
-                    && source.modified_at_ms == ledger.source.modified_at_ms)
-            };
-            let mut hooks = SourceScanHooks {
-                should_scan_source: Some(&mut should_scan),
-                on_source_complete: None,
-            };
-            connector
-                .scan_with_source_boundaries(&ctx, &mut hooks, &mut |_conv| {
-                    resumed += 1;
-                    Ok(())
-                })
-                .unwrap();
-        }
-        assert_eq!(
-            resumed, 0,
-            "unchanged source must be fully skipped on resume"
+                .is_err()
         );
+        assert_eq!(delivered, 1);
+        assert!(connector.scan(&ctx).is_err());
     }
 }

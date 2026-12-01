@@ -96,6 +96,13 @@ window is since `v0.4.1` (2026-11-21).
   failures until healthy delivery, propagate callback cancellation immediately,
   and replace database-only resume receipts with the conservative streaming fallback.
 
+- **Shelley: replay complete changed histories and stream coherent snapshots.**
+  Database/WAL freshness now includes historical text and metadata corrections.
+  Emit conversations individually, keep exact DB/WAL selections isolated, and
+  enforce exclusions on the whole source before schema admission. Distinguish
+  foreign schemas from real read failures, preserve healthy sibling delivery,
+  and stop issuing resume receipts that cannot cover a future WAL.
+
 - **Goose: keep native and migrated histories current and isolated.** Read
   complete changed sessions from a coherent database/WAL snapshot and stream
   them individually. Retain native ownership during incremental reconciliation
