@@ -292,13 +292,20 @@ impl AmpConnector {
                         "sourcegraph.amp",
                     ][..],
                 ] {
+                    if let Some(file) = scan_root.mirrored_file_in_store(store)
+                        && is_amp_log_file(&file.path)
+                    {
+                        explicit_roots.push(file);
+                    }
                     if let Some(mirrored) = scan_root.mirrored_store(store)
                         && Self::looks_like_root(&mirrored)
                     {
                         candidates.push(mirrored);
                     }
                 }
-                if candidates.is_empty() {
+                if candidates.is_empty()
+                    && !(scan_root.origin.is_remote() && scan_root.mirrored_source_path.is_some())
+                {
                     Self::append_explicit_roots(&mut candidates, &scan_root.path);
                 }
                 explicit_roots.extend(candidates.into_iter().map(|path| scan_root.with_path(path)));
@@ -483,7 +490,12 @@ impl Connector for AmpConnector {
                         .filter(|id| !id.trim().is_empty())
                         .map(String::from)
                         .or_else(|| {
-                            path.strip_prefix(&root.path).ok().and_then(|rel| {
+                            let identity_root = if root.path.is_file() {
+                                root.path.parent().unwrap_or(&root.path)
+                            } else {
+                                &root.path
+                            };
+                            path.strip_prefix(identity_root).ok().and_then(|rel| {
                                 rel.to_str().map(|s| s.trim_start_matches('/').to_string())
                             })
                         })

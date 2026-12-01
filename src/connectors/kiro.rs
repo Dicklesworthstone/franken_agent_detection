@@ -128,9 +128,27 @@ impl KiroConnector {
             }
         } else {
             for root in &ctx.scan_roots {
+                if let Some(file) = root.mirrored_file_in_store(&[".kiro", "sessions", "cli"])
+                    && file
+                        .path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| {
+                            extension.eq_ignore_ascii_case("jsonl")
+                                || extension.eq_ignore_ascii_case("json")
+                        })
+                {
+                    roots.push(file);
+                    continue;
+                }
                 if let Some(mirrored) = root.mirrored_store(&[".kiro", "sessions", "cli"]) {
                     roots.push(root.with_path(mirrored));
-                } else if let Some(candidate) = Self::scoped_root(&root.path) {
+                    continue;
+                }
+                if root.origin.is_remote() && root.mirrored_source_path.is_some() {
+                    continue;
+                }
+                if let Some(candidate) = Self::scoped_root(&root.path) {
                     roots.push(root.with_path(candidate));
                 }
             }

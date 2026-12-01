@@ -451,12 +451,24 @@ impl CopilotCliConnector {
                     &[".config", "gh", "copilot"][..],
                     &[".local", "share", "github-copilot"][..],
                 ] {
+                    if let Some(file) = scan_root.mirrored_file_in_store(store)
+                        && file
+                            .path
+                            .extension()
+                            .and_then(|extension| extension.to_str())
+                            .is_some_and(|extension| extension == "json" || extension == "jsonl")
+                    {
+                        roots.push(file);
+                        matched_mirror = true;
+                    }
                     if let Some(mirrored) = scan_root.mirrored_store(store) {
                         roots.push(scan_root.with_path(mirrored));
                         matched_mirror = true;
                     }
                 }
-                if matched_mirror {
+                if matched_mirror
+                    || (scan_root.origin.is_remote() && scan_root.mirrored_source_path.is_some())
+                {
                     continue;
                 }
 
@@ -523,7 +535,11 @@ impl CopilotCliConnector {
     /// (`user.message`, `assistant.message`, or events with `role`+`content`
     /// fields) and assemble them into a single conversation per session file.
     #[allow(clippy::too_many_lines)]
-    fn parse_event_log(&self, path: &Path) -> Result<Vec<NormalizedConversation>> {
+    fn parse_event_log(
+        &self,
+        path: &Path,
+        mirror_parent: Option<&str>,
+    ) -> Result<Vec<NormalizedConversation>> {
         let is_jsonl = path
             .extension()
             .and_then(|e| e.to_str())
@@ -540,7 +556,7 @@ impl CopilotCliConnector {
                 return Ok(Vec::new());
             }
             let file = std::fs::File::open(path)?;
-            return self.parse_event_log_jsonl_reader(path, BufReader::new(file));
+            return self.parse_event_log_jsonl_reader(path, BufReader::new(file), mirror_parent);
         }
 
         // Event logs accumulate; enforce the project's 100MB scan cap.
@@ -569,7 +585,11 @@ impl CopilotCliConnector {
             return Ok(self.parse_session_json(&val, path));
         }
 
-        self.parse_event_log_jsonl_reader(path, std::io::Cursor::new(content.into_bytes()))
+        self.parse_event_log_jsonl_reader(
+            path,
+            std::io::Cursor::new(content.into_bytes()),
+            mirror_parent,
+        )
     }
 
     #[allow(clippy::too_many_lines, clippy::unused_self)]
@@ -577,6 +597,7 @@ impl CopilotCliConnector {
         &self,
         path: &Path,
         reader: impl BufRead,
+        mirror_parent: Option<&str>,
     ) -> Result<Vec<NormalizedConversation>> {
         let mut projection = EventProjection::default();
         for line_res in JsonlLines::with_byte_limit(reader, MAX_SCAN_FILE_BYTES) {
@@ -604,11 +625,12 @@ impl CopilotCliConnector {
 
         // Fall back to parent directory name as session ID.
         if session_id.is_none() {
-            session_id = path
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .map(String::from);
+            session_id = mirror_parent.map(String::from).or_else(|| {
+                path.parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(String::from)
+            });
         }
 
         if started_at.is_none() {
@@ -1107,12 +1129,17 @@ impl Connector for CopilotCliConnector {
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
         let sources = Self::discover_sources(ctx)?;
+        let roots = Self::source_roots(ctx);
         for source in sources {
             if !hooks.should_scan(&source) {
                 continue;
             }
             ctx.tick();
-            match self.parse_event_log(&source.source_path) {
+            let mirror_parent = roots
+                .iter()
+                .find(|root| root.path == source.scan_root)
+                .and_then(ScanRoot::mirrored_file_parent_name);
+            match self.parse_event_log(&source.source_path, mirror_parent) {
                 Ok(convs) => {
                     tracing::debug!(
                         file = %source.source_path.display(),
@@ -1758,7 +1785,7 @@ mod tests {
             let reader = BufReader::new(prefix.as_bytes().chain(FailingReader(kind)));
             assert!(
                 connector
-                    .parse_event_log_jsonl_reader(Path::new("events.jsonl"), reader)
+                    .parse_event_log_jsonl_reader(Path::new("events.jsonl"), reader, None)
                     .is_err(),
                 "mid-stream {kind:?} must discard incomplete Copilot CLI event log"
             );
@@ -1773,7 +1800,7 @@ mod tests {
             b"{\"type\":\"assistant.message\",\"content\":\"second valid\",\"timestamp\":1700000001000}\n",
         );
         let convs = connector
-            .parse_event_log_jsonl_reader(Path::new("events.jsonl"), Cursor::new(bytes))
+            .parse_event_log_jsonl_reader(Path::new("events.jsonl"), Cursor::new(bytes), None)
             .expect("corrupt UTF-8 line should be skipped");
         assert_eq!(convs.len(), 1);
         assert_eq!(convs[0].messages.len(), 2);

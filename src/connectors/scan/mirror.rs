@@ -31,6 +31,92 @@ pub(super) fn resolve_file(container: &Path, source: &str) -> Option<PathBuf> {
     fs::symlink_metadata(&path).ok()?.is_file().then_some(path)
 }
 
+/// Resolve one copied file only when its remote parent belongs to the store.
+pub(super) fn resolve_owned_file(
+    container: &Path,
+    source: &str,
+    store: &[&str],
+) -> Option<PathBuf> {
+    if store.is_empty()
+        || store.iter().any(|part| {
+            part.is_empty() || matches!(*part, "." | ".." | "~") || part.contains(['/', '\\', ':'])
+        })
+    {
+        return None;
+    }
+    let parts = source_components(source)?;
+    let parents = parts.get(..parts.len().checked_sub(1)?)?;
+    if !parents.windows(store.len()).any(|window| window == store) {
+        return None;
+    }
+    resolve_file(container, source)
+}
+
+pub(super) fn file_source_parent(source: &str) -> Option<&str> {
+    let parts = source_components(source)?;
+    parts.get(parts.len().checked_sub(2)?).copied()
+}
+
+fn is_amp_or_cline_store(store: &[&str]) -> bool {
+    matches!(
+        store,
+        [".local", "share", "amp"]
+            | ["Library", "Application Support", "amp"]
+            | ["AppData", "Roaming", "amp"]
+            | [".cline", "data", "sessions"]
+            | [
+                ".config",
+                "Code" | "Code - Insiders" | "VSCodium" | "Cursor",
+                "User",
+                "globalStorage",
+                "sourcegraph.amp" | "saoudrizwan.claude-dev" | "rooveterinaryinc.roo-cline",
+            ]
+            | [
+                "Library",
+                "Application Support",
+                "Code" | "Code - Insiders" | "VSCodium" | "Cursor",
+                "User",
+                "globalStorage",
+                "sourcegraph.amp" | "saoudrizwan.claude-dev" | "rooveterinaryinc.roo-cline",
+            ]
+            | [
+                "AppData",
+                "Roaming",
+                "Code" | "Code - Insiders" | "VSCodium" | "Cursor",
+                "User",
+                "globalStorage",
+                "sourcegraph.amp" | "saoudrizwan.claude-dev" | "rooveterinaryinc.roo-cline",
+            ]
+    )
+}
+
+fn is_home_source(source: &str, components: &[&str]) -> bool {
+    matches!(components, ["~"])
+        || (source.starts_with('/') && matches!(components, ["home" | "Users", _] | ["root"]))
+        || matches!(
+            components,
+            [drive, "Users", _]
+                if drive.len() == 2
+                    && drive.as_bytes()[0].is_ascii_alphabetic()
+                    && drive.ends_with(':')
+        )
+}
+
+fn supports_home_mirror(store: &[&str]) -> bool {
+    is_amp_or_cline_store(store)
+        || matches!(
+            store,
+            [".codex", "sessions" | "archived_sessions"]
+                | [".clawdbot", "sessions"]
+                | [".kiro", "sessions", "cli"]
+                | [".local", "share", "muse", "sessions"]
+                | [".copilot", "session-state" | "history-session-state"]
+                | [".config", "gh-copilot"]
+                | [".config", "gh", "copilot"]
+                | [".local", "share", "github-copilot"]
+        )
+}
+
 /// Map source identity to local paths; never join the remote path itself.
 pub(super) fn resolve(container: &Path, source: &str, store: &[&str]) -> Option<PathBuf> {
     if store.is_empty()
@@ -46,31 +132,32 @@ pub(super) fn resolve(container: &Path, source: &str, store: &[&str]) -> Option<
     // A project named `.factory` below `.factory/sessions` is still a
     // selected project, not a new application root needing `sessions/`.
     // Structural connectors use their own subtree/identity handling.
-    let strict_layout = matches!(
-        store,
-        [
-            ".factory"
-                | ".kimi-code"
-                | ".kimi"
-                | ".grok"
-                | ".continue"
-                | ".codex"
-                | ".clawdbot"
-                | ".goose",
-            "sessions",
-        ] | [".prime" | ".pi" | ".omp", "agent", "sessions"]
-            | [".local", "share", "omp" | "muse" | "goose", "sessions"]
-            | [".qwen" | ".claude", "projects"]
-            | [".qwen", "tmp"]
-            | [".kiro", "sessions", "cli"]
-            | [".openhands" | ".openhands-state", "conversations"]
-            | [".codex", "archived_sessions"]
-            | [".copilot", "session-state" | "history-session-state"]
-            | [".config", "gh-copilot"]
-            | [".config", "gh", "copilot"]
-            | [".local", "share", "github-copilot"]
-            | [".gemini", "antigravity" | "antigravity-cli", "brain"]
-    );
+    let strict_layout = is_amp_or_cline_store(store)
+        || matches!(
+            store,
+            [
+                ".factory"
+                    | ".kimi-code"
+                    | ".kimi"
+                    | ".grok"
+                    | ".continue"
+                    | ".codex"
+                    | ".clawdbot"
+                    | ".goose",
+                "sessions",
+            ] | [".prime" | ".pi" | ".omp", "agent", "sessions"]
+                | [".local", "share", "omp" | "muse" | "goose", "sessions"]
+                | [".qwen" | ".claude", "projects"]
+                | [".qwen", "tmp"]
+                | [".kiro", "sessions", "cli"]
+                | [".openhands" | ".openhands-state", "conversations"]
+                | [".codex", "archived_sessions"]
+                | [".copilot", "session-state" | "history-session-state"]
+                | [".config", "gh-copilot"]
+                | [".config", "gh", "copilot"]
+                | [".local", "share", "github-copilot"]
+                | [".gemini", "antigravity" | "antigravity-cli", "brain"]
+        );
     let matched = if strict_layout
         && components
             .windows(store.len())
@@ -82,13 +169,9 @@ pub(super) fn resolve(container: &Path, source: &str, store: &[&str]) -> Option<
             .rev()
             .find(|&len| components.ends_with(&store[..len]))
             .or_else(|| {
-                // A complete home mirror can own both Codex stores. Resolve
-                // only its direct .codex child inside the selected copy.
-                let home = matches!(components.as_slice(), ["~"] | ["home" | "Users", _])
-                    || (source.starts_with('/') && components.as_slice() == ["root"])
-                    || matches!(components.as_slice(), [drive, "Users", _] if drive.ends_with(':'));
-                (home && matches!(store, [".codex", "sessions" | "archived_sessions"]))
-                    .then_some(0)
+                // A copied home owns only stores beneath that selected copy,
+                // never native-looking siblings in its transport container.
+                (is_home_source(source, &components) && supports_home_mirror(store)).then_some(0)
             })?
     };
     let leaf = container.join(components.last()?);

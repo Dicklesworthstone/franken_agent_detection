@@ -156,10 +156,23 @@ impl MuseConnector {
         } else {
             ctx.scan_roots
                 .iter()
-                .map(|scan_root| {
-                    scan_root
-                        .mirrored_store(&[".local", "share", "muse", "sessions"])
-                        .map_or_else(|| scan_root.clone(), |path| scan_root.with_path(path))
+                .filter_map(|scan_root| {
+                    if scan_root.origin.is_remote() && scan_root.mirrored_source_path.is_some() {
+                        scan_root
+                            .mirrored_file_in_store(&[".local", "share", "muse", "sessions"])
+                            .filter(|root| {
+                                root.path
+                                    .file_name()
+                                    .is_some_and(|name| name == SESSION_FILE)
+                            })
+                            .or_else(|| {
+                                scan_root
+                                    .mirrored_store(&[".local", "share", "muse", "sessions"])
+                                    .map(|path| scan_root.with_path(path))
+                            })
+                    } else {
+                        Some(scan_root.clone())
+                    }
                 })
                 .collect()
         };
@@ -529,8 +542,16 @@ fn push_message(
     });
 }
 
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 fn parse_session(session_file: &Path) -> Result<Option<NormalizedConversation>> {
+    parse_session_with_parent(session_file, None)
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_session_with_parent(
+    session_file: &Path,
+    mirror_parent: Option<&str>,
+) -> Result<Option<NormalizedConversation>> {
     let records = read_records(session_file)?;
     if records.is_empty() {
         return Ok(None);
@@ -539,6 +560,7 @@ fn parse_session(session_file: &Path) -> Result<Option<NormalizedConversation>> 
     let external_id = records
         .iter()
         .find_map(|r| r.stream_id.clone())
+        .or_else(|| mirror_parent.map(String::from))
         .or_else(|| {
             session_file
                 .parent()
@@ -810,17 +832,18 @@ fn scan_muse_with_hooks(
                 continue;
             }
             ctx.tick();
-            let conversation = match parse_session(&session_file) {
-                Ok(conversation) => conversation,
-                Err(error) => {
-                    tracing::warn!(
-                        transcript = %session_file.display(),
-                        error = %format_args!("{error:#}"),
-                        "muse: skipping failed transcript"
-                    );
-                    continue;
-                }
-            };
+            let conversation =
+                match parse_session_with_parent(&session_file, root.mirrored_file_parent_name()) {
+                    Ok(conversation) => conversation,
+                    Err(error) => {
+                        tracing::warn!(
+                            transcript = %session_file.display(),
+                            error = %format_args!("{error:#}"),
+                            "muse: skipping failed transcript"
+                        );
+                        continue;
+                    }
+                };
             if let Some(mut conversation) = conversation {
                 root.apply_workspace_rewrite(&mut conversation);
                 on_conversation(conversation).with_context(|| {

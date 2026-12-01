@@ -89,6 +89,14 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Amp, Clawdbot, Cline, Copilot CLI, Kiro and Muse: isolate remote mirrors.**
+  Explicit remote source identities no longer fall back to unrelated container
+  histories when the selection is missing, malformed, foreign or symlinked.
+  Retain valid store, subtree and whole-home copies, and admit individually
+  copied sessions without widening their scope. Preserve copied-file parent
+  identities for Cline, Muse and Copilot CLI; keep Cline tasks named `settings`
+  isolated and prevent Clawdbot exact-file roots from reading sibling sessions.
+
 - **Devin: ingest changed SQLite histories without losing old-session edits.**
   Select database/WAL changes together, discover and exclude the complete source,
   and stream full conversations from one read transaction. Exact file events and

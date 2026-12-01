@@ -328,6 +328,16 @@ working directory. The existing infallible Pi `discover_sources` and durable
 `store_diagnostics` helpers log invalid-policy errors and return no sources;
 `pi_wire::try_discover_sources` exposes the discovery error to direct callers.
 
+Amp, Clawdbot, Cline, Copilot CLI, Kiro and Muse treat explicit remote source
+metadata as authoritative. Missing, malformed, foreign or symlinked selections
+do not scan unrelated histories in the mirror container. Valid provider stores,
+selected subtrees and recognized Linux, macOS and Windows home mirrors retain
+their scope. Individually copied session files select only the admitted file;
+Cline, Muse and Copilot CLI retain their original remote parent identity when
+using parent-derived fallback IDs. Cline task directories named `settings` or
+`settings.json` remain isolated, and Clawdbot exact-file roots do not expand to
+sibling sessions.
+
 Claude Code, Factory, Kimi, Kiro, Clawdbot, Vibe, OpenClaw, Muse, Grok, Prime and
 Gemini stop reading a transcript after an underlying I/O error and discard its
 incomplete contents.

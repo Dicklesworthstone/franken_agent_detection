@@ -149,6 +149,28 @@ impl ScanRoot {
         mirror::resolve_file(&self.path, self.mirrored_source_path.as_deref()?)
     }
 
+    /// Resolve an exact mirrored file after checking its provider-owned parent.
+    /// Retain remote identity for parsers whose fallback session ID is the
+    /// original parent directory; it is never used as a local path.
+    pub(crate) fn mirrored_file_in_store(&self, store: &[&str]) -> Option<Self> {
+        if !self.origin.is_remote() {
+            return None;
+        }
+        let source = self.mirrored_source_path.as_deref()?;
+        let path = mirror::resolve_owned_file(&self.path, source, store)?;
+        let mut root = self.with_path(path);
+        root.mirrored_source_path
+            .clone_from(&self.mirrored_source_path);
+        Some(root)
+    }
+
+    pub(crate) fn mirrored_file_parent_name(&self) -> Option<&str> {
+        if !self.origin.is_remote() || !self.path.is_file() {
+            return None;
+        }
+        mirror::file_source_parent(self.mirrored_source_path.as_deref()?)
+    }
+
     /// Get or build the cached rewrite trie.
     fn get_trie(&self) -> Option<&PathTrie> {
         let (mappings, trie) = self.rewrite_trie.get_or_init(|| {

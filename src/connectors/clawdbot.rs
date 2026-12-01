@@ -110,8 +110,22 @@ impl ClawdbotConnector {
             }
         } else {
             for root in &ctx.scan_roots {
+                if let Some(file) = root.mirrored_file_in_store(&[".clawdbot", "sessions"])
+                    && file
+                        .path
+                        .extension()
+                        .is_some_and(|extension| extension == "jsonl")
+                {
+                    roots.push(file);
+                    continue;
+                }
                 if let Some(mirrored) = root.mirrored_store(&[".clawdbot", "sessions"]) {
                     roots.push(root.with_path(mirrored));
+                    continue;
+                }
+                // Mirror identity is an explicit selection. An unresolved or
+                // invalid copy must not select native-looking sibling stores.
+                if root.origin.is_remote() && root.mirrored_source_path.is_some() {
                     continue;
                 }
                 let candidate = root.path.join(".clawdbot").join("sessions");
@@ -135,13 +149,9 @@ impl ClawdbotConnector {
         // sources (double mirroring downstream).
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
         let mut out = Vec::new();
-        for mut root in Self::source_roots(ctx) {
+        for root in Self::source_roots(ctx) {
             if path_is_excluded(&root.path, &excluded_paths) {
                 continue;
-            }
-            if root.path.is_file() {
-                let parent = root.path.parent().unwrap_or(&root.path).to_path_buf();
-                root = root.with_path(parent);
             }
             for file in Self::session_files(&root.path) {
                 if path_is_excluded(&file, &excluded_paths) {
@@ -397,13 +407,9 @@ impl Connector for ClawdbotConnector {
         // file once per covering root.
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
 
-        for mut root in roots {
+        for root in roots {
             if path_is_excluded(&root.path, &excluded_paths) {
                 continue;
-            }
-            if root.path.is_file() {
-                let parent = root.path.parent().unwrap_or(&root.path).to_path_buf();
-                root = root.with_path(parent);
             }
 
             let files = Self::session_files(&root.path);
@@ -439,7 +445,12 @@ impl Connector for ClawdbotConnector {
                     }
                 };
                 let reader = std::io::BufReader::new(file_handle);
-                if let Some(mut conv) = Self::parse_session_reader(&root.path, &file, reader) {
+                let identity_root = if root.path.is_file() {
+                    root.path.parent().unwrap_or(&root.path)
+                } else {
+                    &root.path
+                };
+                if let Some(mut conv) = Self::parse_session_reader(identity_root, &file, reader) {
                     root.apply_workspace_rewrite(&mut conv);
                     on_conversation(conv)?;
                     if !discovered.fs_metadata_changed() {

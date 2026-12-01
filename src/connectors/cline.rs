@@ -380,6 +380,7 @@ impl ClineConnector {
             })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let override_root = Self::normalize_root_path(&ctx.data_dir);
         let mut roots: Vec<ScanRoot> = if ctx.use_default_detection() {
@@ -451,11 +452,39 @@ impl ClineConnector {
                     &["AppData", "Roaming", "VSCodium", "User", "globalStorage"][..],
                     &["AppData", "Roaming", "Cursor", "User", "globalStorage"][..],
                 ] {
-                    if let Some(mirrored) = root.mirrored_store(store) {
-                        Self::append_explicit_roots(&mut paths, &mirrored);
+                    if store == [".cline", "data", "sessions"] {
+                        if let Some(file) = root.mirrored_file_in_store(store)
+                            && (Self::sdk_message_id(&file.path).is_some()
+                                || Self::sdk_manifest_source(&file.path).is_some())
+                        {
+                            explicit.push(file);
+                        }
+                        if let Some(mirrored) = root.mirrored_store(store) {
+                            paths.push(mirrored);
+                        }
+                    } else {
+                        // Extension-owned stores retain ownership when the
+                        // copied source selects an individual task subtree.
+                        for extension in CLINE_EXTENSIONS {
+                            let mut extension_store = store.to_vec();
+                            extension_store.push(extension);
+                            if let Some(file) = root.mirrored_file_in_store(&extension_store)
+                                && Self::is_message_path(&file.path)
+                            {
+                                explicit.push(file);
+                            }
+                            if let Some(mirrored) = root.mirrored_store(&extension_store) {
+                                // This path is already a selected provider scope.
+                                // Native settings-path normalization would widen
+                                // a task literally named settings to its parent.
+                                paths.push(mirrored);
+                            }
+                        }
                     }
                 }
-                Self::append_explicit_roots(&mut paths, &root.path);
+                if !(root.origin.is_remote() && root.mirrored_source_path.is_some()) {
+                    Self::append_explicit_roots(&mut paths, &root.path);
+                }
                 explicit.extend(paths.into_iter().map(|path| root.with_path(path)));
             }
             explicit
@@ -740,7 +769,11 @@ fn is_migrated_sdk(manifest: &Value) -> bool {
 
 fn parse_source_group(source: &ClineSource) -> Option<NormalizedConversation> {
     if !source.sdk {
-        return parse_legacy_session(&source.primary.source_path);
+        let mut conversation = parse_legacy_session(&source.primary.source_path)?;
+        if let Some(task_id) = source.root.mirrored_file_parent_name() {
+            conversation.external_id = Some(task_id.to_owned());
+        }
+        return Some(conversation);
     }
     let Some(mut sdk) = parse_sdk_session(&source.primary.source_path) else {
         // A partial/invalid SDK write must not hide the readable original.
