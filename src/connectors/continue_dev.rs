@@ -59,8 +59,18 @@ impl ContinueConnector {
     }
 
     fn expand_root(root: &ScanRoot) -> Vec<ScanRoot> {
-        if let Some(mirrored) = root.mirrored_store(&[".continue", "sessions"]) {
-            return vec![root.with_path(mirrored)];
+        if root.origin.is_remote() && root.mirrored_source_path.is_some() {
+            if fs::symlink_metadata(&root.path).is_ok_and(|metadata| metadata.is_file()) {
+                return vec![root.with_path(root.path.clone())];
+            }
+            return root
+                .mirrored_file_in_store(&[".continue", "sessions"])
+                .or_else(|| {
+                    root.mirrored_store(&[".continue", "sessions"])
+                        .map(|path| root.with_path(path))
+                })
+                .into_iter()
+                .collect();
         }
         if root.path.is_file() {
             return vec![root.clone()];

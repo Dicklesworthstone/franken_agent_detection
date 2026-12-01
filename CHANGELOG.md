@@ -89,6 +89,14 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Continue, OpenClaw and OpenCode: isolate selected remote stores.**
+  Reject unresolved, foreign and symlinked mirror selections without scanning
+  transport siblings or unrelated local OpenCode databases. Preserve valid
+  home, store, subtree and exact-file copies with their workspace mappings.
+  OpenClaw agent/session copies retain their remote agent identity, and exact
+  database selections stay separate from neighboring JSONL histories.
+  OpenCode legacy discovery and streaming now use the same selected roots.
+
 - **Cline: refresh metadata changes and preserve selected history integrity.**
   Re-read complete native and migrated tasks after legacy metadata-only updates.
   Exact native metadata creation, update and deletion events stay scoped, with

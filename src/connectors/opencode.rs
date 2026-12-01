@@ -282,6 +282,43 @@ impl OpenCodeConnector {
         }
     }
 
+    /// An explicit mirror names one native store or database. Transport
+    /// siblings and the local data directory are not additional candidates.
+    fn mirrored_sqlite_roots(root: &ScanRoot) -> Vec<ScanRoot> {
+        let mut roots = Vec::new();
+        for store in [
+            &[".local", "share", "opencode"][..],
+            &[".config", "opencode"][..],
+            &["Library", "Application Support", "opencode"][..],
+            &["AppData", "Roaming", "opencode"][..],
+        ] {
+            let database = match root.mirrored_source_suffix(store).as_deref() {
+                Some(["opencode.db"]) => root.mirrored_file_in_store(store),
+                Some(["opencode.db-wal"]) => root
+                    .mirrored_source_path
+                    .as_deref()
+                    .and_then(|source| source.strip_suffix("-wal"))
+                    .and_then(|source| {
+                        root.clone()
+                            .with_mirrored_source_path(source)
+                            .mirrored_file_in_store(store)
+                    }),
+                Some([]) | None => root.mirrored_store(store).and_then(|directory| {
+                    let database = directory.join("opencode.db");
+                    fs::symlink_metadata(&database)
+                        .is_ok_and(|metadata| metadata.is_file())
+                        .then(|| root.with_path(database))
+                }),
+                // A copied legacy JSON subtree cannot select a sibling DB.
+                Some(_) => None,
+            };
+            if let Some(database) = database {
+                roots.push(database);
+            }
+        }
+        roots
+    }
+
     fn sqlite_sources(ctx: &ScanContext, excluded_paths: &[PathBuf]) -> Vec<SqliteSource> {
         let mut candidates: Vec<ScanRoot> = Vec::new();
         let wal_events_only = Self::only_wal_events(ctx);
@@ -294,6 +331,7 @@ impl OpenCodeConnector {
         };
 
         if (!wal_events_only || ctx.use_default_detection())
+            && Self::allow_local_default_dbs(ctx)
             && !ctx.data_dir.as_os_str().is_empty()
             && !path_is_excluded(&ctx.data_dir, excluded_paths)
         {
@@ -309,6 +347,17 @@ impl OpenCodeConnector {
             if path_is_excluded(&scan_root.path, excluded_paths) {
                 continue;
             }
+            let exact_file =
+                fs::symlink_metadata(&scan_root.path).is_ok_and(|metadata| metadata.is_file());
+            let exact_wal = !scan_root.path.is_dir() && database_for_wal(&scan_root.path).is_some();
+            if scan_root.origin.is_remote()
+                && scan_root.mirrored_source_path.is_some()
+                && !exact_file
+                && !exact_wal
+            {
+                candidates.extend(Self::mirrored_sqlite_roots(scan_root));
+                continue;
+            }
             if database_for_wal(&scan_root.path).is_some() {
                 if let Some(db) = wal_database(&scan_root.path) {
                     candidates.push(scan_root.with_path(db));
@@ -316,16 +365,6 @@ impl OpenCodeConnector {
                 continue;
             }
             let mut paths = Vec::new();
-            for store in [
-                &[".local", "share", "opencode"][..],
-                &[".config", "opencode"][..],
-                &["Library", "Application Support", "opencode"][..],
-                &["AppData", "Roaming", "opencode"][..],
-            ] {
-                if let Some(mirrored) = scan_root.mirrored_store(store) {
-                    paths.push(mirrored.join("opencode.db"));
-                }
-            }
             Self::append_explicit_db_candidates(&mut paths, &scan_root.path);
             candidates.extend(paths.into_iter().map(|path| scan_root.with_path(path)));
         }
@@ -358,22 +397,29 @@ impl OpenCodeConnector {
                 storage_roots.push(ScanRoot::local(root));
             }
         } else {
-            if ctx.data_dir.exists() && looks_like_opencode_storage(&ctx.data_dir) {
+            if Self::allow_local_default_dbs(ctx)
+                && ctx.data_dir.exists()
+                && looks_like_opencode_storage(&ctx.data_dir)
+            {
                 storage_roots.push(ScanRoot::local(ctx.data_dir.clone()));
             }
             for scan_root in &ctx.scan_roots {
-                let mut candidates = vec![scan_root.path.clone()];
-                for store in [
-                    &[".local", "share", "opencode", "storage"][..],
-                    &[".config", "opencode", "storage"][..],
-                    &["Library", "Application Support", "opencode", "storage"][..],
-                    &["AppData", "Roaming", "opencode", "storage"][..],
-                ] {
-                    if let Some(mirrored) = scan_root.mirrored_store(store) {
-                        candidates.push(mirrored);
+                let mut candidates = Vec::new();
+                if scan_root.origin.is_remote() && scan_root.mirrored_source_path.is_some() {
+                    for store in [
+                        &[".local", "share", "opencode", "storage"][..],
+                        &[".config", "opencode", "storage"][..],
+                        &["Library", "Application Support", "opencode", "storage"][..],
+                        &["AppData", "Roaming", "opencode", "storage"][..],
+                    ] {
+                        if let Some(mirrored) = scan_root.mirrored_store(store) {
+                            candidates.push(mirrored);
+                        }
                     }
+                } else {
+                    candidates.push(scan_root.path.clone());
+                    Self::append_explicit_storage_candidates(&mut candidates, &scan_root.path);
                 }
-                Self::append_explicit_storage_candidates(&mut candidates, &scan_root.path);
                 for candidate in candidates {
                     if candidate.exists() && looks_like_opencode_storage(&candidate) {
                         storage_roots.push(scan_root.with_path(candidate));
@@ -1293,58 +1339,16 @@ impl Connector for OpenCodeConnector {
         let mut seen_ids: HashSet<String> = seen_db_session_ids;
 
         // --- Phase 2: Fall back to JSON file storage (pre-v1.2) ---
-        let mut storage_roots: Vec<PathBuf> = Vec::new();
-        if ctx.use_default_detection() {
-            if ctx.data_dir.exists() && looks_like_opencode_storage(&ctx.data_dir) {
-                storage_roots.push(ctx.data_dir.clone());
-            } else if let Some(root) = Self::storage_root() {
-                storage_roots.push(root);
-            }
-        } else {
-            if ctx.data_dir.exists()
-                && !path_is_excluded(&ctx.data_dir, &excluded_paths)
-                && looks_like_opencode_storage(&ctx.data_dir)
-            {
-                storage_roots.push(ctx.data_dir.clone());
-            }
-            for scan_root in &ctx.scan_roots {
-                if path_is_excluded(&scan_root.path, &excluded_paths) {
-                    continue;
-                }
-                let mut candidates = vec![scan_root.path.clone()];
-                for store in [
-                    &[".local", "share", "opencode", "storage"][..],
-                    &[".config", "opencode", "storage"][..],
-                    &["Library", "Application Support", "opencode", "storage"][..],
-                    &["AppData", "Roaming", "opencode", "storage"][..],
-                ] {
-                    if let Some(mirrored) = scan_root.mirrored_store(store) {
-                        candidates.push(mirrored);
-                    }
-                }
-                Self::append_explicit_storage_candidates(&mut candidates, &scan_root.path);
-                for candidate in candidates {
-                    if candidate.exists()
-                        && !path_is_excluded(&candidate, &excluded_paths)
-                        && looks_like_opencode_storage(&candidate)
-                    {
-                        storage_roots.push(candidate);
-                    }
-                }
-            }
-        }
-
-        storage_roots.retain(|root| !path_is_excluded(root, &excluded_paths));
-
-        storage_roots.sort();
-        storage_roots.dedup();
-
+        // Use the same scoped roots as discovery, retaining their provenance.
         let mut seen_session_files: HashSet<PathBuf> = HashSet::new();
 
-        for storage_root in storage_roots {
-            let session_dir = storage_root.join("session");
-            let message_dir = storage_root.join("message");
-            let part_dir = storage_root.join("part");
+        for root in Self::storage_source_roots(ctx) {
+            if path_is_excluded(&root.path, &excluded_paths) {
+                continue;
+            }
+            let session_dir = root.path.join("session");
+            let message_dir = root.path.join("message");
+            let part_dir = root.path.join("part");
 
             if !session_dir.exists() || path_is_excluded(&session_dir, &excluded_paths) {
                 continue;
@@ -1444,7 +1448,7 @@ impl Connector for OpenCodeConnector {
                     }),
                     messages,
                 };
-                ctx.apply_workspace_rewrite_for_path(&session_file, &mut conv);
+                root.apply_workspace_rewrite(&mut conv);
                 on_conversation(conv)?;
             }
         }
@@ -5564,5 +5568,246 @@ mod tests {
                 .and_then(serde_json::Value::as_u64),
             Some(1)
         );
+    }
+
+    fn mirror_scope_context(container: &Path, source: &str, data_dir: PathBuf) -> ScanContext {
+        ScanContext::with_roots(
+            data_dir,
+            vec![
+                ScanRoot::remote(
+                    container.to_path_buf(),
+                    crate::types::Origin::remote("selected-host"),
+                    Some(crate::types::Platform::Linux),
+                )
+                .with_mirrored_source_path(source)
+                .with_rewrite("/remote", "/local"),
+            ],
+            None,
+        )
+    }
+
+    fn seed_scope_database(directory: &Path, id: &str) -> PathBuf {
+        fs::create_dir_all(directory).unwrap();
+        let database = create_test_sqlite_db(directory);
+        let writer = open_test_connection(&database);
+        writer
+            .execute_compat(
+                "INSERT INTO session (id, title, directory) VALUES (?1, ?2, ?3)",
+                params![id, id, "/remote/project"],
+            )
+            .unwrap();
+        insert_v1_text_message(&writer, id, "message", "user", id);
+        drop(writer);
+        database
+    }
+
+    fn seed_scope_legacy(storage: &Path, id: &str) -> PathBuf {
+        write_session(
+            storage,
+            "project",
+            &json!({
+                "id": id, "title": id, "directory": "/remote/project",
+            }),
+        );
+        write_message(
+            storage,
+            id,
+            &json!({
+                "id": format!("message-{id}"), "sessionID": id, "role": "user",
+            }),
+        );
+        write_part(
+            storage,
+            &format!("message-{id}"),
+            &json!({
+                "id": format!("part-{id}"), "type": "text", "text": id,
+            }),
+        );
+        storage.join("session/project").join(format!("{id}.json"))
+    }
+
+    #[test]
+    fn mirror_scope_preserves_owned_databases_without_local_or_transport_fallbacks() {
+        for (source, relative) in [
+            ("~/.local/share/opencode", "opencode/opencode.db"),
+            ("~/.local/share/opencode/", "opencode.db"),
+            ("~/.config/opencode", "opencode/opencode.db"),
+            (
+                "~/Library/Application Support/opencode",
+                "opencode/opencode.db",
+            ),
+            (
+                r"C:\Users\alice\AppData\Roaming\opencode",
+                "opencode/opencode.db",
+            ),
+            ("~/.local/share/opencode/opencode.db", "opencode.db"),
+            ("~/.local/share/opencode/opencode.db-wal", "opencode.db"),
+            ("/home/alice", "alice/.local/share/opencode/opencode.db"),
+            ("/home/alice/", ".local/share/opencode/opencode.db"),
+        ] {
+            let temp = TempDir::new().unwrap();
+            let container = temp.path().join("opaque");
+            let selected = container.join(relative);
+            seed_scope_database(selected.parent().unwrap(), "selected");
+            let local = temp.path().join("local");
+            seed_scope_database(&local, "unrelated-local");
+            if selected != container.join("opencode.db") {
+                seed_scope_database(&container, "unrelated-transport");
+            }
+            let ctx = mirror_scope_context(&container, source, local);
+            let sources = OpenCodeConnector::sqlite_sources(&ctx, &[]);
+            assert_eq!(sources.len(), 1, "{source}");
+            assert_eq!(sources[0].database.source_path, selected);
+            assert_eq!(
+                sources[0].database.origin,
+                crate::types::Origin::remote("selected-host")
+            );
+            let discovered = OpenCodeConnector.discover_source_files(&ctx).unwrap();
+            assert!(
+                discovered
+                    .iter()
+                    .all(|file| file.source_path.parent() == selected.parent())
+            );
+            let conversations = OpenCodeConnector.scan(&ctx).unwrap();
+            assert_eq!(conversations.len(), 1, "{source}");
+            assert_eq!(conversations[0].source_path, selected);
+            assert_eq!(conversations[0].external_id.as_deref(), Some("selected"));
+            assert_eq!(
+                conversations[0].workspace,
+                Some(PathBuf::from("/local/project"))
+            );
+        }
+    }
+
+    #[test]
+    fn mirror_scope_rejects_missing_malformed_and_foreign_sources() {
+        let temp = TempDir::new().unwrap();
+        let container = temp.path().join("opaque");
+        seed_scope_database(&container, "transport");
+        seed_scope_database(&container.join(".local/share/opencode"), "native-decoy");
+        let local = temp.path().join("local");
+        seed_scope_database(&local, "unrelated-local");
+        seed_scope_legacy(&container.join("storage"), "legacy-decoy");
+        for source in [
+            "~/.local/share/opencode/missing",
+            "~/.local/share/opencode/missing/opencode.db",
+            "~/.local/share/opencode/../opencode",
+            "~/.local/share/opencode/./storage",
+            "~/.local/share/opencode/bad\nselection",
+            "~/.local/share/opencode-backup/",
+            "~/.other/opencode/",
+        ] {
+            let ctx = mirror_scope_context(&container, source, local.clone());
+            assert!(
+                OpenCodeConnector::sqlite_sources(&ctx, &[]).is_empty(),
+                "{source}"
+            );
+            assert!(
+                OpenCodeConnector
+                    .discover_source_files(&ctx)
+                    .unwrap()
+                    .is_empty(),
+                "{source}"
+            );
+            assert!(OpenCodeConnector.scan(&ctx).unwrap().is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn mirror_scope_legacy_discovery_and_streaming_share_one_root() {
+        let temp = TempDir::new().unwrap();
+        let container = temp.path().join("opaque");
+        let selected = seed_scope_legacy(&container.join("storage"), "selected");
+        seed_scope_legacy(&container, "unrelated-transport");
+        seed_scope_database(&container, "unrelated-database");
+        let local = temp.path().join("local");
+        seed_scope_legacy(&local, "unrelated-local");
+        let ctx = mirror_scope_context(&container, "~/.local/share/opencode/storage", local);
+        let sources = OpenCodeConnector.discover_source_files(&ctx).unwrap();
+        assert!(
+            sources
+                .iter()
+                .all(|file| file.source_path.starts_with(container.join("storage")))
+        );
+        assert!(sources.iter().any(|file| file.source_path == selected));
+        assert!(
+            sources
+                .iter()
+                .all(|file| file.origin == crate::types::Origin::remote("selected-host"))
+        );
+        let conversations = OpenCodeConnector.scan(&ctx).unwrap();
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].source_path, selected);
+        assert_eq!(
+            conversations[0].workspace,
+            Some(PathBuf::from("/local/project"))
+        );
+        let mut streamed = Vec::new();
+        OpenCodeConnector
+            .scan_with_callback(&ctx, &mut |conversation| {
+                streamed.push(conversation);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&conversations).unwrap(),
+            serde_json::to_value(streamed).unwrap()
+        );
+    }
+
+    #[test]
+    fn mirror_scope_incomplete_legacy_subtree_never_selects_a_sibling_database_or_store() {
+        let temp = TempDir::new().unwrap();
+        let container = temp.path().join("opaque");
+        fs::create_dir_all(container.join("project")).unwrap();
+        seed_scope_legacy(&container, "unrelated-transport");
+        seed_scope_database(&container, "unrelated-database");
+        let ctx = mirror_scope_context(
+            &container,
+            "~/.local/share/opencode/storage/session/project",
+            PathBuf::new(),
+        );
+        assert!(
+            OpenCodeConnector
+                .discover_source_files(&ctx)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(OpenCodeConnector.scan(&ctx).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mirror_scope_rejects_symlinked_database_and_store_leaves() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let actual = seed_scope_database(&temp.path().join("actual"), "outside");
+        let container = temp.path().join("opaque");
+        fs::create_dir_all(&container).unwrap();
+        symlink(&actual, container.join("opencode.db")).unwrap();
+        seed_scope_legacy(&container.join("storage"), "unrelated-legacy");
+        let ctx = mirror_scope_context(
+            &container,
+            "~/.local/share/opencode/opencode.db",
+            PathBuf::new(),
+        );
+        assert!(
+            OpenCodeConnector
+                .discover_source_files(&ctx)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(OpenCodeConnector.scan(&ctx).unwrap().is_empty());
+        fs::remove_file(container.join("opencode.db")).unwrap();
+        symlink(actual.parent().unwrap(), container.join("opencode")).unwrap();
+        let ctx = mirror_scope_context(&container, "~/.local/share/opencode", PathBuf::new());
+        assert!(
+            OpenCodeConnector
+                .discover_source_files(&ctx)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(OpenCodeConnector.scan(&ctx).unwrap().is_empty());
     }
 }

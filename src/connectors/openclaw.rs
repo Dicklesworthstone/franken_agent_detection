@@ -337,6 +337,64 @@ impl OpenClawConnector {
         out
     }
 
+    fn mirrored_agent_name(root: &ScanRoot) -> Option<String> {
+        root.mirrored_source_suffix(&[".openclaw", "agents"])
+            .and_then(|suffix| suffix.first().map(|name| (*name).to_string()))
+            .or_else(|| {
+                root.mirrored_source_suffix(&[".openclaw", "sessions"])
+                    .map(|_| "openclaw".to_string())
+            })
+    }
+
+    fn with_mirrored_identity(root: &ScanRoot, path: PathBuf) -> ScanRoot {
+        let mut derived = root.with_path(path);
+        derived
+            .mirrored_source_path
+            .clone_from(&root.mirrored_source_path);
+        derived
+    }
+
+    fn mirrored_session_roots(root: &ScanRoot) -> Vec<ScanRoot> {
+        if let Some(suffix) = root.mirrored_source_suffix(&[".openclaw", "agents"])
+            && let Some(agent) = suffix.first()
+        {
+            // A selected agent owns its sessions tree; an agent/ SQLite
+            // subtree never authorizes neighboring legacy transcripts.
+            if suffix.len() != 1 && suffix.get(1) != Some(&"sessions") {
+                return Vec::new();
+            }
+            let store = [".openclaw", "agents", *agent, "sessions"];
+            return root
+                .mirrored_file_in_store(&store)
+                .or_else(|| {
+                    root.mirrored_store(&store)
+                        .map(|path| Self::with_mirrored_identity(root, path))
+                })
+                .into_iter()
+                .collect();
+        }
+
+        let mut roots = Vec::new();
+        if let Some(agents) = root.mirrored_store(&[".openclaw", "agents"]) {
+            roots.extend(
+                Self::find_agent_session_dirs_at(&agents)
+                    .into_iter()
+                    .filter(|path| {
+                        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+                    })
+                    .map(|path| root.with_path(path)),
+            );
+        }
+        let sessions = root
+            .mirrored_file_in_store(&[".openclaw", "sessions"])
+            .or_else(|| {
+                root.mirrored_store(&[".openclaw", "sessions"])
+                    .map(|path| Self::with_mirrored_identity(root, path))
+            });
+        roots.extend(sessions);
+        roots
+    }
+
     fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let mut roots: Vec<ScanRoot> = Vec::new();
         if ctx.use_default_detection() {
@@ -362,21 +420,18 @@ impl OpenClawConnector {
             }
         } else {
             for root in &ctx.scan_roots {
-                let mirrored_agents = root.mirrored_store(&[".openclaw", "agents"]);
-                let mirrored_sessions = root.mirrored_store(&[".openclaw", "sessions"]);
-                let candidates = if mirrored_agents.is_none() && mirrored_sessions.is_none() {
-                    Self::roots_from_scan_path(&root.path)
+                if root.origin.is_remote()
+                    && root.mirrored_source_path.is_some()
+                    && !fs::symlink_metadata(&root.path).is_ok_and(|metadata| metadata.is_file())
+                {
+                    roots.extend(Self::mirrored_session_roots(root));
                 } else {
-                    let mut candidates = Vec::new();
-                    if let Some(agents) = mirrored_agents {
-                        candidates.extend(Self::find_agent_session_dirs_at(&agents));
-                    }
-                    if let Some(sessions) = mirrored_sessions {
-                        candidates.push(sessions);
-                    }
-                    candidates
-                };
-                roots.extend(candidates.into_iter().map(|path| root.with_path(path)));
+                    roots.extend(
+                        Self::roots_from_scan_path(&root.path)
+                            .into_iter()
+                            .map(|path| root.with_path(path)),
+                    );
+                }
             }
         }
 
@@ -544,6 +599,46 @@ impl OpenClawConnector {
             .map(Self::agent_directory_key)
     }
 
+    #[cfg(feature = "openclaw-sqlite")]
+    fn mirrored_sqlite_roots(root: &ScanRoot) -> Vec<ScanRoot> {
+        if let Some(suffix) = root.mirrored_source_suffix(&[".openclaw", "agents"])
+            && let Some(agent) = suffix.first()
+        {
+            let store = [".openclaw", "agents", *agent, "agent"];
+            let database = match suffix.as_slice() {
+                [_] | [_, "agent"] => root.mirrored_store(&store).and_then(|directory| {
+                    let database = directory.join(Self::AGENT_DB_FILE_NAME);
+                    fs::symlink_metadata(&database)
+                        .is_ok_and(|metadata| metadata.is_file())
+                        .then(|| Self::with_mirrored_identity(root, database))
+                }),
+                [_, "agent", "openclaw-agent.sqlite"] => root.mirrored_file_in_store(&store),
+                [_, "agent", "openclaw-agent.sqlite-wal"] => root
+                    .mirrored_source_path
+                    .as_deref()
+                    .and_then(|source| source.strip_suffix("-wal"))
+                    .and_then(|source| {
+                        root.clone()
+                            .with_mirrored_source_path(source)
+                            .mirrored_file_in_store(&store)
+                    }),
+                _ => None,
+            };
+            return database.into_iter().collect();
+        }
+
+        root.mirrored_store(&[".openclaw", "agents"])
+            .into_iter()
+            .flat_map(|agents| Self::find_agent_db_paths_at(&agents))
+            .filter(|database| {
+                database.parent().is_some_and(|parent| {
+                    fs::symlink_metadata(parent).is_ok_and(|metadata| metadata.is_dir())
+                }) && fs::symlink_metadata(database).is_ok_and(|metadata| metadata.is_file())
+            })
+            .map(|database| root.with_path(database))
+            .collect()
+    }
+
     /// SQLite store roots for this scan context (mirrors [`Self::source_roots`]).
     #[cfg(feature = "openclaw-sqlite")]
     fn sqlite_source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
@@ -568,11 +663,22 @@ impl OpenClawConnector {
             }
         } else {
             for root in &ctx.scan_roots {
-                let paths = root.mirrored_store(&[".openclaw", "agents"]).map_or_else(
-                    || Self::sqlite_roots_from_scan_path(&root.path),
-                    |agents| Self::find_agent_db_paths_at(&agents),
-                );
-                roots.extend(paths.into_iter().map(|path| root.with_path(path)));
+                let exact_file =
+                    fs::symlink_metadata(&root.path).is_ok_and(|metadata| metadata.is_file());
+                let exact_wal = !root.path.is_dir() && database_for_wal(&root.path).is_some();
+                if root.origin.is_remote()
+                    && root.mirrored_source_path.is_some()
+                    && !exact_file
+                    && !exact_wal
+                {
+                    roots.extend(Self::mirrored_sqlite_roots(root));
+                } else {
+                    roots.extend(
+                        Self::sqlite_roots_from_scan_path(&root.path)
+                            .into_iter()
+                            .map(|path| root.with_path(path)),
+                    );
+                }
             }
         }
 
@@ -597,7 +703,8 @@ impl OpenClawConnector {
         for candidate in Self::sqlite_sources(ctx, excluded_paths) {
             let db = &candidate.source.database.source_path;
             ctx.tick();
-            let agent_directory = Self::agent_directory_from_db_path(db);
+            let agent_directory = Self::mirrored_agent_name(&candidate.source.root)
+                .unwrap_or_else(|| Self::agent_directory_from_db_path(db));
             let migration_agent_directory = Self::migration_agent_directory(db);
             match sqlite_store::extract_from_sqlite(db, &agent_directory) {
                 Ok(db_convs) => {
@@ -1291,13 +1398,15 @@ impl Connector for OpenClawConnector {
             if path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
+            let mirrored_agent = Self::mirrored_agent_name(&root);
             let files = Self::session_files(&root.path);
             if root.path.is_file() {
                 let parent = root.path.parent().unwrap_or(&root.path).to_path_buf();
                 root = root.with_path(parent);
             }
 
-            let agent_directory = Self::agent_directory_from_sessions_root(&root.path);
+            let agent_directory = mirrored_agent
+                .unwrap_or_else(|| Self::agent_directory_from_sessions_root(&root.path));
             let agent_slug = Self::agent_slug_for_directory(&agent_directory);
             let migration_agent_directory = if sqlite_sessions.is_empty() {
                 None
@@ -1695,9 +1804,9 @@ mod tests {
     }
 
     #[test]
-    fn per_agent_contents_mirror_keeps_existing_jsonl_structure() {
+    fn per_agent_contents_mirror_preserves_remote_agent_identity() {
         let temp = TempDir::new().unwrap();
-        let container = temp.path().join("openclaw_agent_contents");
+        let container = temp.path().join("opaque_agent_contents");
         let sessions = container.join("sessions");
         fs::create_dir_all(&sessions).unwrap();
         let file = write_minimal_openclaw_session(
@@ -1707,26 +1816,23 @@ mod tests {
             "existing structural history",
         );
         let root = mirrored_test_root(&container, "~/.openclaw/agents/alice/");
-        assert!(root.mirrored_store(&[".openclaw", "agents"]).is_none());
-        let mut structural = root.clone();
-        structural.mirrored_source_path = None;
         let connector = OpenClawConnector::new();
         let before = source_snapshot(std::slice::from_ref(&file));
-        let expected = connector
-            .scan(&ScanContext::with_roots(
-                temp.path().join("state"),
-                vec![structural],
-                None,
-            ))
-            .unwrap();
-        assert_eq!(expected.len(), 1);
         let ctx = ScanContext::with_roots(temp.path().join("state"), vec![root], None);
         let sources = connector.discover_source_files(&ctx).unwrap();
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].source_path, file);
+        let conversations = connector.scan(&ctx).unwrap();
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].agent_slug, "openclaw/alice");
         assert_eq!(
-            serde_json::to_value(connector.scan(&ctx).unwrap()).unwrap(),
-            serde_json::to_value(expected).unwrap()
+            conversations[0].external_id.as_deref(),
+            Some("alice/existing")
+        );
+        assert_eq!(conversations[0].source_path, file);
+        assert_eq!(
+            conversations[0].messages[0].content,
+            "existing structural history"
         );
         assert_eq!(source_snapshot(&[file]), before);
     }
@@ -2696,7 +2802,7 @@ mod tests {
         }
 
         #[test]
-        fn per_agent_contents_mirrors_keep_existing_native_structural_fallbacks() {
+        fn per_agent_contents_mirrors_preserve_native_agent_identity() {
             for (source, relative_db) in [
                 ("~/.openclaw/agents/alice/", "agent/openclaw-agent.sqlite"),
                 ("~/.openclaw/agents/alice/agent/", "openclaw-agent.sqlite"),
@@ -2720,20 +2826,9 @@ mod tests {
                 drop(writer);
                 seed_session(&db, "structural");
                 let root = mirrored_test_root(&container, source);
-                assert!(root.mirrored_store(&[".openclaw", "agents"]).is_none());
-                let mut structural = root.clone();
-                structural.mirrored_source_path = None;
                 let connector = OpenClawConnector::new();
                 let paths = database_bundle_paths(&db);
                 let before = source_snapshot(&paths);
-                let expected = connector
-                    .scan(&ScanContext::with_roots(
-                        temp.path().join("state"),
-                        vec![structural],
-                        None,
-                    ))
-                    .unwrap();
-                assert_eq!(expected.len(), 1);
                 let ctx = ScanContext::with_roots(temp.path().join("state"), vec![root], None);
                 let discovered = connector.discover_source_files(&ctx).unwrap();
                 assert_eq!(
@@ -2744,10 +2839,14 @@ mod tests {
                         .count()
                 );
                 assert_eq!(discovered[0].source_path, db);
+                let conversations = connector.scan(&ctx).unwrap();
+                assert_eq!(conversations.len(), 1);
+                assert_eq!(conversations[0].agent_slug, "openclaw/alice");
                 assert_eq!(
-                    serde_json::to_value(connector.scan(&ctx).unwrap()).unwrap(),
-                    serde_json::to_value(expected).unwrap()
+                    conversations[0].external_id.as_deref(),
+                    Some("alice/structural")
                 );
+                assert_eq!(conversations[0].source_path, db);
                 assert_eq!(source_snapshot(&paths), before);
             }
         }

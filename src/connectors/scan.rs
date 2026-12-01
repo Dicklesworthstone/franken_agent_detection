@@ -141,6 +141,15 @@ impl ScanRoot {
         mirror::resolve(&self.path, self.mirrored_source_path.as_deref()?, store)
     }
 
+    /// Classify an owned remote subtree without treating identity as a path.
+    /// Derived roots may retain this identity when parsing copied agent stores.
+    pub(crate) fn mirrored_source_suffix(&self, store: &[&str]) -> Option<Vec<&str>> {
+        if !self.origin.is_remote() {
+            return None;
+        }
+        mirror::source_suffix(self.mirrored_source_path.as_deref()?, store)
+    }
+
     /// Resolve an explicitly mirrored file, scoped to its exact basename.
     pub(crate) fn mirrored_file(&self) -> Option<PathBuf> {
         if !self.origin.is_remote() {

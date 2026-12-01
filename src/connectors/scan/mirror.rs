@@ -17,6 +17,22 @@ fn source_components(source: &str) -> Option<Vec<&str>> {
     Some(parts)
 }
 
+/// Classify a source subtree without ever using its identity as a local path.
+pub(super) fn source_suffix<'a>(source: &'a str, store: &[&str]) -> Option<Vec<&'a str>> {
+    if store.is_empty()
+        || store.iter().any(|part| {
+            part.is_empty() || matches!(*part, "." | ".." | "~") || part.contains(['/', '\\', ':'])
+        })
+    {
+        return None;
+    }
+    let parts = source_components(source)?;
+    let position = parts
+        .windows(store.len())
+        .position(|window| window == store)?;
+    Some(parts[position + store.len()..].to_vec())
+}
+
 /// An explicitly copied file must occupy the named leaf of the transport.
 pub(super) fn resolve_file(container: &Path, source: &str) -> Option<PathBuf> {
     if source.ends_with(['/', '\\']) || !directory_without_links(container, container) {
@@ -90,6 +106,37 @@ fn is_amp_or_cline_store(store: &[&str]) -> bool {
     )
 }
 
+fn is_openclaw_store(store: &[&str]) -> bool {
+    matches!(
+        store,
+        [".openclaw", "agents" | "sessions"] | [".openclaw", "agents", _, "sessions" | "agent"]
+    )
+}
+
+fn is_opencode_store(store: &[&str]) -> bool {
+    matches!(
+        store,
+        [".local", "share", "opencode"]
+            | [".local", "share", "opencode", "storage"]
+            | [".config", "opencode"]
+            | [".config", "opencode", "storage"]
+            | ["Library", "Application Support", "opencode"]
+            | ["Library", "Application Support", "opencode", "storage"]
+            | ["AppData", "Roaming", "opencode"]
+            | ["AppData", "Roaming", "opencode", "storage"]
+    )
+}
+
+fn is_cursor_store(store: &[&str]) -> bool {
+    matches!(
+        store,
+        [".config", "Cursor", "User"]
+            | ["Library", "Application Support", "Cursor", "User"]
+            | ["AppData", "Roaming", "Cursor", "User"]
+            | [".cursor", "projects"]
+    )
+}
+
 fn is_home_source(source: &str, components: &[&str]) -> bool {
     matches!(components, ["~"])
         || (source.starts_with('/') && matches!(components, ["home" | "Users", _] | ["root"]))
@@ -104,9 +151,13 @@ fn is_home_source(source: &str, components: &[&str]) -> bool {
 
 fn supports_home_mirror(store: &[&str]) -> bool {
     is_amp_or_cline_store(store)
+        || is_openclaw_store(store)
+        || is_opencode_store(store)
+        || is_cursor_store(store)
         || matches!(
             store,
             [".codex", "sessions" | "archived_sessions"]
+                | [".continue", "sessions"]
                 | [".clawdbot", "sessions"]
                 | [".kiro", "sessions", "cli"]
                 | [".local", "share", "muse", "sessions"]
@@ -133,6 +184,9 @@ pub(super) fn resolve(container: &Path, source: &str, store: &[&str]) -> Option<
     // selected project, not a new application root needing `sessions/`.
     // Structural connectors use their own subtree/identity handling.
     let strict_layout = is_amp_or_cline_store(store)
+        || is_openclaw_store(store)
+        || is_opencode_store(store)
+        || is_cursor_store(store)
         || matches!(
             store,
             [
@@ -421,6 +475,93 @@ mod tests {
                 assert!(resolve(&container, &source, store).is_none(), "{source}");
                 assert_eq!(fs::read_link(&leaf).unwrap(), outside);
             }
+        }
+    }
+
+    #[test]
+    fn source_suffix_classifies_owned_subtrees_without_accepting_traversal() {
+        assert_eq!(
+            source_suffix(
+                r"C:\Users\alice\.openclaw\agents\helper\sessions\selected.jsonl",
+                &[".openclaw", "agents"],
+            ),
+            Some(vec!["helper", "sessions", "selected.jsonl"]),
+        );
+        assert_eq!(
+            source_suffix(
+                "~/.local/share/opencode/storage/session/project",
+                &[".local", "share", "opencode"],
+            ),
+            Some(vec!["storage", "session", "project"]),
+        );
+        for source in [
+            "~/.openclaw/agents/../helper",
+            "~/.openclaw/agents/./helper",
+            "~/.openclaw-backup/agents/helper",
+            "~/.openclaw/agents-extra/helper",
+            "~/.openclaw/agents/bad\nhelper",
+        ] {
+            assert!(
+                source_suffix(source, &[".openclaw", "agents"]).is_none(),
+                "{source}"
+            );
+        }
+        assert!(source_suffix("~/.openclaw/agents/helper", &[".openclaw", "../agents"]).is_none());
+    }
+
+    #[test]
+    fn cursor_home_copies_resolve_only_owned_stores_below_the_selected_home() {
+        for store in [
+            &[".config", "Cursor", "User"][..],
+            &["Library", "Application Support", "Cursor", "User"][..],
+            &["AppData", "Roaming", "Cursor", "User"][..],
+            &[".cursor", "projects"][..],
+        ] {
+            for (source, relative_home) in [
+                ("/home/alice", "alice"),
+                ("/home/alice/", ""),
+                ("/Users/alice", "alice"),
+                (r"C:\Users\alice", "alice"),
+                ("~/", ""),
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let container = temp.path().join("opaque");
+                let selected = store
+                    .iter()
+                    .fold(container.join(relative_home), |path, part| path.join(part));
+                fs::create_dir_all(&selected).unwrap();
+                assert_eq!(
+                    resolve(&container, source, store),
+                    Some(selected),
+                    "{source}: {store:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_projects_subtree_copies_do_not_select_transport_siblings() {
+        let temp = tempfile::tempdir().unwrap();
+        let container = temp.path().join("opaque");
+        let selected = container.join("task");
+        fs::create_dir_all(&selected).unwrap();
+        fs::create_dir_all(container.join(".cursor/projects/other")).unwrap();
+        let store = [".cursor", "projects"];
+        assert_eq!(
+            resolve(
+                &container,
+                "~/.cursor/projects/project/agent-transcripts/task",
+                &store
+            ),
+            Some(selected),
+        );
+        for source in [
+            "~/.cursor/projects/missing",
+            "~/.cursor/projects/../projects",
+            "~/.cursor-backup/projects/task",
+            "~/.config/Cursor/User/globalStorage",
+        ] {
+            assert!(resolve(&container, source, &store).is_none(), "{source}");
         }
     }
 }

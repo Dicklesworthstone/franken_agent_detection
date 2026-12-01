@@ -347,6 +347,14 @@ using parent-derived fallback IDs. Cline task directories named `settings` or
 `settings.json` remain isolated, and Clawdbot exact-file roots do not expand to
 sibling sessions.
 
+Continue, OpenClaw and OpenCode likewise keep explicitly identified remote
+copies scoped to their selected stores, subtrees or files. Invalid selections
+do not fall back to native-looking transport siblings. OpenCode remote scans
+also exclude the context's separate local data directory. OpenClaw copies of
+individual agent or session directories preserve the remote agent name, and
+selected SQLite copies do not admit neighboring legacy transcripts. Recognized
+whole-home copies retain their provider layouts within the selected copy.
+
 Claude Code, Factory, Kimi, Kiro, Clawdbot, Vibe, OpenClaw, Muse, Grok, Prime and
 Gemini stop reading a transcript after an underlying I/O error and discard its
 incomplete contents.
