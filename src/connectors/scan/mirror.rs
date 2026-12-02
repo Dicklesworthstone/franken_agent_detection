@@ -160,6 +160,7 @@ fn supports_home_mirror(store: &[&str]) -> bool {
                 | [".dsh", "sessions"]
                 | [".continue", "sessions"]
                 | [".clawdbot", "sessions"]
+                | [".vibe", "logs", "session"]
                 | [".kiro", "sessions", "cli"]
                 | [".local", "share", "muse", "sessions"]
                 | [".copilot", "session-state" | "history-session-state"]

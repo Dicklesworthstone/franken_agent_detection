@@ -63,44 +63,37 @@ impl VibeConnector {
         // Structural parent-chain check: `<...>/.vibe/logs/session`.
         // A substring test mis-scoped default detection onto lookalikes
         // such as `/home/u/.vibe-backup/logs/session-archive`.
-        let matches_layout = path.file_name().is_some_and(|n| n == "session")
-            && path
-                .parent()
-                .is_some_and(|p| p.file_name().is_some_and(|n| n == "logs"))
-            && path
-                .parent()
-                .and_then(Path::parent)
-                .is_some_and(|p| p.file_name().is_some_and(|n| n == ".vibe"));
+        let matches_layout = mirror::native_store(path).is_some();
         let is_logs_dir = path.file_name().is_some_and(|n| n == "logs")
             && path
                 .parent()
                 .is_some_and(|p| p.file_name().is_some_and(|n| n == ".vibe"));
-        let is_vibe_dir = path.file_name().is_some_and(|n| n == ".vibe")
-            && path.join("logs").join("session").is_dir();
-        matches_layout || is_logs_dir || is_vibe_dir
+        let is_vibe_dir = path.file_name().is_some_and(|n| n == ".vibe");
+        matches_layout
+            || is_logs_dir
+            || is_vibe_dir
+            || path
+                .file_name()
+                .is_some_and(|name| name == "messages.jsonl")
     }
 
     fn append_explicit_roots(roots: &mut Vec<PathBuf>, base: &Path) {
-        if base.exists() && Self::looks_like_vibe_storage(base) {
+        if mirror::native_store(base).is_some()
+            || base
+                .file_name()
+                .is_some_and(|name| name == "messages.jsonl")
+        {
             roots.push(base.to_path_buf());
-        }
-
-        if base.file_name().is_some_and(|n| n == ".vibe") {
-            let sessions = base.join("logs").join("session");
-            if sessions.exists() {
-                roots.push(sessions);
-            }
-        }
-
-        if base.file_name().is_some_and(|n| n == "logs")
+        } else if base.file_name().is_some_and(|n| n == ".vibe") {
+            roots.push(base.join("logs").join("session"));
+        } else if base.file_name().is_some_and(|n| n == "logs")
             && base
                 .parent()
                 .is_some_and(|p| p.file_name().is_some_and(|n| n == ".vibe"))
         {
-            let sessions = base.join("session");
-            if sessions.exists() {
-                roots.push(sessions);
-            }
+            roots.push(base.join("session"));
+        } else if base.join("messages.jsonl").is_file() {
+            roots.push(base.to_path_buf());
         }
     }
 
@@ -129,8 +122,10 @@ impl VibeConnector {
         let mut roots: Vec<ScanRoot> = Vec::new();
         let mut subtrees = Vec::new();
         if ctx.use_default_detection() {
-            if Self::looks_like_vibe_storage(&ctx.data_dir) && ctx.data_dir.exists() {
-                roots.push(ScanRoot::local(ctx.data_dir.clone()));
+            if Self::looks_like_vibe_storage(&ctx.data_dir) {
+                let mut selected = Vec::new();
+                Self::append_explicit_roots(&mut selected, &ctx.data_dir);
+                roots.extend(selected.into_iter().map(ScanRoot::local));
             } else {
                 let root = Self::sessions_root();
                 if root.exists() {
@@ -145,6 +140,10 @@ impl VibeConnector {
                 }
                 if let Some(path) = root.mirrored_store(&[".vibe", "logs", "session"]) {
                     roots.push(root.with_path(path));
+                    continue;
+                }
+                if root.origin.is_remote() && root.mirrored_source_path.is_some() {
+                    continue;
                 }
                 let candidate = root.path.join(".vibe/logs/session");
                 if candidate.exists() {
@@ -176,11 +175,7 @@ impl VibeConnector {
             if path_is_excluded(&source.root.path, &excluded_paths) {
                 continue;
             }
-            let mut root = source.root;
-            if root.path.is_file() {
-                let parent = root.path.parent().unwrap_or(&root.path).to_path_buf();
-                root = root.with_path(parent);
-            }
+            let root = source.root;
             for file in Self::session_files(&root.path) {
                 if path_is_excluded(&file, &excluded_paths) {
                     continue;
@@ -491,20 +486,10 @@ impl Connector for VibeConnector {
         // twice; dedupe across ALL roots on the lossless path key.
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
 
-        for mut source in roots {
+        for source in roots {
             if path_is_excluded(&source.root.path, &excluded_paths) {
                 continue;
             }
-            if source.root.path.is_file() {
-                let parent = source
-                    .root
-                    .path
-                    .parent()
-                    .unwrap_or(&source.root.path)
-                    .to_path_buf();
-                source.root = source.root.with_path(parent);
-            }
-
             let files = Self::session_files(&source.root.path);
             for file in files {
                 if path_is_excluded(&file, &excluded_paths) {

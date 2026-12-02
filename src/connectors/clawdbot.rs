@@ -50,18 +50,22 @@ impl ClawdbotConnector {
     }
 
     fn looks_like_clawdbot_storage(path: &Path) -> bool {
-        // Structural, not substring-based: a `.clawdbot` dir with
-        // `sessions/`, the `sessions/` dir whose parent is `.clawdbot`, or
-        // the sessions dir itself. A substring test hijacked default
-        // detection onto lookalikes such as `/backup/clawdbot-sessions-old`,
-        // silently missing real `~/.clawdbot/sessions`.
-        if path.file_name().is_some_and(|n| n == ".clawdbot") && path.join("sessions").is_dir() {
-            return true;
-        }
-        path.file_name().is_some_and(|n| n == "sessions")
-            && path
-                .parent()
-                .is_some_and(|p| p.file_name().is_some_and(|n| n == ".clawdbot"))
+        // A selected file or native subtree stays selected even when it has
+        // disappeared between a watcher event and the scan. Never replace it
+        // with the live default history.
+        path.extension()
+            .is_some_and(|extension| extension == "jsonl")
+            || path.file_name().is_some_and(|name| name == ".clawdbot")
+            || Self::native_session_root(path).is_some()
+    }
+
+    fn native_session_root(path: &Path) -> Option<&Path> {
+        path.ancestors().find(|ancestor| {
+            ancestor.file_name().is_some_and(|name| name == "sessions")
+                && ancestor.parent().is_some_and(|parent| {
+                    parent.file_name().is_some_and(|name| name == ".clawdbot")
+                })
+        })
     }
 
     pub(crate) fn session_files(root: &Path) -> Vec<PathBuf> {
@@ -85,23 +89,24 @@ impl ClawdbotConnector {
     }
 
     fn append_explicit_roots(roots: &mut Vec<PathBuf>, base: &Path) {
-        if base.exists() && Self::looks_like_clawdbot_storage(base) {
+        if Self::native_session_root(base).is_some()
+            || base
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+        {
             roots.push(base.to_path_buf());
-        }
-
-        if base.file_name().is_some_and(|n| n == ".clawdbot") {
-            let sessions = base.join("sessions");
-            if sessions.exists() {
-                roots.push(sessions);
-            }
+        } else if base.file_name().is_some_and(|n| n == ".clawdbot") {
+            roots.push(base.join("sessions"));
         }
     }
 
     fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let mut roots: Vec<ScanRoot> = Vec::new();
         if ctx.use_default_detection() {
-            if Self::looks_like_clawdbot_storage(&ctx.data_dir) && ctx.data_dir.exists() {
-                roots.push(ScanRoot::local(ctx.data_dir.clone()));
+            if Self::looks_like_clawdbot_storage(&ctx.data_dir) {
+                let mut selected = Vec::new();
+                Self::append_explicit_roots(&mut selected, &ctx.data_dir);
+                roots.extend(selected.into_iter().map(ScanRoot::local));
             } else {
                 let root = Self::sessions_root();
                 if root.exists() {
@@ -445,12 +450,23 @@ impl Connector for ClawdbotConnector {
                     }
                 };
                 let reader = std::io::BufReader::new(file_handle);
-                let identity_root = if root.path.is_file() {
-                    root.path.parent().unwrap_or(&root.path)
-                } else {
-                    &root.path
-                };
+                // Identity is relative to the native sessions store, even
+                // when traversal is scoped to one file or nested directory.
+                // This does not open or scan the wider identity root.
+                let identity_root = Self::native_session_root(&file).unwrap_or_else(|| {
+                    if root.path.is_file() {
+                        root.path.parent().unwrap_or(&root.path)
+                    } else {
+                        &root.path
+                    }
+                });
                 if let Some(mut conv) = Self::parse_session_reader(identity_root, &file, reader) {
+                    if let Some(suffix) = root.mirrored_source_suffix(&[".clawdbot", "sessions"])
+                        && !suffix.is_empty()
+                    {
+                        let original: PathBuf = suffix.iter().collect();
+                        conv.external_id = original.with_extension("").to_str().map(str::to_owned);
+                    }
                     root.apply_workspace_rewrite(&mut conv);
                     on_conversation(conv)?;
                     if !discovered.fs_metadata_changed() {

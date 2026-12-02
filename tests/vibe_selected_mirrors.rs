@@ -145,6 +145,120 @@ fn independent_selected_subtrees_with_the_same_basename_do_not_collapse_ids() {
 }
 
 #[test]
+fn individually_mirrored_transcripts_keep_native_identity_and_exact_scope() {
+    let connector = VibeConnector::new();
+    let temp = tempfile::tempdir().unwrap();
+    let native = temp.path().join("native/.vibe/logs/session");
+    put(&native.join("team-a/run/messages.jsonl"));
+    let expected = connector
+        .scan(&ScanContext::local_default(native, None))
+        .unwrap();
+    let container = temp.path().join("opaque_hash");
+    let selected = container.join("messages.jsonl");
+    put(&selected);
+    put(&container.join("nested/messages.jsonl"));
+    put(&container.join(".vibe/logs/session/decoy/messages.jsonl"));
+    let root = remote(container, "~/.vibe/logs/session/team-a/run/messages.jsonl");
+    let ctx = ScanContext::with_roots(temp.path().join("state"), vec![root], None);
+    let sources = connector.discover_source_files(&ctx).unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].source_path, selected);
+    assert_eq!(sources[0].scan_root, selected);
+    let conversations = connector.scan(&ctx).unwrap();
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].external_id, expected[0].external_id);
+    assert_eq!(conversations[0].source_path, selected);
+}
+
+#[test]
+fn whole_home_mirrors_preserve_their_selected_home_and_application_scope() {
+    let connector = VibeConnector::new();
+    for (source, retained) in [
+        ("/home/alice", true),
+        ("/home/alice/", true),
+        ("/home/alice/", false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let container = temp.path().join("opaque_hash");
+        let home = if retained {
+            container.join("alice")
+        } else {
+            container.clone()
+        };
+        let selected = home.join(".vibe/logs/session/run/messages.jsonl");
+        put(&selected);
+        if retained {
+            put(&container.join(".vibe/logs/session/decoy/messages.jsonl"));
+        }
+        let ctx = ScanContext::with_roots(
+            temp.path().join("state"),
+            vec![remote(container, source)],
+            None,
+        );
+        let sources = connector.discover_source_files(&ctx).unwrap();
+        assert_eq!(sources.len(), 1, "{source}");
+        assert_eq!(sources[0].source_path, selected);
+        let conversations = connector.scan(&ctx).unwrap();
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].external_id.as_deref(), Some("run"));
+    }
+}
+
+#[test]
+fn missing_or_foreign_mirror_files_never_admit_native_looking_siblings() {
+    for source in [
+        "~/.vibe/logs/session/run/messages.jsonl",
+        "~/.vibe/logs/session/run/state.jsonl",
+        "~/.foreign/logs/session/run/messages.jsonl",
+        "~/.vibe/logs/session/run/../messages.jsonl",
+        "~/.vibe/logs/session/run/messages.jsonl/",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let container = temp.path().join("opaque_hash");
+        put(&container.join(".vibe/logs/session/decoy/messages.jsonl"));
+        let ctx = ScanContext::with_roots(
+            temp.path().join("state"),
+            vec![remote(container, source)],
+            None,
+        );
+        assert!(
+            VibeConnector::new()
+                .discover_source_files(&ctx)
+                .unwrap()
+                .is_empty(),
+            "{source}"
+        );
+        assert!(
+            VibeConnector::new().scan(&ctx).unwrap().is_empty(),
+            "{source}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn individually_mirrored_transcripts_reject_symlinks() {
+    let temp = tempfile::tempdir().unwrap();
+    let outside = temp.path().join("outside/messages.jsonl");
+    put(&outside);
+    let container = temp.path().join("container");
+    put(&container.join(".vibe/logs/session/decoy/messages.jsonl"));
+    std::os::unix::fs::symlink(&outside, container.join("messages.jsonl")).unwrap();
+    let ctx = ScanContext::with_roots(
+        temp.path().join("state"),
+        vec![remote(container, "~/.vibe/logs/session/run/messages.jsonl")],
+        None,
+    );
+    assert!(
+        VibeConnector::new()
+            .discover_source_files(&ctx)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(VibeConnector::new().scan(&ctx).unwrap().is_empty());
+}
+
+#[test]
 fn invalid_owned_subtrees_do_not_fall_back_to_broader_home_layouts() {
     let temp = tempfile::tempdir().unwrap();
     put(&temp

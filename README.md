@@ -407,6 +407,14 @@ file growing after its metadata check cannot bypass the cap. Skipped invalid
 UTF-8 records consume this budget too. Overflow consumes at most one probe byte
 and stops without draining the source or issuing a successful completion receipt.
 
+Clawdbot and Vibe accept exact transcript files and native session subtrees,
+including watcher selections and archived copies. Discovery, streaming and
+source completion use the same selected scope. Native session identities stay
+stable when selecting an entire store, a nested directory or one transcript.
+Missing and excluded selections remain scoped. Vibe also reads individually
+copied `messages.jsonl` files and complete home mirrors while preserving the
+original remote session identity, origin and workspace mappings.
+
 Vibe retains native assistant turns containing only reasoning or tool calls,
 as well as ordinary text. Tool names and call IDs are exposed through
 `invocations`; JSON-encoded arguments up to 64 KiB become structured values.
