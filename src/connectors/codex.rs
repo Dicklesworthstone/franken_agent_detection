@@ -76,6 +76,35 @@ impl UsageWindow {
     }
 }
 
+/// Thread IDs are provider identities. Keep them separate from the connector's
+/// path-based external ID, so fork and spawn edges can join across rollouts.
+fn thread_metadata(payload: &Value) -> Option<Value> {
+    let label = |pointer| {
+        payload
+            .pointer(pointer)?
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+    };
+    let thread_id = label("/id")?;
+    let mut metadata = serde_json::json!({"thread_id": thread_id});
+    for (pointer, field) in [
+        ("/session_id", "session_id"),
+        ("/forked_from_id", "forked_from_id"),
+        ("/thread_source", "thread_source"),
+    ] {
+        if let Some(value) = label(pointer) {
+            metadata[field] = Value::from(value);
+        }
+    }
+    // Older spawned agents only record their parent inside SessionSource.
+    if let Some(parent) = label("/parent_thread_id")
+        .or_else(|| label("/source/subagent/thread_spawn/parent_thread_id"))
+    {
+        metadata["parent_thread_id"] = Value::from(parent);
+    }
+    Some(metadata)
+}
+
 /// Native rollouts carry routing in separate records. Keep only the two labels
 /// needed by the accounting API, scoped to this rollout and its active turn.
 #[derive(Default)]
@@ -755,6 +784,7 @@ fn scan_codex_with_hooks(
             let mut started_at = None;
             let mut ended_at = None;
             let mut session_cwd: Option<PathBuf> = None;
+            let mut native_thread = None;
             // Pair individual records, not all occurrences of prompt text.
             // Capture stream/turn identity before large-message extra compaction.
             let mut user_prompts = user_prompts::UserPrompts::default();
@@ -797,6 +827,9 @@ fn scan_codex_with_hooks(
                     match entry_type {
                         "session_meta" => {
                             if let Some(payload) = val.get("payload") {
+                                if native_thread.is_none() {
+                                    native_thread = thread_metadata(payload);
+                                }
                                 model_context.provider =
                                     ModelContext::label(payload, "model_provider");
                                 model_context.model = None;
@@ -1194,6 +1227,9 @@ fn scan_codex_with_hooks(
                 metadata: serde_json::json!({"source": if format == RolloutFormat::Json { "rollout_json" } else { "rollout" }}),
                 messages,
             };
+            if let Some(thread) = native_thread {
+                conv.metadata["codex"] = thread;
+            }
             root.apply_workspace_rewrite(&mut conv);
             on_conversation(conv)?;
 
