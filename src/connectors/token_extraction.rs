@@ -1506,8 +1506,10 @@ pub fn extract_tokens_for_agent(
         // Pi durable (`pi_durable`) and OpenClaw (`openclaw` and qualified
         // `openclaw/<agent>` slugs) keep the same pi-ai assistant message
         // under `extra.message`.
-        slug if matches!(slug, "pi_agent" | "omp" | "pi_durable" | "openclaw")
-            || slug.starts_with("openclaw/") =>
+        slug if matches!(
+            slug,
+            "pi_agent" | "omp" | "pi_durable" | "bonsai" | "openclaw"
+        ) || slug.starts_with("openclaw/") =>
         {
             let entry_type = extra.get("type").and_then(Value::as_str);
             let is_assistant =

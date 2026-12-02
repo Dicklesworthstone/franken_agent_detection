@@ -756,6 +756,7 @@ mod conformance {
                 );
 
                 let cross_source_connectors: &[&str] = &[
+                    "bonsai",
                     "antigravity",
                     "cline",
                     "codebuff",
@@ -961,6 +962,16 @@ mod conformance {
                         "{\"type\":\"session\",\"id\":\"0192aa11-0000-7000-8000-000000000001\",\"cwd\":\"/work\",\"version\":3}\n{\"type\":\"message\",\"id\":\"m1\",\"message\":{\"role\":\"user\",\"content\":\"Hello OMP\"}}\n",
                     );
                     r
+                }
+                "bonsai" => {
+                    #[cfg(feature = "pi-durable")]
+                    {
+                        crate::connectors::pi_durable::write_bonsai_fixture(base)
+                    }
+                    #[cfg(not(feature = "pi-durable"))]
+                    {
+                        return None;
+                    }
                 }
                 "pi_durable" => {
                     let r = base.join("durable");
@@ -1332,6 +1343,7 @@ mod conformance {
                 );
 
                 let cross_source_connectors: &[&str] = &[
+                    "bonsai",
                     "antigravity",
                     "cline",
                     "codebuff",

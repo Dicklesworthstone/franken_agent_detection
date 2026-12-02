@@ -831,6 +831,7 @@ selected owner's metadata scope and exclusion policy.
 | `opencode` | OpenCode | JSON files and `opencode.db` |
 | `openhands` | OpenHands | conversation event JSON |
 | `pi_agent` | pi-mono and `pi_agent_rust` | session JSONL; SQLite sessions with `pi-sqlite` |
+| `bonsai` | Bonsai desktop | Pi durable SQLite v1–v2 under `Bonsai/config/agent/sessions/<session-dir>/*.sqlite` with `pi-durable` |
 | `pi_durable` | Pi durable harness | `main.jsonl` commit logs; `session.sqlite` with `pi-durable` |
 | `prime_agent` | Prime Agent | session JSONL |
 | `shelley` | Shelley | `shelley.db` |
@@ -853,6 +854,16 @@ Hosts must also exclude the physical database and its SQLite sidecars from raw
 mirroring, regardless of the provider label; `is_zcode_container` supports that
 check even when a newer transcript schema is not yet readable. OpenCode rejects
 ZCode containers instead of claiming their overlapping table names.
+
+Bonsai indexes its per-session SQLite databases under the platform configuration
+directory, including `~/Library/Application Support` on macOS. Authored prompts
+and host-injected context remain separately searchable as user and system
+messages. Root titles follow user renames and session-document revisions.
+Workspace attribution uses the recorded agent directory, system working directory,
+cwd transitions, and initial session directory in that order. Live WAL changes
+refresh the owning database. The connector uses streaming without resume
+receipts because a WAL can appear after a database-only scan. Historical
+unmigrated Bonsai v4 JSONL files require a separate reader.
 
 ## Design goals
 

@@ -62,6 +62,8 @@ pub use connectors::grok_bot::GrokBotConnector;
 pub use connectors::hermes::HermesConnector;
 #[cfg(feature = "opencode")]
 pub use connectors::opencode::OpenCodeConnector;
+#[cfg(feature = "connectors")]
+pub use connectors::pi_durable::BonsaiConnector;
 #[cfg(feature = "shelley")]
 pub use connectors::shelley::ShelleyConnector;
 #[cfg(feature = "connectors")]
@@ -148,6 +150,7 @@ const KNOWN_CONNECTORS: &[&str] = &[
     "aider",
     "amp",
     "antigravity",
+    "bonsai",
     "chatgpt",
     "claude",
     "clawdbot",
@@ -230,6 +233,7 @@ pub fn canonical_connector_slug(slug: &str) -> Option<&'static str> {
         }
         "openhands" | "open-hands" => Some("openhands"),
         "pi_agent" | "pi-agent" | "piagent" | "pi_mono" | "pi-mono" => Some("pi_agent"),
+        "bonsai" => Some("bonsai"),
         "pi_durable" | "pi-durable" | "pidurable" => Some("pi_durable"),
         "prime_agent" | "prime-agent" | "primeagent" => Some("prime_agent"),
         "qwen" | "qwen-code" | "qwen-cli" => Some("qwen"),
@@ -1239,6 +1243,11 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
         "pi_agent" => {
             maybe_push(&mut out, &[".pi", "agent", "sessions"]);
         }
+        "bonsai" => {
+            if let Some(config) = dirs::config_dir() {
+                out.push(config.join("Bonsai/config/agent/sessions"));
+            }
+        }
         "pi_durable" => {
             maybe_push(
                 &mut out,
@@ -1882,7 +1891,7 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
                 // durable store is a live WAL-mode SQLite database, which
                 // cannot be SSH-synced as one consistent bundle.
                 #[allow(clippy::match_same_arms)]
-                "pi_durable" => vec![],
+                "pi_durable" | "bonsai" => vec![],
                 "prime_agent" => vec![
                     tilde(&[".prime", "agent", "sessions"]),
                     tilde(&[".prime", "agent"]),
@@ -2576,7 +2585,7 @@ mod tests {
             // Shelley's arm is intentionally empty: no safe remote
             // export/sync of a live SQLite database exists yet (cass gh#415).
             assert!(
-                !paths.is_empty() || matches!(slug, "shelley" | "pi_durable" | "zcode"),
+                !paths.is_empty() || matches!(slug, "shelley" | "pi_durable" | "bonsai" | "zcode"),
                 "connector {slug} has empty tilde paths"
             );
         }

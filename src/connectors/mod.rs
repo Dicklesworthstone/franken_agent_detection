@@ -313,6 +313,7 @@ pub fn get_connector_factories() -> Vec<(&'static str, fn() -> Box<dyn Connector
         ("pi_agent", || Box::new(pi_agent::PiAgentConnector::new())),
         // Always registered: JSONL commit-log stores need no SQLite; the
         // SQLite backend is read only with the `pi-durable` feature.
+        ("bonsai", || Box::new(pi_durable::BonsaiConnector::new())),
         ("pi_durable", || {
             Box::new(pi_durable::PiDurableConnector::new())
         }),
