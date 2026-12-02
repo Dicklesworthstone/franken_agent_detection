@@ -324,7 +324,7 @@ impl CopilotConnector {
         if copilot_vscode::looks_like_native_store(&ctx.data_dir) {
             return vec![ScanRoot::local(ctx.data_dir.clone())];
         }
-        copilot_vscode::default_user_roots()
+        crate::copilot_roots::default_user_roots()
             .into_iter()
             .filter(|path| path.exists())
             .map(ScanRoot::local)

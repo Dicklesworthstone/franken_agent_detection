@@ -71,6 +71,7 @@ impl Fixture {
             .env(CHILD, "1")
             .env("HOME", self.0.path().join("home"))
             .env("USERPROFILE", self.0.path().join("home"))
+            .env_remove("XDG_CONFIG_HOME")
             .env(EXPECTED_CLI, std::env::join_paths(expected_cli).unwrap())
             .env(
                 EXPECTED_VSCODE,
@@ -200,4 +201,27 @@ fn remote_tilde_probes_assign_cli_history_to_cli_only() {
         probes["github-copilot"],
         VSCODE_PROBES.map(|relative| format!("~/{relative}")),
     );
+}
+
+#[test]
+fn native_chat_histories_without_extension_storage_are_detected() {
+    let fixture = Fixture::new();
+    let mut stores = fixture.create_probes(&[
+        ".config/Code/User/workspaceStorage/one/chatSessions",
+        "Library/Application Support/Code - Insiders/User/globalStorage/emptyWindowChatSessions",
+        "AppData/Roaming/VSCodium/User/globalStorage/transferredChatSessions",
+    ]);
+    // An editor profile, its state database, and empty session containers
+    // do not by themselves establish that the native chat store was used.
+    let control = fixture.create_probes(&[".config/Code/User/workspaceStorage/two/chatSessions"]);
+    std::fs::write(control[0].parent().unwrap().join("state.vscdb"), b"").unwrap();
+    std::fs::write(control[0].join("lock"), b"").unwrap();
+    fixture.run(&[], &[], None, None);
+    for (store, name) in stores.iter().zip(["one.jsonl", "two.json", "three.json"]) {
+        std::fs::write(store.join(name), b"{}").unwrap();
+    }
+    stores.sort();
+    fixture.run(&[], &stores, None, None);
+    let missing = fixture.0.path().join("missing");
+    fixture.run(&[], &[], None, Some(&missing));
 }

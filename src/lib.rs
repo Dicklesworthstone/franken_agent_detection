@@ -24,6 +24,7 @@
 
 #[cfg(feature = "connectors")]
 pub mod connectors;
+mod copilot_roots;
 mod devin_roots;
 mod omp_roots;
 pub mod types;
@@ -1142,6 +1143,7 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
                     "github.copilot-chat",
                 ],
             );
+            out.extend(copilot_roots::native_history_roots());
         }
         "goose" => {
             maybe_push(&mut out, &[".local", "share", "goose", "sessions"]);

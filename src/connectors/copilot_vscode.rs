@@ -80,8 +80,7 @@ use crate::types::{
     NormalizedConversation, NormalizedInvocation, NormalizedMessage, reindex_messages,
 };
 
-/// VS Code product directories that host a `User` tree.
-const PRODUCT_DIRS: &[&str] = &["Code", "Code - Insiders", "VSCodium"];
+use crate::copilot_roots::PRODUCT_DIRS;
 
 /// Store labels carried into conversation metadata.
 const STORE_WORKSPACE: &str = "vscode-workspace";
@@ -119,30 +118,6 @@ pub struct NativeSource {
 // ---------------------------------------------------------------------------
 // Root discovery
 // ---------------------------------------------------------------------------
-
-/// Default VS Code `User` roots probed when no explicit scan roots are given.
-pub fn default_user_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        for product in PRODUCT_DIRS {
-            roots.push(home.join(".config").join(product).join("User"));
-            roots.push(
-                home.join("Library/Application Support")
-                    .join(product)
-                    .join("User"),
-            );
-            roots.push(home.join("AppData/Roaming").join(product).join("User"));
-        }
-    }
-    if let Some(config) = dirs::config_dir() {
-        for product in PRODUCT_DIRS {
-            roots.push(config.join(product).join("User"));
-        }
-    }
-    roots.sort();
-    roots.dedup();
-    roots
-}
 
 /// Whether a path clearly points into VS Code's native chat storage (used to
 /// honor a `data_dir` that targets the native store directly).
