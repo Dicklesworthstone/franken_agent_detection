@@ -12,7 +12,7 @@ use serde_json::json;
 
 use super::sqlite_source::{SqliteSource, sidecar_path};
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
-use super::utils::{excluded_scan_paths_from_env, path_is_excluded};
+use super::utils::{env_var_nonempty, excluded_scan_paths_from_env, path_is_excluded};
 use super::{
     Connector, DiscoveredSourceFile, ScanContext, ScanRoot, franken_detection_for_connector,
 };
@@ -69,6 +69,7 @@ struct Schema {
     v2: bool,
     imports: bool,
     runs: bool,
+    search_text: bool,
 }
 
 fn schema(db: &Connection) -> Result<Option<Schema>> {
@@ -109,10 +110,17 @@ fn schema(db: &Connection) -> Result<Option<Schema>> {
     let v1 = has(THREAD_V1, thread)?
         && has(
             MESSAGE_V1,
-            &["thread_id", "message_id", "role", "text", "created_at"],
+            &[
+                "thread_id",
+                "message_id",
+                "role",
+                "text",
+                "created_at",
+                "is_streaming",
+            ],
         )?;
     let v2 = has(THREAD_V2, thread)?
-        && has(THREAD_V2, &["default_provider"])?
+        && has(THREAD_V2, &["default_provider", "payload_json"])?
         && has(
             MESSAGE_V2,
             &[
@@ -121,6 +129,7 @@ fn schema(db: &Connection) -> Result<Option<Schema>> {
                 "role",
                 "payload_json",
                 "created_at",
+                "streaming",
             ],
         )?;
     if (!v1 && !v2) || (!v2 && (tables.contains(THREAD_V2) || tables.contains(MESSAGE_V2))) {
@@ -129,6 +138,7 @@ fn schema(db: &Connection) -> Result<Option<Schema>> {
     Ok(Some(Schema {
         v1,
         v2,
+        search_text: v2 && has(MESSAGE_V2, &["search_text"])?,
         imports: has(IMPORTS, &["thread_id", "transcript_imported_at"])?,
         runs: v2
             && has(RUNS, &["run_id", "thread_id", "provider"])?
@@ -211,7 +221,7 @@ struct Thread {
     title: String,
     created: String,
     updated: String,
-    deleted: Option<String>,
+    hidden: bool,
     provider: Option<String>,
 }
 
@@ -219,6 +229,12 @@ fn threads(db: &Connection, s: &Schema) -> Result<BTreeMap<String, Thread>> {
     let mut result = BTreeMap::new();
     // Include V2 tombstones in the overlay so a deleted thread cannot be
     // resurrected from the copied V1 tables.
+    let skip_subagents = env_var_nonempty("CASS_SKIP_SUBAGENTS").is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    });
     for (enabled, table, provider) in [
         (s.v1, THREAD_V1, "NULL"),
         (s.v2, THREAD_V2, "default_provider"),
@@ -226,8 +242,16 @@ fn threads(db: &Connection, s: &Schema) -> Result<BTreeMap<String, Thread>> {
         if !enabled {
             continue;
         }
+        let hidden = if skip_subagents && table == THREAD_V2 {
+            // Read only the persisted lineage discriminator. Keep the overlay
+            // row so an excluded child cannot reappear through its V1 shell.
+            "CASE WHEN deleted_at IS NOT NULL THEN 1 WHEN json_valid(payload_json) THEN \
+             COALESCE(json_extract(payload_json, '$.lineage.relationshipToParent') = 'subagent', 0) ELSE 0 END"
+        } else {
+            "deleted_at IS NOT NULL"
+        };
         let sql = format!(
-            "SELECT thread_id, project_id, title, created_at, updated_at, deleted_at, {provider} FROM {table}"
+            "SELECT thread_id, project_id, title, created_at, updated_at, {hidden}, {provider} FROM {table}"
         );
         for thread in db.query_map_collect(&sql, params![], |r| {
             Ok(Thread {
@@ -236,7 +260,7 @@ fn threads(db: &Connection, s: &Schema) -> Result<BTreeMap<String, Thread>> {
                 title: r.get_typed(2)?,
                 created: r.get_typed(3)?,
                 updated: r.get_typed(4)?,
-                deleted: r.get_typed(5)?,
+                hidden: r.get_typed::<i64>(5)? != 0,
                 provider: r.get_typed(6)?,
             })
         })? {
@@ -252,9 +276,47 @@ fn millis(text: &str) -> Option<i64> {
         .map(|t| t.timestamp_millis())
 }
 
+// Upstream's composerContextReferences.ts compares the entire prompt. Users
+// can quote the notice or start a different instruction with "Ultrathink:".
+const ATTACHMENT_PLACEHOLDER: &str = "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]";
+
+fn attachment_placeholder(text: &str) -> bool {
+    let prefix = "Ultrathink:";
+    let text = match text.split_at_checked(prefix.len()) {
+        Some((start, rest)) if start.eq_ignore_ascii_case(prefix) => {
+            // ECMAScript \s includes BOM but excludes the Unicode NEXT LINE.
+            rest.trim_start_matches(|c: char| {
+                c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())
+            })
+        }
+        _ => text,
+    };
+    text == ATTACHMENT_PLACEHOLDER
+}
+
 #[derive(Deserialize)]
 struct ProjectedText {
-    text: Option<String>,
+    text: String,
+    #[serde(rename = "createdBy", default)]
+    created_by: serde_json::Value,
+}
+
+fn visible_text(role: &str, body: String, readable: Option<String>, v2: bool) -> Option<String> {
+    let raw = if v2 {
+        let payload = serde_json::from_str::<ProjectedText>(&body).ok()?;
+        if role == "user" && !payload.created_by.is_null() && payload.created_by != "user" {
+            return None;
+        }
+        payload.text
+    } else {
+        body
+    };
+    if attachment_placeholder(&raw) {
+        return None;
+    }
+    readable
+        .or(Some(raw))
+        .filter(|text| !text.trim().is_empty())
 }
 
 fn messages(
@@ -270,9 +332,22 @@ fn messages(
     } else {
         ""
     };
-    let v2_sql = format!("SELECT m.message_id, m.role, CASE WHEN m.role IN ('user','assistant') THEN m.payload_json ELSE NULL END, m.created_at, {provider}
-        FROM orchestration_v2_projection_messages m {join} WHERE m.thread_id = ?1");
-    let v1_sql = "SELECT message_id, role, text, created_at, NULL FROM projection_thread_messages WHERE thread_id = ?1 AND role IN ('user','assistant')";
+    let readable = if s.search_text {
+        "m.search_text"
+    } else {
+        "NULL"
+    };
+    // Keep IDs for hidden V2 rows. Filtering the rows themselves here would
+    // revive stale V1 messages while the upstream transcript import is pending.
+    let settled = "m.streaming = 0 AND m.role IN ('user','assistant')";
+    let v2_sql = format!(
+        "SELECT m.message_id, m.role, CASE WHEN {settled} THEN m.payload_json END, \
+         m.created_at, {provider}, CASE WHEN {settled} THEN {readable} END \
+         FROM orchestration_v2_projection_messages m {join} WHERE m.thread_id = ?1"
+    );
+    let v1_sql = "SELECT message_id, role, text, created_at, NULL, NULL \
+                  FROM projection_thread_messages WHERE thread_id = ?1 \
+                  AND is_streaming = 0 AND role IN ('user','assistant')";
     for (enabled, sql, v2) in [
         (s.v1 && !imported, v1_sql, false),
         (s.v2, v2_sql.as_str(), true),
@@ -287,19 +362,14 @@ fn messages(
                 r.get_typed::<Option<String>>(2)?,
                 r.get_typed::<String>(3)?,
                 r.get_typed::<Option<String>>(4)?,
+                r.get_typed::<Option<String>>(5)?,
             ))
         })?;
-        for (mid, role, body, created, provider) in rows {
+        for (mid, role, body, created, provider, readable) in rows {
             // Even a now-empty or non-visible V2 row supersedes the old text.
             by_id.remove(&mid);
-            let content = if v2 {
-                body.as_deref()
-                    .and_then(|s| serde_json::from_str::<ProjectedText>(s).ok())
-                    .and_then(|p| p.text)
-            } else {
-                body
-            };
-            let Some(content) = content.filter(|s| !s.trim().is_empty()) else {
+            let Some(content) = body.and_then(|body| visible_text(&role, body, readable, v2))
+            else {
                 continue;
             };
             by_id.insert(
@@ -358,7 +428,7 @@ fn read_store(
         let Some(workspace) = projects.get(&thread.project) else {
             continue;
         };
-        if thread.deleted.is_some() {
+        if thread.hidden {
             continue;
         }
         ctx.tick();

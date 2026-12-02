@@ -247,3 +247,88 @@ fn t3_exclusion_child() {
     );
     assert!(scan(path).is_empty());
 }
+
+#[test]
+fn v2_search_uses_settled_authored_text_and_preserves_provider_handoffs() {
+
+    const PLACEHOLDER: &str = "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]";
+    let tmp = tempdir().unwrap();
+    let file = tmp.path().join("statev2.sqlite");
+    let writer = store(&file, V1);
+    writer.execute_batch(V2).unwrap();
+    writer.execute_batch(MIXED).unwrap();
+    writer.execute_batch(r#"
+        ALTER TABLE orchestration_v2_projection_messages ADD COLUMN search_text TEXT;
+        CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, provider TEXT);
+        INSERT INTO orchestration_v2_projection_runs VALUES ('a','legacy','codex'), ('b','legacy','claude-agent');
+        UPDATE orchestration_v2_projection_messages SET payload_json='{"text":"GENERATED","createdBy":"system"}', search_text='HIDDEN readable notice' WHERE message_id='first';
+        UPDATE orchestration_v2_projection_messages SET run_id='a', payload_json='{"text":"[Assistant quote](t3-citation://v1/env/thread/message?text=a%20citation)","createdBy":"agent"}', search_text='Shared citation' WHERE message_id='third';
+    "#).unwrap();
+    let near = format!("{PLACEHOLDER} Explain that notice.");
+    writer.execute_batch(&format!(r#"
+        INSERT INTO orchestration_v2_projection_messages
+            (message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json) VALUES
+        ('second','legacy','b','assistant',1,'2026-01-02T03:04:10Z','2026-01-02T03:04:10Z','{{"text":"Live delta"}}'),
+        ('bootstrap','legacy','b','user',0,'2026-01-02T03:04:10Z','2026-01-02T03:04:10Z','{{"text":"{PLACEHOLDER}"}}'),
+        ('effort','legacy','b','user',0,'2026-01-02T03:04:10Z','2026-01-02T03:04:10Z','{{"text":"uLtRaThiNk:\ufeff\n{PLACEHOLDER}"}}'),
+        ('near','legacy','b','user',0,'2026-01-02T03:04:10Z','2026-01-02T03:04:10Z','{{"text":"{near}","createdBy":"user"}}'),
+        ('reply','legacy','b','assistant',0,'2026-01-02T03:04:10Z','2026-01-02T03:04:10Z','{{"text":"Shared answer"}}');
+    "#)).unwrap();
+    let conv = scan(&file)
+        .into_iter()
+        .find(|c| c.external_id.as_deref() == Some("legacy"))
+        .unwrap();
+    assert_eq!(
+        contents(&conv),
+        ["Shared citation", near.as_str(), "Shared answer"]
+    );
+    let providers: Vec<_> = conv
+        .messages
+        .iter()
+        .filter(|m| m.content.contains("Shared"))
+        .map(|m| m.extra["provider"].as_str().unwrap())
+        .collect();
+    assert_eq!(providers, ["codex", "claude-agent"]);
+
+    // The same row becomes searchable as soon as its provider settles it.
+    writer
+        .execute(
+            "UPDATE orchestration_v2_projection_messages SET streaming=0 WHERE message_id='second'",
+        )
+        .unwrap();
+    assert!(
+        scan(&file)
+            .iter()
+            .flat_map(|c| &c.messages)
+            .any(|m| m.content == "Live delta")
+    );
+}
+
+#[test]
+fn subagent_filter_uses_thread_lineage_without_resurrecting_legacy_messages() {
+    const TEST: &str = "subagent_filter_uses_thread_lineage_without_resurrecting_legacy_messages";
+    if let Some(db) = std::env::var_os("FAD_T3_LINEAGE_DB") {
+        let rows = scan(Path::new(&db));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].external_id.as_deref(), Some("legacy-only"));
+        return;
+    }
+    let tmp = tempdir().unwrap();
+    let file = tmp.path().join("statev2.sqlite");
+    let writer = store(&file, V1);
+    writer.execute_batch(V2).unwrap();
+    writer.execute_batch(MIXED).unwrap();
+    writer.execute(r#"UPDATE orchestration_v2_projection_threads SET payload_json='{"lineage":{"relationshipToParent":"subagent"}}' WHERE thread_id='legacy'"#).unwrap();
+    drop(writer);
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture"])
+        .env("CASS_SKIP_SUBAGENTS", "1")
+        .env("FAD_T3_LINEAGE_DB", &file)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}

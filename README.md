@@ -703,6 +703,7 @@ cannot be covered by an earlier database-only receipt.
 | `antigravity-sqlite` | Optional Antigravity summary titles, workspaces, and parent identities |
 | `cursor`, `opencode`, `goose`, `hermes`, `crush`, `devin`, `shelley` | SQLite-backed stores for those agents |
 | `zcode` | Schema-aware ZCode CLI / Desktop SQLite transcripts |
+| `t3code` | T3 Code SQLite thread history across provider handoffs and V1/V2 migrations |
 | `openclaw-sqlite` | OpenClaw 2 per-agent SQLite transcripts (zstd events included) |
 | `codex-zstd` | Codex rollouts compressed to `rollout-*.jsonl.zst` (Codex's `local_thread_store_compression`) |
 | `dsh` | DeepSeek Harness version 1–4 session logs, including concatenated zstd frames |
@@ -852,9 +853,12 @@ falling back to `state.sqlite` when the V2 store is absent. Explicit file roots
 select that database, including its WAL. Thread IDs, project workspaces and UTC
 timestamps survive provider handoffs. Pending imports combine legacy and V2
 messages by their native IDs. Completed imports use V2 messages, and V2 thread
-deletions suppress older copies. The reader selects visible user and assistant
-text. The database also holds pairing and runtime state, so the registry
-publishes no raw remote probe and the connector accepts local roots only.
+deletions suppress older copies. Search includes finished assistant replies and
+authored prompts. T3’s generated notices and attachment-only prompts are filtered,
+and newer stores supply the readable text of citations. Set `CASS_SKIP_SUBAGENTS=1`
+to omit threads marked as subagents. The database also holds pairing and runtime
+state, so the registry publishes no raw remote probe and the connector accepts
+local roots only.
 
 Craft Agents reads the active installation under `CRAFT_CONFIG_DIR` or
 `~/.craft-agent`. It follows local workspace registrations in `config.json` and
