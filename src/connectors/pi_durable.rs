@@ -10,7 +10,7 @@
 //!   coding agent's experimental durable host writes it at
 //!   `<agent-dir>/experimental/durable-sessions/<cwd-hash>/<ms>-<uuid>/session.sqlite`.
 //!   Tables `conversations` / `entries` hold the JSON records; the
-//!   `durable_schema` singleton carries the schema version (1 supported).
+//!   `durable_schema` singleton carries the schema version (1 and 2 supported).
 //! - **JSONL** (`openNodeJsonlStorage`): one directory with `main.jsonl`
 //!   (`{format: 1, type: "commit", seq, writes}` markers, one per commit) plus
 //!   `doc-<id>.jsonl` / `task-<id>.jsonl` sidecars. Conversation and entry
@@ -67,8 +67,8 @@ use crate::types::{
 
 /// JSONL storage `format` this connector reads.
 pub const SUPPORTED_JSONL_FORMAT: i64 = 1;
-/// SQLite `durable_schema.version` this connector reads.
-pub const SUPPORTED_SQLITE_SCHEMA: i64 = 1;
+/// Highest supported SQLite `durable_schema.version` (the first version is 1).
+pub const SUPPORTED_SQLITE_SCHEMA: i64 = 2;
 
 const SESSION_DB: &str = "session.sqlite";
 const MAIN_FILE: &str = "main.jsonl";
@@ -739,9 +739,10 @@ fn read_sqlite_store(path: &Path) -> Result<DurableStore> {
                 |row| row.get_typed::<i64>(0),
             )
             .with_context(|| "failed to read durable_schema")?;
-        if version != SUPPORTED_SQLITE_SCHEMA {
+        // v2 extends only the tasks.status constraint. Transcript tables are unchanged.
+        if !(1..=SUPPORTED_SQLITE_SCHEMA).contains(&version) {
             return Err(StoreError::UnsupportedVersion(format!(
-                "{}: durable schema version {version}; only {SUPPORTED_SQLITE_SCHEMA} is supported",
+                "{}: durable schema version {version}; supported range is 1..={SUPPORTED_SQLITE_SCHEMA}",
                 path.display()
             ))
             .into());
@@ -2194,6 +2195,7 @@ mod tests {
             assert_fixture_semantics(&convs);
             let root = by_id(&convs, 1);
             assert_eq!(root.metadata["store"]["backend"], "sqlite");
+            assert_eq!(root.metadata["store"]["format_version"], 2);
             assert_eq!(
                 root.external_id.as_deref(),
                 Some("pi_durable:1767600000000-0123abcd-4567-89ef-0123-456789abcdef:1")
@@ -2233,7 +2235,7 @@ mod tests {
             let db = host_layout_db(tmp.path());
             // The harness holds its writer open: committed rows are still in
             // the WAL when the indexer reads.
-            let writer = open_sqlite_store(&db, SUPPORTED_SQLITE_SCHEMA, true);
+            let writer = open_sqlite_store(&db, 1, true);
             let wal = sidecar_path(&db, "-wal");
             assert!(wal.is_file(), "the live writer should keep a WAL sidecar");
             let wal_before = fs::read(&wal).unwrap();
@@ -2256,7 +2258,7 @@ mod tests {
         #[test]
         fn unsupported_schema_and_foreign_databases_are_skipped_with_diagnostics() {
             let tmp = TempDir::new().unwrap();
-            write_sqlite_store(&tmp.path().join("future").join(SESSION_DB), 2);
+            write_sqlite_store(&tmp.path().join("future").join(SESSION_DB), 3);
             let foreign = tmp.path().join("foreign").join(SESSION_DB);
             fs::create_dir_all(foreign.parent().unwrap()).unwrap();
             Connection::open(foreign.to_str().unwrap())
