@@ -1341,8 +1341,7 @@ pub fn extract_tokens_for_agent(
     let extracted = match resolved_slug {
         "claude_code" | "claude" => extract_claude_code_tokens(extra),
         "codex" => extract_codex_tokens(extra),
-        #[cfg(feature = "dsh")]
-        "dsh" => super::dsh::extract_tokens(extra),
+        "dsh" => extract_dsh_tokens(extra),
         "zcode" => extract_zcode_tokens(extra, role),
         "gemini" => extract_gemini_tokens(extra, role),
         "qwen" => extract_qwen_tokens(extra, role),
@@ -1780,9 +1779,82 @@ pub fn extract_tokens_for_agent(
     extracted
 }
 
+fn extract_dsh_tokens(extra: &Value) -> ExtractedTokenUsage {
+    let usage = &extra["usage"];
+    let count = |k: &str| usage[k].as_i64().filter(|n| *n >= 0);
+    let string = |key: &str| {
+        extra[key]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let calls = extra
+        .pointer("/cass/tool_call_count")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    if extra.pointer("/cass/inherited").and_then(Value::as_bool) == Some(true) {
+        return ExtractedTokenUsage {
+            data_source: TokenDataSource::Suppressed,
+            ..Default::default()
+        };
+    }
+    let input_tokens = count("inputTokens");
+    let output_tokens = count("outputTokens");
+    let cache_read_tokens = count("cacheReadTokens");
+    let cache_creation_tokens = count("cacheWriteTokens");
+    let thinking_tokens = count("reasoningTokens");
+    let has_usage = [
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+        thinking_tokens,
+    ]
+    .iter()
+    .any(Option::is_some);
+    ExtractedTokenUsage {
+        model_name: string("model"),
+        provider: string("provider"),
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+        thinking_tokens,
+        tool_call_count: calls,
+        has_tool_calls: calls > 0,
+        data_source: if has_usage {
+            TokenDataSource::Api
+        } else {
+            TokenDataSource::Estimated
+        },
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_dsh_usage_and_seed_suppression_survive_without_the_file_reader() {
+        let mut extra = serde_json::json!({
+            "provider": "deepseek-official", "model": "deepseek-v4-flash",
+            "usage": {"cacheReadTokens": 100, "cacheWriteTokens": 12, "reasoningTokens": 3},
+            "cass": {"tool_call_count": 1}
+        });
+        let usage = extract_tokens_for_agent("deepseek-harness", &extra, "tool call", "assistant");
+        assert_eq!(usage.total_tokens(), Some(112));
+        assert_eq!(usage.thinking_tokens, Some(3));
+        assert_eq!(usage.provider.as_deref(), Some("deepseek-official"));
+        assert_eq!(usage.model_name.as_deref(), Some("deepseek-v4-flash"));
+        assert_eq!(usage.tool_call_count, 1);
+        assert_eq!(usage.data_source, TokenDataSource::Api);
+        extra["cass"]["inherited"] = true.into();
+        let copied = extract_tokens_for_agent("dsh", &extra, "inherited response", "assistant");
+        assert_eq!(copied.data_source, TokenDataSource::Suppressed);
+        assert_eq!(copied.total_tokens(), None);
+    }
 
     #[test]
     fn zcode_tokens_accept_provider_and_canonical_agent_roles_without_double_counting() {

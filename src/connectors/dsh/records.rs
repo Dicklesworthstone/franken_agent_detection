@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-use crate::connectors::token_extraction::{ExtractedTokenUsage, TokenDataSource};
 use crate::connectors::utils::unwrap_skill_invocations;
 use crate::types::{
     NormalizedConversation, NormalizedInvocation, NormalizedMessage, reindex_messages,
@@ -434,41 +433,6 @@ impl Session {
     }
 }
 
-pub(crate) fn extract_tokens(extra: &Value) -> ExtractedTokenUsage {
-    let usage = &extra["usage"];
-    let count = |k: &str| usage[k].as_i64().filter(|n| *n >= 0);
-    let calls = extra
-        .pointer("/cass/tool_call_count")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .unwrap_or(0);
-    if extra.pointer("/cass/inherited").and_then(Value::as_bool) == Some(true) {
-        return ExtractedTokenUsage {
-            data_source: TokenDataSource::Suppressed,
-            ..Default::default()
-        };
-    }
-    let input_tokens = count("inputTokens");
-    let output_tokens = count("outputTokens");
-    ExtractedTokenUsage {
-        model_name: field(extra, "model").map(str::to_owned),
-        provider: field(extra, "provider").map(str::to_owned),
-        input_tokens,
-        output_tokens,
-        cache_read_tokens: count("cacheReadTokens"),
-        cache_creation_tokens: count("cacheWriteTokens"),
-        thinking_tokens: count("reasoningTokens"),
-        tool_call_count: calls,
-        has_tool_calls: calls > 0,
-        data_source: if input_tokens.is_some() || output_tokens.is_some() {
-            TokenDataSource::Api
-        } else {
-            TokenDataSource::Estimated
-        },
-        ..Default::default()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,7 +465,9 @@ mod tests {
         );
         assert!(conv.messages[1].content.contains("Inspect the file."));
         assert_eq!(conv.messages[2].extra["tool_call_id"], "call-1");
-        let usage = extract_tokens(&conv.messages[1].extra);
+        let msg = &conv.messages[1];
+        let usage =
+            crate::connectors::extract_tokens_for_agent("dsh", &msg.extra, &msg.content, &msg.role);
         assert_eq!(usage.model_name.as_deref(), Some("deepseek-v4-flash"));
         assert_eq!(usage.provider.as_deref(), Some("deepseek-official"));
         assert_eq!(usage.total_tokens(), Some(112));

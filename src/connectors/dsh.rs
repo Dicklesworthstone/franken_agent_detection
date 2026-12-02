@@ -8,7 +8,6 @@ use anyhow::Result;
 pub(crate) use discovery::detect_paths;
 use discovery::{Candidate, sources};
 use records::Session;
-pub(crate) use records::extract_tokens;
 
 use super::{
     Connector, DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
