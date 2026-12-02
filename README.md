@@ -844,7 +844,9 @@ Craft Agents reads the active installation under `CRAFT_CONFIG_DIR` or
 reads `sessions/<id>/session.jsonl`. You can also select a single workspace,
 sessions directory, session directory, or transcript. The connector retains
 authored messages, tool calls and results, plans, session titles, and working
-directories. Token totals belong to the conversation. Hidden sessions, unsent
+directories. Attachment-only messages retain their filenames, and portable session
+paths expand in message text and tool arguments. Token totals belong to the
+conversation. Hidden sessions, unsent
 drafts, auth requests and cloud-evicted macOS files are skipped.
 `CASS_SKIP_SUBAGENTS` also skips sessions with a parent. The config directory
 contains credentials and has no raw remote probe.

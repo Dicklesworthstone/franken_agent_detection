@@ -62,7 +62,9 @@ struct Row {
     id: String,
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
     content: String,
+    attachments: Option<Vec<Attachment>>,
     timestamp: Option<i64>,
     turn_id: Option<String>,
     is_queued: Option<bool>,
@@ -71,6 +73,32 @@ struct Row {
     tool_input: Option<Value>,
     tool_result: Option<String>,
     plan_path: Option<String>,
+}
+
+// Project the display name only. Craft also persists binary thumbnail and
+// resized-image data alongside it, which do not belong in a transcript.
+#[derive(Deserialize)]
+struct Attachment {
+    name: String,
+}
+
+fn expand_argument_paths(value: &mut Value, session_dir: &str) {
+    match value {
+        Value::String(text) if text.contains("{{SESSION_PATH}}") => {
+            *text = text.replace("{{SESSION_PATH}}", session_dir);
+        }
+        Value::Array(items) => {
+            for item in items {
+                expand_argument_paths(item, session_dir);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                expand_argument_paths(item, session_dir);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn ordinary_dir(path: &Path) -> bool {
@@ -284,7 +312,21 @@ fn message(
     };
     let mut calls = Vec::new();
     let mut content = row.content;
-    if role == "tool" {
+    if role == "user" {
+        for file in row.attachments.into_iter().flatten() {
+            if !file.name.trim().is_empty() {
+                if !content.is_empty() {
+                    content.push('\n');
+                }
+                content.push_str("[Attachment: ");
+                content.push_str(&file.name);
+                content.push(']');
+            }
+        }
+    } else if role == "tool" {
+        if let Some(input) = &mut row.tool_input {
+            expand_argument_paths(input, session_dir);
+        }
         if let Some(name) = row.tool_name.take().filter(|n| !n.is_empty()) {
             calls.push(NormalizedInvocation {
                 kind: "tool".into(),

@@ -122,3 +122,28 @@ fn malformed_and_replaced_snapshots_never_authorize_resume() {
     assert_eq!(emitted, 1);
     assert_eq!(completed, 0);
 }
+
+#[test]
+fn attachment_only_turns_and_portable_tool_arguments_survive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let header = SESSION.lines().next().unwrap();
+    let upload = json!({"id":"m1", "type":"user", "content":"", "attachments":[
+        {"name":"diagram.png", "thumbnailBase64":"OMITTED_BINARY", "resizedBase64":"OMITTED_BINARY"}
+    ]});
+    let tool = json!({"id":"m2","type":"tool","content":"","toolName":"Read",
+        "toolInput":{"paths":["{{SESSION_PATH}}/plans/next.md"]}});
+    let path = write_session(tmp.path(), "demo", &format!("{header}\n{upload}\n{tool}\n"));
+    let ctx = ScanContext::with_roots(tmp.path().into(), vec![ScanRoot::local(path.clone())], None);
+    let conversations = CraftAgentConnector::new().scan(&ctx).unwrap();
+    let messages = &conversations[0].messages;
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].content, "[Attachment: diagram.png]");
+    assert!(
+        !serde_json::to_string(&conversations)
+            .unwrap()
+            .contains("OMITTED_BINARY")
+    );
+    let args = messages[1].invocations[0].arguments.as_ref().unwrap();
+    let expected = format!("{}/plans/next.md", path.parent().unwrap().display());
+    assert_eq!(args["paths"][0], expected);
+}
