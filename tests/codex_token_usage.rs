@@ -143,3 +143,120 @@ fn usage_stays_with_its_model_call_and_never_crosses_a_new_prompt() {
         [("First answer", 10), ("[Tool: two]", 21), ("[Tool: three]", 50), ("Final answer", 70)]
     );
 }
+
+#[test]
+fn native_turn_routing_follows_model_switches_and_tool_only_calls() {
+    use std::io::{Read, repeat};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("rollout-routing.jsonl");
+    let mut file = fs::File::create(&path).unwrap();
+    let answer = |role| json!({"type":"response_item","payload":{"role":role,"content":"text"}});
+    let model = |name| json!({"type":"turn_context","payload":{"model":name}});
+    for record in [
+        json!({"type":"session_meta","payload":{"model_provider":"custom-endpoint"}}),
+        model("first-model"),
+        answer("user"),
+        answer("assistant"),
+        event(json!({"input_tokens":11})),
+        json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":"next"}}),
+        answer("assistant"),
+        json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":"third"}}),
+        model("next-model"),
+        json!({"type":"response_item","payload":{"type":"function_call","name":"ls"}}),
+        event(json!({"input_tokens":13})),
+        json!({"type":"response_item","response":{"model":"override"},
+               "payload":{"role":"assistant","content":"explicit model"}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output","output":"done"}}),
+    ] {
+        writeln!(file, "{record}").unwrap();
+    }
+    let ctx = ScanContext::with_roots(temp.path().join("cass"), vec![ScanRoot::local(path)], None);
+    for compact in [false, true] {
+        if compact {
+            std::io::copy(&mut repeat(b' ').take(32 * 1024 * 1024), &mut file).unwrap();
+            writeln!(file).unwrap();
+        }
+        file.flush().unwrap();
+        let conversation = CodexConnector::new().scan(&ctx).unwrap().remove(0);
+        let observed: Vec<_> = conversation
+            .messages
+            .iter()
+            .map(|message| {
+                let usage = extract_tokens_for_agent(
+                    "codex",
+                    &message.extra,
+                    &message.content,
+                    &message.role,
+                );
+                let api_input = (usage.data_source == TokenDataSource::Api)
+                    .then_some(usage.input_tokens)
+                    .flatten();
+                (usage.model_name, usage.provider, api_input)
+            })
+            .collect();
+        let provider = || Some("custom-endpoint".to_string());
+        assert_eq!(
+            observed,
+            [
+                (None, None, None),
+                (Some("first-model".into()), provider(), Some(11)),
+                (None, provider(), None),
+                (Some("next-model".into()), provider(), Some(13)),
+                (Some("override".into()), provider(), None),
+                (None, None, None),
+            ]
+        );
+    }
+}
+
+#[test]
+fn compact_rollout_keeps_tool_counts_and_result_links() {
+    use std::io::{Read, repeat};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("rollout-tools.jsonl");
+    let mut file = fs::File::create(&path).unwrap();
+    for line in [
+        json!({"type":"response_item","payload":{"type":"function_call","call_id":"one","name":"exec_command"}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"two","name":"apply_patch"}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"two","output":"done"}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"one","output":"completed"}}),
+        json!({"type":"event_msg","payload":{"type":"tool_call","name":"ls"}}),
+        json!({"type":"response_item","payload":{"role":"assistant","content":[
+            {"type":"text","text":"Use tools"},
+            {"type":"tool_use","name":"a"}, {"type":"tool_use","name":"b"}
+        ]}}),
+    ] {
+        writeln!(file, "{line}").unwrap();
+    }
+    let ctx = ScanContext::with_roots(temp.path().join("cass"), vec![ScanRoot::local(path)], None);
+    for compact in [false, true] {
+        if compact {
+            std::io::copy(&mut repeat(b' ').take(32 * 1024 * 1024), &mut file).unwrap();
+            writeln!(file).unwrap();
+        }
+        file.flush().unwrap();
+        let conversation = CodexConnector::new().scan(&ctx).unwrap().remove(0);
+        let counts: Vec<_> = conversation
+            .messages
+            .iter()
+            .map(|m| extract_codex_tokens(&m.extra).tool_call_count)
+            .collect();
+        assert_eq!(counts, [1, 1, 0, 0, 1, 2]);
+        let ids: Vec<_> = conversation
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| {
+                let pointer = if compact {
+                    "/cass/call_id"
+                } else {
+                    "/payload/call_id"
+                };
+                m.extra.pointer(pointer).and_then(Value::as_str)
+            })
+            .collect();
+        assert_eq!(ids, [Some("two"), Some("one")]);
+    }
+}

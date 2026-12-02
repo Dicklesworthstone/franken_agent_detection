@@ -76,6 +76,48 @@ impl UsageWindow {
     }
 }
 
+/// Native rollouts carry routing in separate records. Keep only the two labels
+/// needed by the accounting API, scoped to this rollout and its active turn.
+#[derive(Default)]
+struct ModelContext {
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+impl ModelContext {
+    fn label(record: &Value, key: &str) -> Option<String> {
+        record
+            .get(key)?
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn annotate(&self, message: &mut NormalizedMessage) {
+        if message.role != "assistant" {
+            return;
+        }
+        let model = self
+            .model
+            .as_deref()
+            .filter(|_| super::token_extraction::codex_model(&message.extra).is_none());
+        if model.is_none() && self.provider.is_none() {
+            return;
+        }
+        let cass = &mut message.extra["cass"];
+        if !cass.is_object() {
+            *cass = serde_json::json!({});
+        }
+        if let Some(model) = model {
+            cass["model"] = Value::from(model);
+        }
+        if let Some(provider) = &self.provider {
+            cass["provider"] = Value::from(provider.as_str());
+        }
+    }
+}
+
 pub struct CodexConnector {
     incomplete_tail_recovery: Option<fn(&Path) -> bool>,
 }
@@ -459,13 +501,25 @@ impl CodexConnector {
     fn compact_message_extra(raw: &Value) -> Value {
         let mut cass = serde_json::Map::new();
 
-        if let Some(model) = raw
-            .get("model")
-            .or_else(|| raw.pointer("/response/model"))
-            .and_then(|v| v.as_str())
-            .filter(|value| !value.trim().is_empty())
-        {
+        if let Some(model) = super::token_extraction::codex_model(raw) {
             cass.insert("model".to_string(), Value::String(model.to_string()));
+        }
+
+        let tool_call_count = super::token_extraction::codex_raw_tool_call_count(raw);
+        if tool_call_count > 0 {
+            cass.insert("tool_call_count".into(), Value::from(tool_call_count));
+        }
+
+        // Result rows have no NormalizedInvocation of their own. Preserve the
+        // link to the originating call without retaining the duplicated output.
+        if raw.get("type").and_then(Value::as_str) == Some("response_item")
+            && matches!(
+                raw.pointer("/payload/type").and_then(Value::as_str),
+                Some("function_call_output" | "custom_tool_call_output")
+            )
+            && let Some(call_id) = raw.pointer("/payload/call_id").and_then(Value::as_str)
+        {
+            cass.insert("call_id".into(), Value::from(call_id));
         }
 
         if let Some(attachments) = raw
@@ -705,6 +759,7 @@ fn scan_codex_with_hooks(
             // Capture stream/turn identity before large-message extra compaction.
             let mut user_prompts = user_prompts::UserPrompts::default();
             let mut usage_window = UsageWindow::default();
+            let mut model_context = ModelContext::default();
 
             if matches!(
                 format,
@@ -738,15 +793,24 @@ fn scan_codex_with_hooks(
                     let entry_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let created = val.get("timestamp").and_then(parse_timestamp);
 
+                    let next_message = messages.len();
                     match entry_type {
                         "session_meta" => {
                             if let Some(payload) = val.get("payload") {
+                                model_context.provider =
+                                    ModelContext::label(payload, "model_provider");
+                                model_context.model = None;
                                 session_cwd = payload
                                     .get("cwd")
                                     .and_then(|v| v.as_str())
                                     .map(PathBuf::from);
                             }
                             update_time_bounds(&mut started_at, &mut ended_at, created);
+                        }
+                        "turn_context" => {
+                            model_context.model = val
+                                .get("payload")
+                                .and_then(|p| ModelContext::label(p, "model"));
                         }
                         "response_item" => {
                             if let Some(payload) = val.get("payload") {
@@ -889,6 +953,7 @@ fn scan_codex_with_hooks(
 
                                 match event_type {
                                     Some("task_started" | "turn_started") => {
+                                        model_context.model = None;
                                         usage_window.reset(messages.len());
                                     }
                                     Some("user_message") => {
@@ -1021,6 +1086,9 @@ fn scan_codex_with_hooks(
                             }
                         }
                         _ => {}
+                    }
+                    if let Some(message) = messages.get_mut(next_message) {
+                        model_context.annotate(message);
                     }
                 }
                 user_prompts.finish(&mut messages);

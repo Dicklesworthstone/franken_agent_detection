@@ -710,6 +710,49 @@ impl CodexTokenCounts {
     }
 }
 
+pub(super) fn codex_model(extra: &Value) -> Option<&str> {
+    ["/model", "/cass/model", "/response/model"]
+        .into_iter()
+        .filter_map(|path| extra.pointer(path)?.as_str())
+        .find(|model| !model.trim().is_empty())
+}
+
+/// Number of tool calls on a provider record before large-rollout compaction.
+pub(super) fn codex_raw_tool_call_count(extra: &Value) -> u32 {
+    let entry_type = extra.get("type").and_then(Value::as_str);
+    let payload = extra.get("payload");
+    let payload_type = payload.and_then(|p| p.get("type")).and_then(Value::as_str);
+    if matches!(
+        (entry_type, payload_type),
+        (
+            Some("response_item"),
+            Some("function_call" | "custom_tool_call")
+        ) | (Some("event_msg"), Some("tool_call"))
+    ) || matches!(entry_type, Some("function_call" | "custom_tool_call"))
+    {
+        1
+    } else {
+        payload
+            .and_then(|p| p.get("content"))
+            .or_else(|| extra.get("content"))
+            .and_then(Value::as_array)
+            .map_or(0, |blocks| {
+                u32::try_from(
+                    blocks
+                        .iter()
+                        .filter(|block| {
+                            matches!(
+                                block.get("type").and_then(Value::as_str),
+                                Some("tool_use" | "function_call" | "tool_call")
+                            )
+                        })
+                        .count(),
+                )
+                .unwrap_or(u32::MAX)
+            })
+    }
+}
+
 /// Extract token usage from a Codex message's raw data.
 #[must_use]
 pub fn extract_codex_tokens(extra: &Value) -> ExtractedTokenUsage {
@@ -718,7 +761,9 @@ pub fn extract_codex_tokens(extra: &Value) -> ExtractedTokenUsage {
         if extra.get("type").and_then(Value::as_str) == Some("event_msg")
             && extra.pointer("/payload/type").and_then(Value::as_str) == Some("token_count")
         {
-            extra.get("payload").and_then(CodexTokenCounts::from_payload)
+            extra
+                .get("payload")
+                .and_then(CodexTokenCounts::from_payload)
         } else {
             None
         }
@@ -737,59 +782,29 @@ pub fn extract_codex_tokens(extra: &Value) -> ExtractedTokenUsage {
     let cache_read_tokens = counts
         .cached
         .filter(|cached| counts.input.is_none_or(|total| *cached <= total));
-    let input_tokens = counts.input.map(|total| total - cache_read_tokens.unwrap_or(0));
+    let input_tokens = counts
+        .input
+        .map(|total| total - cache_read_tokens.unwrap_or(0));
     let thinking_tokens = counts
         .reasoning
         .filter(|reasoning| counts.output.is_none_or(|total| *reasoning <= total));
 
-    let model_name = extra
-        .get("model")
-        .or_else(|| extra.pointer("/cass/model"))
-        .or_else(|| extra.pointer("/response/model"))
-        .and_then(|v| v.as_str())
-        .map(String::from);
-
-    let provider = model_name
-        .as_deref()
-        .map(|name| normalize_model(name).provider);
+    let model_name = codex_model(extra).map(String::from);
+    let provider = extra
+        .pointer("/cass/provider")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .map(String::from)
+        .or_else(|| {
+            model_name
+                .as_deref()
+                .map(|name| normalize_model(name).provider)
+        });
     let tool_call_count = extra
         .pointer("/cass/tool_call_count")
         .and_then(Value::as_u64)
         .and_then(|count| u32::try_from(count).ok())
-        .unwrap_or_else(|| {
-            let entry_type = extra.get("type").and_then(Value::as_str);
-            let payload = extra.get("payload");
-            let payload_type = payload.and_then(|p| p.get("type")).and_then(Value::as_str);
-            if matches!(
-                (entry_type, payload_type),
-                (
-                    Some("response_item"),
-                    Some("function_call" | "custom_tool_call")
-                ) | (Some("event_msg"), Some("tool_call"))
-            ) || matches!(entry_type, Some("function_call" | "custom_tool_call"))
-            {
-                1
-            } else {
-                payload
-                    .and_then(|p| p.get("content"))
-                    .or_else(|| extra.get("content"))
-                    .and_then(Value::as_array)
-                    .map_or(0, |blocks| {
-                        u32::try_from(
-                            blocks
-                                .iter()
-                                .filter(|block| {
-                                    matches!(
-                                        block.get("type").and_then(Value::as_str),
-                                        Some("tool_use" | "function_call" | "tool_call")
-                                    )
-                                })
-                                .count(),
-                        )
-                        .unwrap_or(u32::MAX)
-                    })
-            }
-        });
+        .unwrap_or_else(|| codex_raw_tool_call_count(extra));
 
     ExtractedTokenUsage {
         model_name,
