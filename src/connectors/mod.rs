@@ -51,6 +51,7 @@ pub mod scan;
 #[cfg(feature = "shelley")]
 pub mod shelley;
 #[cfg(any(
+    feature = "t3code",
     feature = "cursor",
     feature = "devin",
     feature = "shelley",
@@ -66,6 +67,7 @@ mod sqlite_source;
     feature = "antigravity-sqlite",
     feature = "cursor",
     feature = "opencode",
+    feature = "t3code",
     feature = "zcode",
     feature = "goose",
     feature = "hermes",
@@ -78,6 +80,8 @@ mod sqlite_source;
     feature = "pi-durable"
 ))]
 pub mod sqlite_sync;
+#[cfg(feature = "t3code")]
+pub mod t3code;
 pub mod token_extraction;
 pub mod utils;
 pub mod vibe;
@@ -347,6 +351,8 @@ pub fn get_connector_factories() -> Vec<(&'static str, fn() -> Box<dyn Connector
     v.push(("codebuff", || Box::new(codebuff::CodebuffConnector::new())));
     #[cfg(feature = "opencode")]
     v.push(("opencode", || Box::new(opencode::OpenCodeConnector::new())));
+    #[cfg(feature = "t3code")]
+    v.push(("t3code", || Box::new(t3code::T3CodeConnector::new())));
     #[cfg(feature = "zcode")]
     v.push(("zcode", || Box::new(zcode::ZCodeConnector::new())));
     #[cfg(feature = "chatgpt")]

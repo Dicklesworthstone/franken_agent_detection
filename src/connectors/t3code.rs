@@ -1,0 +1,421 @@
+//! T3 Code's SQLite conversation projections (upstream migrations 005 and 055).
+//! Only the projected user/assistant text is exported. Events, provider
+//! sessions, attachments and pairing state share this database.
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use frankensqlite::compat::{OpenFlags, RowExt};
+use frankensqlite::params;
+use serde::Deserialize;
+use serde_json::json;
+
+use super::sqlite_source::{SqliteSource, sidecar_path};
+use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
+use super::utils::{excluded_scan_paths_from_env, path_is_excluded};
+use super::{
+    Connector, DiscoveredSourceFile, ScanContext, ScanRoot, franken_detection_for_connector,
+};
+use crate::{DetectionResult, NormalizedConversation, NormalizedMessage};
+
+const SLUG: &str = "t3code";
+const DATABASES: [&str; 2] = ["statev2.sqlite", "state.sqlite"];
+const THREAD_V1: &str = "projection_threads";
+const MESSAGE_V1: &str = "projection_thread_messages";
+const THREAD_V2: &str = "orchestration_v2_projection_threads";
+const MESSAGE_V2: &str = "orchestration_v2_projection_messages";
+const IMPORTS: &str = "orchestration_v2_legacy_imports";
+const RUNS: &str = "orchestration_v2_projection_runs";
+
+#[derive(Default)]
+pub struct T3CodeConnector;
+
+impl T3CodeConnector {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+fn selected_db(path: &Path) -> Option<PathBuf> {
+    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+        let base = name
+            .strip_suffix("-wal")
+            .or_else(|| name.strip_suffix("-shm"))
+            .unwrap_or(name);
+        if DATABASES.contains(&base) {
+            let db = path.with_file_name(base);
+            return db.is_file().then_some(db);
+        }
+    }
+    // V2 forks V1 on first launch. Choosing the current file before admission
+    // prevents an exclusion or unsupported schema from restoring old messages.
+    [path.join("userdata"), path.to_owned()]
+        .into_iter()
+        .flat_map(|dir| DATABASES.map(|name| dir.join(name)))
+        .find(|p| p.is_file())
+}
+
+fn open(path: &Path) -> Result<Connection> {
+    open_with_flags(
+        path.to_str().context("T3 database path is not UTF-8")?,
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .with_context(|| format!("open T3 Code database {}", path.display()))
+}
+
+struct Schema {
+    v1: bool,
+    v2: bool,
+    imports: bool,
+    runs: bool,
+}
+
+fn schema(db: &Connection) -> Result<Option<Schema>> {
+    let tables: HashSet<String> = db
+        .query_map_collect(
+            "SELECT name FROM sqlite_master WHERE type = 'table'",
+            params![],
+            |r| r.get_typed(0),
+        )?
+        .into_iter()
+        .collect();
+    // Table names passed below are constants. Views cannot masquerade as
+    // conversation projections or join to unrelated application content.
+    let has = |name: &str, required: &[&str]| -> Result<bool> {
+        if !tables.contains(name) {
+            return Ok(false);
+        }
+        let cols: Vec<String> =
+            db.query_map_collect(&format!("PRAGMA table_info({name})"), params![], |r| {
+                r.get_typed(1)
+            })?;
+        Ok(required.iter().all(|key| cols.iter().any(|col| col == key)))
+    };
+    if !has(
+        "projection_projects",
+        &["project_id", "workspace_root", "deleted_at"],
+    )? {
+        return Ok(None);
+    }
+    let thread = &[
+        "thread_id",
+        "project_id",
+        "title",
+        "created_at",
+        "updated_at",
+        "deleted_at",
+    ];
+    let v1 = has(THREAD_V1, thread)?
+        && has(
+            MESSAGE_V1,
+            &["thread_id", "message_id", "role", "text", "created_at"],
+        )?;
+    let v2 = has(THREAD_V2, thread)?
+        && has(THREAD_V2, &["default_provider"])?
+        && has(
+            MESSAGE_V2,
+            &[
+                "thread_id",
+                "message_id",
+                "role",
+                "payload_json",
+                "created_at",
+            ],
+        )?;
+    if (!v1 && !v2) || (!v2 && (tables.contains(THREAD_V2) || tables.contains(MESSAGE_V2))) {
+        return Ok(None);
+    }
+    Ok(Some(Schema {
+        v1,
+        v2,
+        imports: has(IMPORTS, &["thread_id", "transcript_imported_at"])?,
+        runs: v2
+            && has(RUNS, &["run_id", "thread_id", "provider"])?
+            && has(MESSAGE_V2, &["run_id"])?,
+    }))
+}
+
+fn sources(roots: &[ScanRoot], ctx: Option<&ScanContext>) -> Result<Vec<SqliteSource>> {
+    let excluded = excluded_scan_paths_from_env()?;
+    let mut seen = HashSet::new();
+    let mut sources = Vec::new();
+    for root in roots {
+        if root.origin.is_remote() || path_is_excluded(&root.path, &excluded) {
+            continue;
+        }
+        let Some(path) = selected_db(&root.path) else {
+            continue;
+        };
+        let Some(source) = SqliteSource::new(SLUG, root.clone(), path.clone(), &excluded) else {
+            continue;
+        };
+        let canonical = std::fs::canonicalize(&path)?;
+        if path_is_excluded(&sidecar_path(&canonical, "-journal"), &excluded)
+            || path_is_excluded(&sidecar_path(&path, "-journal"), &excluded)
+            || !ctx.is_none_or(|ctx| source.modified_since(ctx))
+            || !seen.insert(canonical)
+        {
+            continue;
+        }
+        sources.push(source);
+    }
+    Ok(sources)
+}
+
+pub(crate) fn detect_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let roots: Vec<_> = roots.iter().cloned().map(ScanRoot::local).collect();
+    sources(&roots, None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|s| {
+            let path = s.database.source_path;
+            open(&path)
+                .and_then(|db| schema(&db))
+                .ok()
+                .flatten()
+                .map(|_| path)
+        })
+        .collect()
+}
+
+fn scan_sources(ctx: &ScanContext) -> Result<Vec<SqliteSource>> {
+    if ctx.use_default_detection() {
+        let roots = if selected_db(&ctx.data_dir).is_some()
+            || ctx.data_dir.ends_with(".t3")
+            || ctx
+                .data_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| {
+                    DATABASES.iter().any(|name| {
+                        s == *name
+                            || s.strip_suffix("-wal") == Some(*name)
+                            || s.strip_suffix("-shm") == Some(*name)
+                    })
+                }) {
+            vec![ScanRoot::local(ctx.data_dir.clone())]
+        } else {
+            crate::t3_home().map(ScanRoot::local).into_iter().collect()
+        };
+        sources(&roots, Some(ctx))
+    } else {
+        sources(&ctx.scan_roots, Some(ctx))
+    }
+}
+
+#[derive(Debug)]
+struct Thread {
+    id: String,
+    project: String,
+    title: String,
+    created: String,
+    updated: String,
+    deleted: Option<String>,
+    provider: Option<String>,
+}
+
+fn threads(db: &Connection, s: &Schema) -> Result<BTreeMap<String, Thread>> {
+    let mut result = BTreeMap::new();
+    // Include V2 tombstones in the overlay so a deleted thread cannot be
+    // resurrected from the copied V1 tables.
+    for (enabled, table, provider) in [
+        (s.v1, THREAD_V1, "NULL"),
+        (s.v2, THREAD_V2, "default_provider"),
+    ] {
+        if !enabled {
+            continue;
+        }
+        let sql = format!(
+            "SELECT thread_id, project_id, title, created_at, updated_at, deleted_at, {provider} FROM {table}"
+        );
+        for thread in db.query_map_collect(&sql, params![], |r| {
+            Ok(Thread {
+                id: r.get_typed(0)?,
+                project: r.get_typed(1)?,
+                title: r.get_typed(2)?,
+                created: r.get_typed(3)?,
+                updated: r.get_typed(4)?,
+                deleted: r.get_typed(5)?,
+                provider: r.get_typed(6)?,
+            })
+        })? {
+            result.insert(thread.id.clone(), thread);
+        }
+    }
+    Ok(result)
+}
+
+fn millis(text: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|t| t.timestamp_millis())
+}
+
+#[derive(Deserialize)]
+struct ProjectedText {
+    text: Option<String>,
+}
+
+fn messages(
+    db: &Connection,
+    s: &Schema,
+    id: &str,
+    imported: bool,
+) -> Result<Vec<NormalizedMessage>> {
+    let mut by_id = HashMap::new();
+    let provider = if s.runs { "r.provider" } else { "NULL" };
+    let join = if s.runs {
+        "LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = m.run_id AND r.thread_id = m.thread_id"
+    } else {
+        ""
+    };
+    let v2_sql = format!("SELECT m.message_id, m.role, CASE WHEN m.role IN ('user','assistant') THEN m.payload_json ELSE NULL END, m.created_at, {provider}
+        FROM orchestration_v2_projection_messages m {join} WHERE m.thread_id = ?1");
+    let v1_sql = "SELECT message_id, role, text, created_at, NULL FROM projection_thread_messages WHERE thread_id = ?1 AND role IN ('user','assistant')";
+    for (enabled, sql, v2) in [
+        (s.v1 && !imported, v1_sql, false),
+        (s.v2, v2_sql.as_str(), true),
+    ] {
+        if !enabled {
+            continue;
+        }
+        let rows = db.query_map_collect(sql, params![id], |r| {
+            Ok((
+                r.get_typed::<String>(0)?,
+                r.get_typed::<String>(1)?,
+                r.get_typed::<Option<String>>(2)?,
+                r.get_typed::<String>(3)?,
+                r.get_typed::<Option<String>>(4)?,
+            ))
+        })?;
+        for (mid, role, body, created, provider) in rows {
+            // Even a now-empty or non-visible V2 row supersedes the old text.
+            by_id.remove(&mid);
+            let content = if v2 {
+                body.as_deref()
+                    .and_then(|s| serde_json::from_str::<ProjectedText>(s).ok())
+                    .and_then(|p| p.text)
+            } else {
+                body
+            };
+            let Some(content) = content.filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            by_id.insert(
+                mid.clone(),
+                NormalizedMessage {
+                    idx: 0,
+                    role,
+                    author: None,
+                    content,
+                    created_at: millis(&created),
+                    extra: json!({"message_id":mid,"provider":provider}),
+                    snippets: vec![],
+                    invocations: vec![],
+                },
+            );
+        }
+    }
+    let mut ordered: Vec<_> = by_id.into_iter().collect();
+    ordered.sort_unstable_by(|(aid, a), (bid, b)| {
+        a.created_at.cmp(&b.created_at).then_with(|| aid.cmp(bid))
+    });
+    Ok(ordered
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, mut m))| {
+            m.idx = i64::try_from(i).unwrap_or(i64::MAX);
+            m
+        })
+        .collect())
+}
+
+fn read_store(
+    db: &Connection,
+    source: &SqliteSource,
+    ctx: &ScanContext,
+    emit: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+) -> Result<()> {
+    let Some(s) = schema(db)? else { return Ok(()) };
+    let projects: HashMap<String, String> = db
+        .query_map_collect(
+            "SELECT project_id, workspace_root FROM projection_projects WHERE deleted_at IS NULL",
+            params![],
+            |r| Ok((r.get_typed(0)?, r.get_typed(1)?)),
+        )?
+        .into_iter()
+        .collect();
+    let imported: HashSet<String> = if s.v2 && s.imports {
+        db.query_map_collect(
+        "SELECT thread_id FROM orchestration_v2_legacy_imports WHERE transcript_imported_at IS NOT NULL",
+        params![], |r|r.get_typed(0)
+    )?.into_iter().collect()
+    } else {
+        HashSet::new()
+    };
+    for thread in threads(db, &s)?.into_values() {
+        let Some(workspace) = projects.get(&thread.project) else {
+            continue;
+        };
+        if thread.deleted.is_some() {
+            continue;
+        }
+        ctx.tick();
+        let messages = messages(db, &s, &thread.id, imported.contains(&thread.id))?;
+        if messages.is_empty() {
+            continue;
+        }
+        let mut conv = NormalizedConversation {
+            agent_slug: SLUG.into(),
+            external_id: Some(thread.id),
+            title: Some(thread.title),
+            workspace: Some(PathBuf::from(workspace)),
+            source_path: source.database.source_path.clone(),
+            started_at: millis(&thread.created),
+            ended_at: millis(&thread.updated),
+            metadata: json!({"project_id":thread.project,"default_provider":thread.provider,"origin":source.root.origin}),
+            messages,
+        };
+        source.root.apply_workspace_rewrite(&mut conv);
+        emit(conv)?;
+    }
+    Ok(())
+}
+
+impl Connector for T3CodeConnector {
+    fn detect(&self) -> DetectionResult {
+        franken_detection_for_connector(SLUG).unwrap_or_else(DetectionResult::not_found)
+    }
+    fn supports_streaming_scan(&self) -> bool {
+        true
+    }
+    fn scan(&self, ctx: &ScanContext) -> Result<Vec<NormalizedConversation>> {
+        let mut items = Vec::new();
+        self.scan_with_callback(ctx, &mut |c| {
+            items.push(c);
+            Ok(())
+        })?;
+        Ok(items)
+    }
+    fn scan_with_callback(
+        &self,
+        ctx: &ScanContext,
+        emit: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
+        for source in scan_sources(ctx)? {
+            let db = open(&source.database.source_path)?;
+            db.read_transaction(|db| read_store(db, &source, ctx, emit))?;
+        }
+        Ok(())
+    }
+    fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
+        let mut files = Vec::new();
+        for source in scan_sources(ctx)? {
+            if schema(&open(&source.database.source_path)?)?.is_some() {
+                files.extend(source.files().cloned());
+            }
+        }
+        Ok(files)
+    }
+}

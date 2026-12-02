@@ -837,7 +837,17 @@ selected owner's metadata scope and exclusion policy.
 | `prime_agent` | Prime Agent | session JSONL |
 | `shelley` | Shelley | `shelley.db` |
 | `windsurf` | Windsurf | detection only |
+| `t3code` | T3 Code | Workspace threads from V1 and V2 SQLite projections with the `t3code` feature |
 | `zcode` | ZCode CLI / Desktop | `~/.zcode/cli/db/db.sqlite` and explicit database overrides |
+
+T3 Code discovers `userdata/statev2.sqlite` under `T3CODE_HOME` or `~/.t3`,
+falling back to `state.sqlite` when the V2 store is absent. Explicit file roots
+select that database, including its WAL. Thread IDs, project workspaces and UTC
+timestamps survive provider handoffs. Pending imports combine legacy and V2
+messages by their native IDs. Completed imports use V2 messages, and V2 thread
+deletions suppress older copies. The reader selects visible user and assistant
+text. The database also holds pairing and runtime state, so the registry
+publishes no raw remote probe and the connector accepts local roots only.
 
 Craft Agents reads the active installation under `CRAFT_CONFIG_DIR` or
 `~/.craft-agent`. It follows local workspace registrations in `config.json` and

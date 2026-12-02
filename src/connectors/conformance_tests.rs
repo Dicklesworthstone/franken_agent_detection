@@ -757,6 +757,7 @@ mod conformance {
 
                 let cross_source_connectors: &[&str] = &[
                     "bonsai",
+                    "t3code",
                     "antigravity",
                     "cline",
                     "codebuff",
@@ -963,6 +964,15 @@ mod conformance {
                         "{\"type\":\"session\",\"id\":\"0192aa11-0000-7000-8000-000000000001\",\"cwd\":\"/work\",\"version\":3}\n{\"type\":\"message\",\"id\":\"m1\",\"message\":{\"role\":\"user\",\"content\":\"Hello OMP\"}}\n",
                     );
                     r
+                }
+                #[cfg(feature = "t3code")]
+                "t3code" => {
+                    let path = base.join("state.sqlite");
+                    crate::connectors::sqlite_sync::Connection::open(path.to_str().unwrap())
+                        .unwrap()
+                        .execute_batch(include_str!("../../fixtures/t3code/v1.sql"))
+                        .unwrap();
+                    path
                 }
                 "bonsai" => {
                     #[cfg(feature = "pi-durable")]
@@ -1345,6 +1355,7 @@ mod conformance {
 
                 let cross_source_connectors: &[&str] = &[
                     "bonsai",
+                    "t3code",
                     "antigravity",
                     "cline",
                     "codebuff",

@@ -82,6 +82,7 @@ impl SqliteSource {
         test,
         feature = "cursor",
         feature = "opencode",
+        feature = "t3code",
         feature = "devin",
         feature = "shelley",
         feature = "openclaw-sqlite",

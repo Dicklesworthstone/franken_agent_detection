@@ -68,6 +68,8 @@ pub use connectors::opencode::OpenCodeConnector;
 pub use connectors::pi_durable::BonsaiConnector;
 #[cfg(feature = "shelley")]
 pub use connectors::shelley::ShelleyConnector;
+#[cfg(feature = "t3code")]
+pub use connectors::t3code::T3CodeConnector;
 #[cfg(feature = "connectors")]
 pub use connectors::token_extraction::{ExtractedTokenUsage, ModelInfo, TokenDataSource};
 #[cfg(feature = "zcode")]
@@ -184,6 +186,7 @@ const KNOWN_CONNECTORS: &[&str] = &[
     "prime_agent",
     "qwen",
     "shelley",
+    "t3code",
     "vibe",
     "windsurf",
     "zcode",
@@ -241,6 +244,7 @@ pub fn canonical_connector_slug(slug: &str) -> Option<&'static str> {
         "pi_durable" | "pi-durable" | "pidurable" => Some("pi_durable"),
         "prime_agent" | "prime-agent" | "primeagent" => Some("prime_agent"),
         "qwen" | "qwen-code" | "qwen-cli" => Some("qwen"),
+        "t3code" | "t3-code" => Some("t3code"),
         "shelley" | "shelley-db" => Some("shelley"),
         "vibe" | "vibe-cli" => Some("vibe"),
         "windsurf" => Some("windsurf"),
@@ -859,6 +863,7 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
 
     match slug {
+        "t3code" => out.extend(t3_home()),
         "craft_agent" => out.extend(craft_config_dir()),
         "aider" => {
             maybe_push(&mut out, &[".aider.chat.history.md"]);
@@ -1438,6 +1443,43 @@ fn zcode_detection_entry(roots: Option<&[PathBuf]>) -> InstalledAgentDetectionEn
     }
 }
 
+fn t3_home() -> Option<PathBuf> {
+    let home = dirs::home_dir();
+    if let Some(raw) = std::env::var("T3CODE_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let path = expand_leading_tilde(&raw, home.as_deref());
+        return if path.is_absolute() {
+            Some(path)
+        } else {
+            std::env::current_dir().ok().map(|cwd| cwd.join(path))
+        };
+    }
+    home.map(|dir| dir.join(".t3"))
+}
+
+fn t3_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
+    #[cfg(feature = "t3code")]
+    {
+        detect_roots(
+            "t3code",
+            &connectors::t3code::detect_paths(roots),
+            "T3 Code schema",
+        )
+    }
+    #[cfg(not(feature = "t3code"))]
+    {
+        let _ = roots;
+        InstalledAgentDetectionEntry {
+            slug: "t3code".into(),
+            detected: false,
+            evidence: vec!["compiled without the `t3code` cargo feature".into()],
+            root_paths: Vec::new(),
+        }
+    }
+}
+
 fn craft_config_dir() -> Option<PathBuf> {
     std::env::var("CRAFT_CONFIG_DIR")
         .ok()
@@ -1466,6 +1508,9 @@ fn craft_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
 }
 
 fn entry_from_detect(slug: &'static str) -> InstalledAgentDetectionEntry {
+    if slug == "t3code" {
+        return t3_detection_entry(&default_probe_roots(slug));
+    }
     if slug == "craft_agent" {
         return craft_detection_entry(&default_probe_roots(slug));
     }
@@ -1485,6 +1530,9 @@ fn entry_from_detect(slug: &'static str) -> InstalledAgentDetectionEntry {
 }
 
 fn entry_from_override(slug: &'static str, roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
+    if slug == "t3code" {
+        return t3_detection_entry(roots);
+    }
     if slug == "craft_agent" {
         return craft_detection_entry(roots);
     }
@@ -1566,7 +1614,7 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
                 "craft_agent" => Vec::new(), // config directory also holds encrypted credentials
                 "codebuff" => vec![tilde(&[".config", "manicode", "projects"])],
                 // Mixed-content store: never copy it as a raw remote source.
-                "zcode" => Vec::new(),
+                "zcode" | "t3code" => Vec::new(),
                 "aider" => vec![tilde(&[".aider.chat.history.md"]), tilde(&[".aider"])],
                 "amp" => vec![
                     tilde(&[".local", "share", "amp"]),
@@ -2627,7 +2675,7 @@ mod tests {
                 !paths.is_empty()
                     || matches!(
                         slug,
-                        "craft_agent" | "shelley" | "pi_durable" | "bonsai" | "zcode"
+                        "craft_agent" | "shelley" | "pi_durable" | "bonsai" | "zcode" | "t3code"
                     ),
                 "connector {slug} has empty tilde paths"
             );
@@ -2659,6 +2707,7 @@ mod tests {
                 ("hermes", cfg!(feature = "hermes")),
                 ("opencode", cfg!(feature = "opencode")),
                 ("zcode", cfg!(feature = "zcode")),
+                ("t3code", cfg!(feature = "t3code")),
                 ("shelley", cfg!(feature = "shelley")),
             ]);
             // Factory slugs are the connector-native names (e.g. `copilot`
