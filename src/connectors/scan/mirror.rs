@@ -157,6 +157,7 @@ fn supports_home_mirror(store: &[&str]) -> bool {
         || matches!(
             store,
             [".codex", "sessions" | "archived_sessions"]
+                | [".dsh", "sessions"]
                 | [".continue", "sessions"]
                 | [".clawdbot", "sessions"]
                 | [".kiro", "sessions", "cli"]
@@ -191,6 +192,7 @@ pub(super) fn resolve(container: &Path, source: &str, store: &[&str]) -> Option<
             store,
             [
                 ".factory"
+                    | ".dsh"
                     | ".kimi-code"
                     | ".kimi"
                     | ".grok"

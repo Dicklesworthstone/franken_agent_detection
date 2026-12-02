@@ -23,6 +23,8 @@ pub mod crush;
 #[cfg(feature = "cursor")]
 pub mod cursor;
 pub mod devin;
+#[cfg(feature = "dsh")]
+pub mod dsh;
 pub mod factory;
 pub mod gemini;
 #[cfg(feature = "goose")]
@@ -345,6 +347,8 @@ pub fn get_connector_factories() -> Vec<(&'static str, fn() -> Box<dyn Connector
         ("grok", || Box::new(grok::GrokConnector::new())),
         ("devin", || Box::new(devin::DevinConnector::new())),
     ];
+    #[cfg(feature = "dsh")]
+    v.push(("dsh", || Box::new(dsh::DshConnector::new())));
     #[cfg(feature = "grok-bot")]
     v.push(("grok_bot", || Box::new(grok_bot::GrokBotConnector::new())));
     #[cfg(feature = "codebuff")]

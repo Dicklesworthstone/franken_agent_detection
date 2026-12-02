@@ -705,11 +705,17 @@ cannot be covered by an earlier database-only receipt.
 | `zcode` | Schema-aware ZCode CLI / Desktop SQLite transcripts |
 | `openclaw-sqlite` | OpenClaw 2 per-agent SQLite transcripts (zstd events included) |
 | `codex-zstd` | Codex rollouts compressed to `rollout-*.jsonl.zst` (Codex's `local_thread_store_compression`) |
+| `dsh` | DeepSeek Harness version 1–4 session logs, including concatenated zstd frames |
 | `copilot-vscdb` | Legacy VS Code Copilot chat sessions in `state.vscdb` |
 | `pi-sqlite` | `pi_agent_rust` SQLite sessions for the Pi family |
 | `pi-durable` | SQLite stores of Pi's experimental durable harness |
 | `codebuff`, `grok-bot` | Codebuff / Freebuff shared history; Grok Bot desktop replicas |
 | `all-connectors` | All of the above |
+
+DeepSeek Harness selects the latest session generation and reads each complete append.
+A torn final frame still yields the earlier conversation. The scanner withholds source
+completion so the next scan can pick up the finished append. A corrupt frame or
+an unsupported required record prevents that session from being emitted.
 
 SQLite stores are read with [FrankenSQLite](https://crates.io/crates/fsqlite)
 opened read-only inside one read transaction, so a live WAL is seen as one
@@ -832,6 +838,7 @@ selected owner's metadata scope and exclusion policy.
 | `opencode` | OpenCode | JSON files and `opencode.db` |
 | `openhands` | OpenHands | conversation event JSON |
 | `pi_agent` | pi-mono and `pi_agent_rust` | session JSONL; SQLite sessions with `pi-sqlite` |
+| `dsh` | DeepSeek Harness | Version 1–4 session logs under `$DSH_HOME/sessions` (default `~/.dsh/sessions`), with the `dsh` feature |
 | `bonsai` | Bonsai desktop | Pi durable SQLite v1–v2 under `Bonsai/config/agent/sessions/<session-dir>/*.sqlite` with `pi-durable` |
 | `pi_durable` | Pi durable harness | `main.jsonl` commit logs; `session.sqlite` with `pi-durable` |
 | `prime_agent` | Prime Agent | session JSONL |

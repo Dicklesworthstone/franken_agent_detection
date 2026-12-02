@@ -651,6 +651,8 @@ mod conformance {
             let fixtures: &[(&str, &str)] = &[
                 ("antigravity", "fixtures/antigravity"),
                 ("codex", "fixtures/codex"),
+                #[cfg(feature = "dsh")]
+                ("dsh", "fixtures/dsh/sessions"),
                 ("openhands", "fixtures/openhands"),
             ];
 
@@ -883,6 +885,8 @@ mod conformance {
             let root = match slug {
                 "antigravity" => manifest.join("fixtures/antigravity"),
                 "codex" => manifest.join("fixtures/codex"),
+                #[cfg(feature = "dsh")]
+                "dsh" => manifest.join("fixtures/dsh/sessions"),
                 "openhands" => manifest.join("fixtures/openhands"),
                 "claude" => {
                     let r = base.join(".claude/projects");

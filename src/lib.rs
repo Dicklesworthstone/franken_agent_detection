@@ -56,6 +56,8 @@ pub use connectors::craft_agent::CraftAgentConnector;
 pub use connectors::crush::CrushConnector;
 #[cfg(feature = "cursor")]
 pub use connectors::cursor::CursorConnector;
+#[cfg(feature = "dsh")]
+pub use connectors::dsh::DshConnector;
 #[cfg(feature = "goose")]
 pub use connectors::goose::GooseConnector;
 #[cfg(feature = "grok-bot")]
@@ -167,6 +169,7 @@ const KNOWN_CONNECTORS: &[&str] = &[
     "crush",
     "cursor",
     "devin",
+    "dsh",
     "factory",
     "gemini",
     "github-copilot",
@@ -220,6 +223,7 @@ pub fn canonical_connector_slug(slug: &str) -> Option<&'static str> {
         "crush" | "charm-crush" => Some("crush"),
         "cursor" => Some("cursor"),
         "devin" | "devin-cli" => Some("devin"),
+        "dsh" | "deepseek-harness" => Some("dsh"),
         "factory" | "factory-droid" => Some("factory"),
         "gemini" | "gemini-cli" => Some("gemini"),
         "github-copilot" | "github_copilot" | "copilot" | "copilot_vscode" | "copilot-vscode" => {
@@ -320,6 +324,10 @@ pub(crate) fn qwen_runtime_root_from_env() -> Option<PathBuf> {
     } else {
         PathBuf::from(raw)
     };
+    lexical_absolute(path)
+}
+
+fn lexical_absolute(path: PathBuf) -> Option<PathBuf> {
     let absolute = if path.is_absolute() {
         path
     } else {
@@ -353,6 +361,23 @@ fn amp_xdg_probe_root_from_env() -> Option<PathBuf> {
     std::env::var("XDG_DATA_HOME")
         .ok()
         .and_then(|value| amp_xdg_probe_root_from_env_value(&value))
+}
+
+fn dsh_home() -> Option<PathBuf> {
+    let Some(raw) = std::env::var("DSH_HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    else {
+        return home_join(&[".dsh"]);
+    };
+    let path = if raw == "~" {
+        dirs::home_dir()?
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        dirs::home_dir()?.join(rest.trim_start_matches(std::path::is_separator))
+    } else {
+        PathBuf::from(raw)
+    };
+    lexical_absolute(path)
 }
 
 fn kiro_env_home() -> Option<PathBuf> {
@@ -1253,6 +1278,7 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
         "pi_agent" => {
             maybe_push(&mut out, &[".pi", "agent", "sessions"]);
         }
+        "dsh" => out.extend(dsh_home()),
         "bonsai" => {
             if let Some(config) = dirs::config_dir() {
                 out.push(config.join("Bonsai/config/agent/sessions"));
@@ -1490,6 +1516,18 @@ fn craft_config_dir() -> Option<PathBuf> {
         .or_else(|| home_join(&[".craft-agent"]))
 }
 
+fn dsh_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
+    #[cfg(feature = "dsh")]
+    let found = connectors::dsh::detect_paths(roots);
+    #[cfg(not(feature = "dsh"))]
+    let found: Vec<_> = roots
+        .iter()
+        .filter(|root| root.join("storages/session_projcache.json").is_file())
+        .cloned()
+        .collect();
+    detect_roots("dsh", &found, "DeepSeek Harness")
+}
+
 fn craft_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
     #[cfg(feature = "connectors")]
     let found = connectors::craft_agent::detect_paths(roots);
@@ -1508,6 +1546,9 @@ fn craft_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
 }
 
 fn entry_from_detect(slug: &'static str) -> InstalledAgentDetectionEntry {
+    if slug == "dsh" {
+        return dsh_detection_entry(&default_probe_roots(slug));
+    }
     if slug == "t3code" {
         return t3_detection_entry(&default_probe_roots(slug));
     }
@@ -1530,6 +1571,9 @@ fn entry_from_detect(slug: &'static str) -> InstalledAgentDetectionEntry {
 }
 
 fn entry_from_override(slug: &'static str, roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
+    if slug == "dsh" {
+        return dsh_detection_entry(roots);
+    }
     if slug == "t3code" {
         return t3_detection_entry(roots);
     }
@@ -1973,6 +2017,7 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
                     tilde(&[".local", "share", "omp", "sessions"]),
                     tilde(&[".local", "share", "omp"]),
                 ],
+                "dsh" => vec![tilde(&[".dsh", "sessions"])],
                 "pi_agent" => vec![tilde(&[".pi", "agent", "sessions"])],
                 // Like Shelley, deliberately no remote probes: the default
                 // durable store is a live WAL-mode SQLite database, which
@@ -2702,6 +2747,7 @@ mod tests {
                 ("codebuff", cfg!(feature = "codebuff")),
                 ("crush", cfg!(feature = "crush")),
                 ("cursor", cfg!(feature = "cursor")),
+                ("dsh", cfg!(feature = "dsh")),
                 ("goose", cfg!(feature = "goose")),
                 ("grok_bot", cfg!(feature = "grok-bot")),
                 ("hermes", cfg!(feature = "hermes")),

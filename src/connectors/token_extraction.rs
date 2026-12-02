@@ -1341,6 +1341,8 @@ pub fn extract_tokens_for_agent(
     let extracted = match resolved_slug {
         "claude_code" | "claude" => extract_claude_code_tokens(extra),
         "codex" => extract_codex_tokens(extra),
+        #[cfg(feature = "dsh")]
+        "dsh" => super::dsh::extract_tokens(extra),
         "zcode" => extract_zcode_tokens(extra, role),
         "gemini" => extract_gemini_tokens(extra, role),
         "qwen" => extract_qwen_tokens(extra, role),
