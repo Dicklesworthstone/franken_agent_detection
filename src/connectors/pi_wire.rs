@@ -34,7 +34,7 @@ use super::utils::{
     path_is_excluded, unwrap_skill_invocations,
 };
 use crate::types::{NormalizedConversation, NormalizedMessage};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
@@ -853,6 +853,20 @@ pub fn parse_session_file(
     sessions_dir: &Path,
     agent_slug: &str,
 ) -> Option<NormalizedConversation> {
+    try_parse_session_file(path, sessions_dir, agent_slug).unwrap_or_else(|error| {
+        tracing::debug!(path = %path.display(), %error, "{agent_slug}: skipping unreadable session");
+        None
+    })
+}
+
+/// Checked parser used by scans so an unreadable selected source cannot be
+/// mistaken for a successful, empty ingestion. The public compatibility
+/// parser above retains its established optional-result API.
+pub(crate) fn try_parse_session_file(
+    path: &Path,
+    sessions_dir: &Path,
+    agent_slug: &str,
+) -> Result<Option<NormalizedConversation>> {
     let source_path = path.to_path_buf();
 
     // Use the parent directory name + filename as external_id
@@ -871,31 +885,41 @@ pub fn parse_session_file(
     // Session transcripts are append-only logs that grow without bound;
     // enforce the project's 100MB scan cap (chatgpt policy) instead of
     // reading an arbitrarily large file into memory.
-    let reader = match open_capped_reader(&source_path) {
-        Ok(Some(reader)) => reader,
-        Ok(None) => {
+    let reader = match open_capped_reader(&source_path)
+        .with_context(|| format!("open {agent_slug} session {}", source_path.display()))?
+    {
+        Some(reader) => reader,
+        None => {
             tracing::debug!(
                 path = %source_path.display(),
                 "{agent_slug}: skipping session over the scan size cap"
             );
-            return None;
-        }
-        Err(e) => {
-            tracing::debug!(path = %source_path.display(), error = %e, "{agent_slug}: skipping unreadable session");
-            return None;
+            return Ok(None);
         }
     };
 
-    parse_session_file_reader(reader, source_path, external_id, agent_slug)
+    try_parse_session_file_reader(reader, source_path, external_id, agent_slug)
 }
 
+#[cfg(test)]
 fn parse_session_file_reader(
     reader: impl BufRead,
     source_path: PathBuf,
     external_id: Option<String>,
     agent_slug: &str,
 ) -> Option<NormalizedConversation> {
-    parse_session_records(
+    try_parse_session_file_reader(reader, source_path, external_id, agent_slug)
+        .ok()
+        .flatten()
+}
+
+fn try_parse_session_file_reader(
+    reader: impl BufRead,
+    source_path: PathBuf,
+    external_id: Option<String>,
+    agent_slug: &str,
+) -> Result<Option<NormalizedConversation>> {
+    try_parse_session_records(
         JsonlLines::with_byte_limit(reader, MAX_SCAN_FILE_BYTES),
         source_path,
         external_id,
@@ -908,12 +932,12 @@ fn parse_session_file_reader(
 /// its entry rows by `seq`). `extra.cass.source_line` is the 1-based position
 /// of the record in that sequence.
 #[allow(clippy::too_many_lines)]
-fn parse_session_records<S: AsRef<str>>(
+pub(crate) fn try_parse_session_records<S: AsRef<str>>(
     records: impl IntoIterator<Item = std::io::Result<S>>,
     source_path: PathBuf,
     external_id: Option<String>,
     agent_slug: &str,
-) -> Option<NormalizedConversation> {
+) -> Result<Option<NormalizedConversation>> {
     let mut entries: Vec<WireEntry> = Vec::new();
     let mut file_index = 0_usize;
     let mut session_id: Option<String> = None;
@@ -930,17 +954,8 @@ fn parse_session_records<S: AsRef<str>>(
     let mut header_leaf: Option<String> = None;
 
     for (line_idx, line_res) in records.into_iter().enumerate() {
-        let line = match line_res {
-            Ok(line) => line,
-            Err(e) => {
-                tracing::debug!(
-                    path = %source_path.display(),
-                    error = %e,
-                    "{agent_slug}: aborting session after mid-stream I/O error"
-                );
-                return None;
-            }
-        };
+        let line = line_res
+            .with_context(|| format!("read {agent_slug} session {}", source_path.display()))?;
         let line = line.as_ref().trim_start_matches('\u{feff}');
         if line.trim().is_empty() {
             continue;
@@ -1144,7 +1159,7 @@ fn parse_session_records<S: AsRef<str>>(
     }
 
     if messages.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     // Title precedence: the user-defined session name, then an explicit omp
@@ -1208,7 +1223,7 @@ fn parse_session_records<S: AsRef<str>>(
         }
     }
 
-    Some(NormalizedConversation {
+    Ok(Some(NormalizedConversation {
         agent_slug: agent_slug.to_string(),
         external_id,
         title,
@@ -1218,7 +1233,7 @@ fn parse_session_records<S: AsRef<str>>(
         ended_at,
         metadata,
         messages,
-    })
+    }))
 }
 
 /// `pi_agent_rust` SQLite session files (`<timestamp>_<uuid>.sqlite`) under a
@@ -1264,9 +1279,9 @@ fn has_jsonl_twin(sqlite: &Path) -> bool {
 /// The database is opened read-only inside one read transaction: a coherent
 /// snapshot that includes a live WAL, with nothing recovered or written.
 #[cfg(feature = "pi-sqlite")]
-fn read_sqlite_records(path: &Path) -> Result<Vec<String>> {
+fn read_sqlite_records(path: &Path) -> Result<Option<Vec<String>>> {
     use super::sqlite_sync::{ConnectionExt, open_with_flags};
-    use anyhow::{Context as _, bail};
+    use anyhow::bail;
     use frankensqlite::compat::{OpenFlags, RowExt};
 
     let conn = open_with_flags(
@@ -1292,7 +1307,8 @@ fn read_sqlite_records(path: &Path) -> Result<Vec<String>> {
             .iter()
             .any(|(name, kind)| name == required && kind == "table")
         {
-            bail!("not a pi SQLite session: missing table {required}");
+            tracing::debug!(path = %path.display(), "not a pi SQLite session: missing table {required}");
+            return Ok(None);
         }
     }
     conn.read_transaction(|conn| -> Result<Vec<String>> {
@@ -1315,6 +1331,7 @@ fn read_sqlite_records(path: &Path) -> Result<Vec<String>> {
         )?);
         Ok(records)
     })
+    .map(Some)
 }
 
 /// Parse one `pi_agent_rust` SQLite session into a normalized conversation.
@@ -1327,38 +1344,40 @@ pub fn parse_sqlite_session(
     sessions_dir: &Path,
     agent_slug: &str,
 ) -> Option<NormalizedConversation> {
-    let records = match read_sqlite_records(path) {
-        Ok(records) => records,
-        Err(err) => {
-            let detail = format!("{err:#}");
-            if detail.starts_with("not a pi SQLite session") {
-                // Another tool's database under the sessions tree.
-                tracing::debug!(path = %path.display(), "{agent_slug}: {detail}");
-            } else {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %detail,
-                    "{agent_slug}: skipping unreadable pi SQLite session"
-                );
-            }
-            return None;
-        }
+    try_parse_sqlite_session(path, sessions_dir, agent_slug).unwrap_or_else(|error| {
+        tracing::warn!(path = %path.display(), %error, "{agent_slug}: skipping unreadable pi SQLite session");
+        None
+    })
+}
+
+#[cfg(feature = "pi-sqlite")]
+fn try_parse_sqlite_session(
+    path: &Path,
+    sessions_dir: &Path,
+    agent_slug: &str,
+) -> Result<Option<NormalizedConversation>> {
+    let Some(records) = read_sqlite_records(path)? else {
+        // A readable foreign database is an intentional admission skip.
+        return Ok(None);
     };
     let external_id = path
         .strip_prefix(sessions_dir)
         .ok()
         .and_then(|rel| rel.to_str().map(String::from))
         .or_else(|| path.file_name().and_then(|s| s.to_str()).map(String::from));
-    let mut conversation = parse_session_records(
+    let Some(mut conversation) = try_parse_session_records(
         records.iter().map(|s| Ok(s.as_str())),
         path.to_path_buf(),
         external_id,
         agent_slug,
-    )?;
+    )?
+    else {
+        return Ok(None);
+    };
     if let Some(meta) = conversation.metadata.as_object_mut() {
         meta.insert("storage".into(), Value::from("sqlite"));
     }
-    Some(conversation)
+    Ok(Some(conversation))
 }
 
 fn first_line_truncated(content: &str) -> String {
@@ -1377,6 +1396,41 @@ struct HomeSource {
     source: super::DiscoveredSourceFile,
     required_sidecars: Vec<super::DiscoveredSourceFile>,
     sqlite: bool,
+}
+
+/// Preserve one actionable error chain while healthy sibling sources keep
+/// streaming. Callback errors are returned directly and never enter this list.
+#[derive(Default)]
+struct SourceReadFailures {
+    first: Option<anyhow::Error>,
+    count: usize,
+}
+
+impl SourceReadFailures {
+    fn record(&mut self, path: &Path, error: anyhow::Error) {
+        tracing::warn!(path = %path.display(), %error, "pi-family source could not be read");
+        self.count += 1;
+        if self.first.is_none() {
+            self.first = Some(error.context(format!("read source {}", path.display())));
+        }
+    }
+
+    fn changed(&mut self, path: &Path) {
+        self.record(
+            path,
+            std::io::Error::other("session source changed during scan; retry required").into(),
+        );
+    }
+
+    fn finish(self, agent_slug: &str) -> Result<()> {
+        match self.first {
+            Some(error) => Err(error.context(format!(
+                "{agent_slug} scan could not read {} source(s)",
+                self.count
+            ))),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Every source under one pi-family root, in deterministic order, with
@@ -1511,8 +1565,8 @@ pub fn try_discover_sources(
 /// Scan every deduplicated, time-filtered session file across `homes` into
 /// normalized conversations attributed to `agent_slug`.
 ///
-/// Files that fail to parse or yield no messages are skipped silently
-/// (debug-logged), matching the established connector behavior.
+/// Empty or unsupported sources are skipped. Selected-source I/O failures
+/// return an error, so a host cannot mistake an incomplete corpus for success.
 pub fn scan_homes(
     homes: &[PathBuf],
     ctx: &super::ScanContext,
@@ -1572,6 +1626,9 @@ pub fn scan_homes_tagged(
 ///
 /// Roots carry optional Oh My Pi profile provenance (see
 /// [`scan_homes_tagged`]); dedupe is first-wins across the whole list.
+/// Source failures are deferred until healthy siblings have streamed; consumer
+/// cancellation returns immediately. Changed sources require a retry and never
+/// receive completion receipts.
 pub fn scan_roots_with_boundaries(
     roots: &[(super::ScanRoot, Option<String>)],
     ctx: &super::ScanContext,
@@ -1594,6 +1651,7 @@ pub fn scan_roots_with_boundaries(
     // the raw (first-seen) form.
     let mut seen_homes: HashSet<PathBuf> = HashSet::new();
     let mut seen_session_paths: HashSet<PathBuf> = HashSet::new();
+    let mut read_failures = SourceReadFailures::default();
 
     for (root, profile) in roots {
         let home = &root.path;
@@ -1641,17 +1699,32 @@ pub fn scan_roots_with_boundaries(
             let parsed = if sqlite {
                 parse_sqlite_source(&source.source_path, &sessions, agent_slug)
             } else {
-                parse_session_file(&source.source_path, &sessions, agent_slug)
+                try_parse_session_file(&source.source_path, &sessions, agent_slug)
             };
-            let Some(conversation) = parsed else {
+            let conversation = match parsed {
+                Ok(conversation) => conversation,
+                Err(error) => {
+                    read_failures.record(&source.source_path, error);
+                    continue;
+                }
+            };
+            let changed = || {
+                source.fs_metadata_changed()
+                    || sidecars
+                        .iter()
+                        .any(DiscoveredSourceFile::fs_metadata_changed)
+            };
+            if changed() {
+                read_failures.changed(&source.source_path);
+                continue;
+            }
+            let Some(conversation) = conversation else {
                 continue;
             };
             on_conversation(tag(conversation))?;
-            let changed = source.fs_metadata_changed()
-                || sidecars
-                    .iter()
-                    .any(DiscoveredSourceFile::fs_metadata_changed);
-            if !changed {
+            if changed() {
+                read_failures.changed(&source.source_path);
+            } else {
                 hooks.complete(&SourceCompletion {
                     source,
                     required_sidecars: sidecars,
@@ -1660,7 +1733,7 @@ pub fn scan_roots_with_boundaries(
             }
         }
     }
-    Ok(())
+    read_failures.finish(agent_slug)
 }
 
 #[cfg(feature = "pi-sqlite")]
@@ -1668,8 +1741,8 @@ fn parse_sqlite_source(
     path: &Path,
     sessions_dir: &Path,
     agent_slug: &str,
-) -> Option<NormalizedConversation> {
-    parse_sqlite_session(path, sessions_dir, agent_slug)
+) -> Result<Option<NormalizedConversation>> {
+    try_parse_sqlite_session(path, sessions_dir, agent_slug)
 }
 
 #[cfg(not(feature = "pi-sqlite"))]
@@ -1677,8 +1750,8 @@ const fn parse_sqlite_source(
     _path: &Path,
     _sessions_dir: &Path,
     _agent_slug: &str,
-) -> Option<NormalizedConversation> {
-    None
+) -> Result<Option<NormalizedConversation>> {
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -1688,6 +1761,7 @@ mod tests {
 
     struct FailingAfterPrefixReader {
         prefix: Cursor<Vec<u8>>,
+        kind: io::ErrorKind,
     }
 
     impl Read for FailingAfterPrefixReader {
@@ -1705,7 +1779,7 @@ mod tests {
             if usize::try_from(self.prefix.position()).unwrap() < self.prefix.get_ref().len() {
                 return self.prefix.fill_buf();
             }
-            Err(io::Error::other("simulated mid-stream I/O error"))
+            Err(io::Error::new(self.kind, "simulated mid-stream I/O error"))
         }
 
         fn consume(&mut self, amt: usize) {
@@ -1734,6 +1808,7 @@ mod tests {
 
         let failing = FailingAfterPrefixReader {
             prefix: Cursor::new(bytes),
+            kind: io::ErrorKind::Other,
         };
         assert!(
             parse_session_file_reader(
@@ -1745,5 +1820,99 @@ mod tests {
             .is_none(),
             "mid-stream I/O error must discard partial pi_wire session"
         );
+    }
+
+    #[test]
+    fn checked_jsonl_parser_preserves_mid_read_failures_after_valid_records() {
+        let prefix = concat!(
+            "{\"type\":\"session\",\"id\":\"test\",\"cwd\":\"/work\"}\n",
+            "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,",
+            "\"message\":{\"role\":\"user\",\"content\":\"valid prefix\"}}\n",
+        );
+        assert!(
+            try_parse_session_file_reader(
+                Cursor::new(prefix.as_bytes()),
+                PathBuf::from("test_session.jsonl"),
+                Some("test".into()),
+                "pi_agent",
+            )
+            .unwrap()
+            .is_some()
+        );
+        for kind in [
+            io::ErrorKind::Other,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::Interrupted,
+        ] {
+            let error = try_parse_session_file_reader(
+                FailingAfterPrefixReader {
+                    prefix: Cursor::new(prefix.as_bytes().to_vec()),
+                    kind,
+                },
+                PathBuf::from("test_session.jsonl"),
+                Some("test".into()),
+                "pi_agent",
+            )
+            .unwrap_err();
+            assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), kind);
+            assert!(format!("{error:#}").contains("test_session.jsonl"));
+            assert!(format!("{error:#}").contains("simulated mid-stream I/O error"));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "pi-sqlite")]
+    fn native_sqlite_failures_preserve_healthy_streaming_and_skip_foreign_databases() {
+        use super::super::sqlite_sync::{Connection, ConnectionExt};
+        use super::super::{ScanContext, ScanRoot, SourceScanHooks};
+
+        let directory = tempfile::tempdir().unwrap();
+        let native = directory.path().join("a_native.sqlite");
+        let foreign = directory.path().join("b_foreign.sqlite");
+        let healthy = directory.path().join("c_healthy.jsonl");
+        {
+            let conn = Connection::open(native.to_str().unwrap()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE pi_session_header (id TEXT PRIMARY KEY, json TEXT NOT NULL);
+                 CREATE TABLE pi_session_entries (seq INTEGER PRIMARY KEY, json TEXT NOT NULL);",
+            )
+            .unwrap();
+            // This is recognizably Pi but lacks its required header row.
+        }
+        {
+            let conn = Connection::open(foreign.to_str().unwrap()).unwrap();
+            conn.execute_batch("CREATE TABLE unrelated (id INTEGER PRIMARY KEY);")
+                .unwrap();
+        }
+        std::fs::write(
+            &healthy,
+            "{\"type\":\"message\",\"id\":\"u1\",\"message\":{\"role\":\"user\",\"content\":\"healthy prompt\"}}\n",
+        )
+        .unwrap();
+        assert!(
+            try_parse_sqlite_session(&foreign, directory.path(), "pi_agent")
+                .unwrap()
+                .is_none()
+        );
+        let root = ScanRoot::local(directory.path().to_path_buf());
+        let context =
+            ScanContext::with_roots(directory.path().join("state"), vec![root.clone()], None);
+        let mut emitted = Vec::new();
+        let error = scan_roots_with_boundaries(
+            &[(root, None)],
+            &context,
+            "pi_agent",
+            &mut SourceScanHooks::default(),
+            &mut |conversation| {
+                emitted.push(conversation.source_path);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(emitted, [healthy]);
+        assert!(error.to_string().contains("1 source(s)"));
+        assert!(format!("{error:#}").contains("exactly one header row"));
+        assert!(format!("{error:#}").contains(native.to_str().unwrap()));
     }
 }
