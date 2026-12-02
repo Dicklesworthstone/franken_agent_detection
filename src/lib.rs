@@ -24,6 +24,7 @@
 
 #[cfg(feature = "connectors")]
 pub mod connectors;
+mod devin_roots;
 mod omp_roots;
 pub mod types;
 
@@ -1020,14 +1021,7 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
             );
             maybe_push(&mut out, &["AppData", "Roaming", "Cursor", "User"]);
         }
-        "devin" => {
-            maybe_push(&mut out, &[".local", "bin", "devin"]);
-            maybe_push(&mut out, &[".local", "share", "devin"]);
-            maybe_push(&mut out, &[".local", "share", "devin", "cli"]);
-            // The Windows CLI keeps its store in %APPDATA% (cass GH #580).
-            maybe_push(&mut out, &["AppData", "Roaming", "devin"]);
-            maybe_push(&mut out, &["AppData", "Roaming", "devin", "cli"]);
-        }
+        "devin" => out.extend(devin_roots::default_roots().probe_paths()),
         "factory" => {
             maybe_push(&mut out, &[".factory"]);
             maybe_push(&mut out, &[".factory", "sessions"]);
