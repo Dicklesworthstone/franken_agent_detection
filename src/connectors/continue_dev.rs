@@ -16,9 +16,11 @@ use serde::de::{SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
+use super::source_read::{BudgetReader, SourceFailures, SourceSnapshot, json_read_error};
 use super::token_extraction::{ExtractedTokenUsage, TokenDataSource, normalize_model};
 use super::utils::{
-    dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, unwrap_skill_invocations,
+    MAX_SCAN_FILE_BYTES, dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded,
+    unwrap_skill_invocations,
 };
 use super::{
     Connector, DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
@@ -158,26 +160,48 @@ impl ContinueConnector {
         hooks: &mut SourceScanHooks<'_>,
         emit: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
+        let mut failures = SourceFailures::default();
         for source in Self::sources(ctx)? {
+            // Capture full identity before any host callback can rewrite or
+            // replace the source. A skipped source must still be a no-op.
+            let snapshot = SourceSnapshot::capture(&source.file);
             if !hooks.should_scan(&source.file) {
                 continue;
             }
             if let Some(tick) = &ctx.progress_tick {
                 tick();
             }
-            let parsed = fs::File::open(&source.file.source_path)
-                .context("open Continue session")
-                .and_then(|file| {
-                    parse_session_reader(&source.file.source_path, BufReader::new(file))
-                });
-            let mut conversation = match parsed {
-                Ok(conversation) => conversation,
+            let snapshot = match snapshot.and_then(|snapshot| {
+                snapshot.check(&source.file.source_path)?;
+                Ok(snapshot)
+            }) {
+                Ok(snapshot) => snapshot,
                 Err(error) => {
-                    tracing::debug!(path = %source.file.source_path.display(), %error,
-                        "continue: skipped unreadable or unsupported session");
+                    failures.record(&source.file.source_path, error);
                     continue;
                 }
             };
+            let parsed = fs::File::open(&source.file.source_path)
+                .context("open Continue session")
+                .and_then(|file| parse_session_reader(&source.file.source_path, file));
+            let mut conversation = match parsed {
+                Ok(conversation) => conversation,
+                Err(error) => {
+                    if let Err(changed) = snapshot.check(&source.file.source_path) {
+                        failures.record(&source.file.source_path, changed);
+                    } else if error.downcast_ref::<std::io::Error>().is_some() {
+                        failures.record(&source.file.source_path, error);
+                    } else {
+                        tracing::debug!(path = %source.file.source_path.display(), %error,
+                            "continue: skipped unsupported session");
+                    }
+                    continue;
+                }
+            };
+            if let Err(error) = snapshot.check(&source.file.source_path) {
+                failures.record(&source.file.source_path, error);
+                continue;
+            }
             let emitted = usize::from(conversation.is_some());
             if let Some(conversation) = &mut conversation {
                 conversation.metadata["origin"] = serde_json::to_value(&source.root.origin)?;
@@ -188,15 +212,17 @@ impl ContinueConnector {
             }
             // A callback may run while Continue rewrites its snapshot. Never
             // authorize a resume skip using a fingerprint that changed.
-            if !source.file.fs_metadata_changed() {
-                hooks.complete(&SourceCompletion {
-                    source: source.file,
-                    required_sidecars: Vec::new(),
-                    conversations_emitted: emitted,
-                })?;
+            if let Err(error) = snapshot.check(&source.file.source_path) {
+                failures.record(&source.file.source_path, error);
+                continue;
             }
+            hooks.complete(&SourceCompletion {
+                source: source.file,
+                required_sidecars: Vec::new(),
+                conversations_emitted: emitted,
+            })?;
         }
-        Ok(())
+        failures.finish("continue")
     }
 }
 
@@ -555,8 +581,12 @@ fn add_invocation(
 
 #[allow(clippy::too_many_lines)]
 fn parse_session_reader(path: &Path, reader: impl Read) -> Result<Option<NormalizedConversation>> {
-    let session: SavedSession =
-        serde_json::from_reader(reader).context("read Continue snapshot")?;
+    let session: SavedSession = serde_json::from_reader(BufReader::new(BudgetReader::new(
+        reader,
+        MAX_SCAN_FILE_BYTES,
+    )))
+    .map_err(json_read_error)
+    .context("read Continue snapshot")?;
     if session.version.is_some() {
         bail!("unsupported versioned Continue snapshot");
     }

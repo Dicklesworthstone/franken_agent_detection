@@ -87,6 +87,12 @@ not scan sibling sessions or the context's separate data directory. Source
 discovery, streaming scans and completion hooks retain the selected root's
 provenance, workspace mappings and OMP profile.
 
+Pi and OMP report selected-source read failures after streaming healthy
+siblings, preserving the first underlying error and the failure count. The
+collecting API returns an error instead of a partial vector. Changes during
+reading require a retry; changes during delivery suppress completion receipts.
+Conversation and completion callback errors stop the scan immediately.
+
 Pi and OMP also ingest individually copied JSONL sessions and subagent files
 inside remote mirror containers. Selected OMP profile directories retain their
 profile names in both native and XDG layouts, including legacy direct histories.
@@ -448,6 +454,14 @@ session ID must match the filename. The connector supports callback streaming,
 source discovery and per-source completion hooks. Invalid or interrupted
 snapshots never authorize a resume skip. The shared `sessions.json` list is
 not a transcript and is not required to reconstruct a session.
+
+Continue and Craft bound each source read to 100 MiB and detect replacement or
+modification around parsing and delivery. Selected-source I/O failures and
+changed snapshots require a retry after healthy sessions have streamed; the
+collecting API never returns a partial success. Failed or changed sources emit
+no completion receipt. Skipped sources remain no-ops, and consumer errors stop
+traversal immediately. Malformed or unsupported formats retain their tolerant
+skip behavior.
 
 Continue preserves ordered text, reasoning, tool calls, tool results and message
 IDs. IDE tool-result rows take precedence over their duplicate copies in

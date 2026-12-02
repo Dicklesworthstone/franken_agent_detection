@@ -705,7 +705,7 @@ fn continue_delivery_failure_or_changed_snapshot_cannot_authorize_resume() {
                 Ok(())
             },
         )
-        .unwrap();
+        .unwrap_err();
     assert_eq!(count, 0);
 }
 

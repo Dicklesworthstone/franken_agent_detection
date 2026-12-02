@@ -10,8 +10,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::jsonl::JsonlLines;
+use super::source_read::{BudgetReader, SourceFailures, SourceSnapshot};
 use super::utils::{
-    excluded_scan_paths_from_env, path_is_excluded, read_capped, unwrap_skill_invocations,
+    MAX_SCAN_FILE_BYTES, excluded_scan_paths_from_env, path_is_excluded, read_capped,
+    unwrap_skill_invocations,
 };
 use super::{
     Connector, DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
@@ -214,8 +216,13 @@ fn candidates(root: &Path, excluded: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-fn open_session(path: &Path) -> Result<(Header, JsonlLines<BufReader<File>>)> {
-    let mut lines = JsonlLines::new(BufReader::new(File::open(path)?));
+type SessionLines = JsonlLines<BufReader<BudgetReader<File>>>;
+
+fn open_session(path: &Path) -> Result<(Header, SessionLines)> {
+    let mut lines = JsonlLines::new(BufReader::new(BudgetReader::new(
+        File::open(path)?,
+        MAX_SCAN_FILE_BYTES,
+    )));
     let first = lines
         .by_ref()
         .find(|line| line.as_ref().map_or(true, |s| !s.trim().is_empty()))
@@ -448,11 +455,19 @@ impl Connector for CraftAgentConnector {
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
-        Ok(sources(ctx)?
-            .into_iter()
-            .map(|(_, source)| source)
-            .filter(|source| open_session(&source.source_path).is_ok())
-            .collect())
+        let mut discovered = Vec::new();
+        let mut failures = SourceFailures::default();
+        for (_, source) in sources(ctx)? {
+            match open_session(&source.source_path) {
+                Ok(_) => discovered.push(source),
+                Err(error) if error.downcast_ref::<std::io::Error>().is_some() => {
+                    failures.record(&source.source_path, error);
+                }
+                Err(_) => {}
+            }
+        }
+        failures.finish(SLUG)?;
+        Ok(discovered)
     }
     fn scan_with_callback(
         &self,
@@ -469,35 +484,56 @@ impl Connector for CraftAgentConnector {
     ) -> Result<()> {
         let skip_subagents = std::env::var("CASS_SKIP_SUBAGENTS")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let mut failures = SourceFailures::default();
         for (root, source) in sources(ctx)? {
+            let snapshot = SourceSnapshot::capture(&source);
             if !hooks.should_scan(&source) {
                 continue;
             }
             if let Some(tick) = &ctx.progress_tick {
                 tick();
             }
-            let item = match read_conversation(&root, &source.source_path, skip_subagents) {
-                Ok(item) => item,
+            let snapshot = match snapshot.and_then(|snapshot| {
+                snapshot.check(&source.source_path)?;
+                Ok(snapshot)
+            }) {
+                Ok(snapshot) => snapshot,
                 Err(error) => {
-                    tracing::debug!(%error, path = %source.source_path.display(), "skipping unreadable Craft session");
+                    failures.record(&source.source_path, error);
                     continue;
                 }
             };
-            if source.fs_metadata_changed() {
+            let item = match read_conversation(&root, &source.source_path, skip_subagents) {
+                Ok(item) => item,
+                Err(error) => {
+                    if let Err(changed) = snapshot.check(&source.source_path) {
+                        failures.record(&source.source_path, changed);
+                    } else if error.downcast_ref::<std::io::Error>().is_some() {
+                        failures.record(&source.source_path, error);
+                    } else {
+                        tracing::debug!(%error, path = %source.source_path.display(), "skipping unsupported Craft session");
+                    }
+                    continue;
+                }
+            };
+            if let Err(error) = snapshot.check(&source.source_path) {
+                failures.record(&source.source_path, error);
                 continue;
             }
             let count = usize::from(item.is_some());
             if let Some(item) = item {
                 emit(item)?;
             }
-            if !source.fs_metadata_changed() {
-                hooks.complete(&SourceCompletion {
-                    source,
-                    required_sidecars: vec![],
-                    conversations_emitted: count,
-                })?;
+            if let Err(error) = snapshot.check(&source.source_path) {
+                failures.record(&source.source_path, error);
+                continue;
             }
+            hooks.complete(&SourceCompletion {
+                source,
+                required_sidecars: vec![],
+                conversations_emitted: count,
+            })?;
         }
-        Ok(())
+        failures.finish(SLUG)
     }
 }

@@ -112,7 +112,7 @@ fn malformed_and_replaced_snapshots_never_authorize_resume() {
             fs::write(&file, format!("{SESSION}{{\"unfinished\""))?;
             Ok(())
         })
-        .unwrap();
+        .unwrap_err();
     connector
         .scan_with_source_boundaries(&ctx, &mut hooks, &mut |_| {
             emitted += 1;

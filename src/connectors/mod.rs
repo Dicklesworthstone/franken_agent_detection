@@ -50,6 +50,7 @@ pub mod pi_wire;
 pub mod prime_agent;
 pub mod qwen;
 pub mod scan;
+mod source_read;
 #[cfg(feature = "shelley")]
 pub mod shelley;
 #[cfg(any(
