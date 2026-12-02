@@ -899,6 +899,7 @@ mod conformance {
                     );
                     r
                 }
+                "craft_agent" => manifest.join("fixtures/craft_agent"),
                 "continue" => {
                     let r = base.join(".continue/sessions");
                     write_fixture_file(

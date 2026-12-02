@@ -1643,7 +1643,7 @@ pub fn extract_tokens_for_agent(
         }
         "cursor" | "factory" | "grok" | "goose" | "vibe" | "clawdbot" | "codebuff"
         | "copilot_cli" | "hermes" | "devin" | "chatgpt" | "kiro" | "muse" | "openhands"
-        | "aider" | "grok_bot" => {
+        | "aider" | "grok_bot" | "craft_agent" => {
             let model_name = extra
                 .get("model")
                 .or_else(|| extra.pointer("/cass/model"))

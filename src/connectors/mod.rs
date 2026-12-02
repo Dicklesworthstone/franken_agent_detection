@@ -17,6 +17,7 @@ pub mod continue_dev;
 pub mod copilot;
 pub mod copilot_cli;
 pub(crate) mod copilot_vscode;
+pub mod craft_agent;
 #[cfg(feature = "crush")]
 pub mod crush;
 #[cfg(feature = "cursor")]
@@ -296,6 +297,9 @@ pub fn get_connector_factories() -> Vec<(&'static str, fn() -> Box<dyn Connector
     let mut v: Vec<(&'static str, fn() -> Box<dyn Connector + Send>)> = vec![
         ("codex", || Box::new(codex::CodexConnector::new())),
         ("cline", || Box::new(cline::ClineConnector::new())),
+        ("craft_agent", || {
+            Box::new(craft_agent::CraftAgentConnector::new())
+        }),
         ("continue", || {
             Box::new(continue_dev::ContinueConnector::new())
         }),

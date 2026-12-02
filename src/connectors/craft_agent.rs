@@ -1,0 +1,461 @@
+//! Craft Agents workspace histories (craft-ai-agents/craft-agents-oss,
+//! packages/shared/src/sessions/{types,jsonl}.ts and packages/core/src/types/message.ts).
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::jsonl::JsonlLines;
+use super::utils::{
+    excluded_scan_paths_from_env, path_is_excluded, read_capped, unwrap_skill_invocations,
+};
+use super::{
+    Connector, DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
+    SourceScanHooks, file_modified_since, franken_detection_for_connector,
+};
+use crate::types::{
+    DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
+};
+
+const SLUG: &str = "craft_agent";
+const LOG: &str = "session.jsonl";
+
+#[derive(Default)]
+pub struct CraftAgentConnector;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Header {
+    id: String,
+    workspace_root_path: String,
+    created_at: i64,
+    last_used_at: i64,
+    last_message_at: Option<i64>,
+    working_directory: Option<String>,
+    name: Option<String>,
+    model: Option<String>,
+    llm_connection: Option<String>,
+    parent_session_id: Option<String>,
+    hidden: Option<bool>,
+    token_usage: Option<Usage>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Usage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    context_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    cache_creation_tokens: Option<u64>,
+    cost_usd: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Row {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    content: String,
+    timestamp: Option<i64>,
+    turn_id: Option<String>,
+    is_queued: Option<bool>,
+    tool_name: Option<String>,
+    tool_use_id: Option<String>,
+    tool_input: Option<Value>,
+    tool_result: Option<String>,
+    plan_path: Option<String>,
+}
+
+fn ordinary_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+fn readable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.len() > 0 && meta.blocks() == 0 {
+            tracing::debug!(path = %path.display(), "Craft file is cloud-evicted");
+            return false;
+        }
+    }
+    meta.is_file()
+}
+
+fn child_dirs(path: &Path, excluded: &[PathBuf]) -> Vec<PathBuf> {
+    if path_is_excluded(path, excluded) || !ordinary_dir(path) {
+        return vec![];
+    }
+    fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|entry| entry.path())
+        .filter(|p| !path_is_excluded(p, excluded))
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct Registration {
+    workspaces: Vec<Workspace>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Workspace {
+    root_path: Option<String>,
+}
+
+fn registration(config: &Path, excluded: &[PathBuf]) -> Option<Registration> {
+    if path_is_excluded(config, excluded) || !readable_file(config) {
+        return None;
+    }
+    serde_json::from_str(&read_capped(config).ok()??).ok()
+}
+
+fn config_home(path: &Path) -> bool {
+    crate::craft_config_dir().is_some_and(|home| path == home)
+        || path.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
+            s == ".craft-agent"
+                || s.strip_prefix(".craft-agent-")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+fn workspace_path(value: &str) -> PathBuf {
+    crate::expand_leading_tilde(value, dirs::home_dir().as_deref())
+}
+
+fn candidates(root: &Path, excluded: &[PathBuf]) -> Vec<PathBuf> {
+    if path_is_excluded(root, excluded) {
+        return vec![];
+    }
+    if root.file_name().is_some_and(|n| n == LOG) {
+        return vec![root.to_owned()];
+    }
+    let config = if root.file_name().is_some_and(|n| n == "config.json") {
+        root.parent()
+    } else if config_home(root) && ordinary_dir(root) {
+        Some(root)
+    } else {
+        None
+    };
+    let mut stores = Vec::new();
+    if let Some(dir) = config {
+        if let Some(registered) = registration(&dir.join("config.json"), excluded) {
+            stores.extend(
+                registered
+                    .workspaces
+                    .into_iter()
+                    .filter_map(|ws| ws.root_path)
+                    .map(|path| workspace_path(&path))
+                    .filter(|path| path.is_absolute() && ordinary_dir(path))
+                    .map(|path| path.join("sessions")),
+            );
+        }
+        for name in ["workspaces", "workspaces.noindex"] {
+            stores.extend(
+                child_dirs(&dir.join(name), excluded)
+                    .into_iter()
+                    .map(|p| p.join("sessions")),
+            );
+        }
+    } else if ordinary_dir(root) {
+        if root.file_name().is_some_and(|n| n == "sessions") {
+            stores.push(root.to_owned());
+        } else if root.parent().is_some_and(|p| p.ends_with("sessions")) {
+            return vec![root.join(LOG)];
+        } else {
+            stores.push(root.join("sessions"));
+        }
+    }
+    stores
+        .into_iter()
+        .flat_map(|store| child_dirs(&store, excluded))
+        .map(|dir| dir.join(LOG))
+        .collect()
+}
+
+fn open_session(path: &Path) -> Result<(Header, JsonlLines<BufReader<File>>)> {
+    let mut lines = JsonlLines::new(BufReader::new(File::open(path)?));
+    let first = lines
+        .by_ref()
+        .find(|line| line.as_ref().map_or(true, |s| !s.trim().is_empty()))
+        .context("missing Craft session header")??;
+    let header: Header = serde_json::from_str(&first)?;
+    ensure!(
+        !header.id.is_empty() && !header.workspace_root_path.trim().is_empty(),
+        "invalid Craft identity"
+    );
+    Ok((header, lines))
+}
+
+pub(crate) fn detect_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let Ok(excluded) = excluded_scan_paths_from_env() else {
+        return vec![];
+    };
+    roots
+        .iter()
+        .filter(|root| {
+            !path_is_excluded(root, &excluded)
+                && ((config_home(root)
+                    && registration(&root.join("config.json"), &excluded).is_some())
+                    || (root.ends_with("config.json") && registration(root, &excluded).is_some())
+                    || candidates(root, &excluded).iter().any(|p| {
+                        !path_is_excluded(p, &excluded)
+                            && readable_file(p)
+                            && open_session(p).is_ok()
+                    }))
+        })
+        .cloned()
+        .collect()
+}
+
+type Source = (ScanRoot, DiscoveredSourceFile);
+
+fn sources(ctx: &ScanContext) -> Result<Vec<Source>> {
+    let excluded = excluded_scan_paths_from_env()?;
+    let roots = if ctx.use_default_detection() {
+        crate::craft_config_dir()
+            .map(ScanRoot::local)
+            .into_iter()
+            .collect()
+    } else {
+        ctx.scan_roots.clone()
+    };
+    let mut sources = Vec::new();
+    let mut seen = HashSet::new();
+    for root in roots {
+        // A remote config may name absolute workspaces on a different machine.
+        if root.origin.is_remote() {
+            continue;
+        }
+        let mut files = candidates(&root.path, &excluded);
+        files.sort();
+        for path in files {
+            if path_is_excluded(&path, &excluded)
+                || !readable_file(&path)
+                || !file_modified_since(&path, ctx.since_ts)
+            {
+                continue;
+            }
+            if !seen.insert(fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
+                continue;
+            }
+            let source = DiscoveredSourceFile::new(
+                SLUG,
+                &root,
+                path,
+                DiscoveredSourceRole::PrimarySessionLog,
+                true,
+            )
+            .with_fs_metadata();
+            sources.push((root.clone(), source));
+        }
+    }
+    Ok(sources)
+}
+
+fn message(
+    mut row: Row,
+    idx: usize,
+    header: &Header,
+    session_dir: &str,
+) -> Option<NormalizedMessage> {
+    if row.is_queued == Some(true) {
+        return None;
+    }
+    let role = match row.kind.as_str() {
+        "user" => "user",
+        "assistant" | "plan" => "assistant",
+        "tool" => "tool",
+        "error" | "info" | "status" | "warning" => "system",
+        _ => return None,
+    };
+    let mut calls = Vec::new();
+    let mut content = row.content;
+    if role == "tool" {
+        if let Some(name) = row.tool_name.take().filter(|n| !n.is_empty()) {
+            calls.push(NormalizedInvocation {
+                kind: "tool".into(),
+                name: name.clone(),
+                raw_name: None,
+                call_id: row.tool_use_id,
+                arguments: row.tool_input,
+            });
+            if content.is_empty() {
+                content = format!("[Tool: {name}]");
+            }
+        }
+        if let Some(result) = row.tool_result.filter(|r| !r.is_empty() && r != &content) {
+            if !content.is_empty() {
+                content.push('\n');
+            }
+            content.push_str(&result);
+        }
+    } else if content.is_empty() && row.kind == "plan" {
+        content = row.plan_path.unwrap_or_default();
+    }
+    if content.trim().is_empty() {
+        return None;
+    }
+    unwrap_skill_invocations(&mut calls);
+    Some(NormalizedMessage {
+        idx: i64::try_from(idx).ok()?,
+        role: role.into(),
+        author: None,
+        created_at: row.timestamp,
+        content: content.replace("{{SESSION_PATH}}", session_dir),
+        extra: json!({"id":row.id,"type":row.kind,"turnId":row.turn_id,
+            "model":header.model, "cass":{"tool_call_count":calls.len()}}),
+        snippets: vec![],
+        invocations: calls,
+    })
+}
+
+fn read_conversation(
+    root: &ScanRoot,
+    path: &Path,
+    skip_subagents: bool,
+) -> Result<Option<NormalizedConversation>> {
+    let (header, lines) = open_session(path)?;
+    if header.hidden == Some(true) || (skip_subagents && header.parent_session_id.is_some()) {
+        return Ok(None);
+    }
+    let session_dir = path
+        .parent()
+        .context("missing session directory")?
+        .to_string_lossy();
+    let mut messages = Vec::new();
+    for line in lines {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let row: Row = serde_json::from_str(&line)?;
+        if let Some(m) = message(row, messages.len(), &header, &session_dir) {
+            messages.push(m);
+        }
+    }
+    if messages.is_empty() {
+        return Ok(None);
+    }
+    let title = header.name.filter(|s| !s.trim().is_empty()).or_else(|| {
+        messages
+            .iter()
+            .find(|m| m.role == "user")
+            .map(|m| m.content.chars().take(120).collect())
+    });
+    let mut conversation = NormalizedConversation {
+        agent_slug: SLUG.into(),
+        external_id: Some(format!("{}:{}", header.workspace_root_path, header.id)),
+        title,
+        source_path: path.to_owned(),
+        workspace: Some(workspace_path(
+            header
+                .working_directory
+                .as_deref()
+                .unwrap_or(&header.workspace_root_path),
+        )),
+        started_at: Some(header.created_at),
+        ended_at: Some(header.last_message_at.unwrap_or(header.last_used_at)),
+        metadata: json!({"origin":root.origin, "session_id":header.id, "parent_session_id":header.parent_session_id,
+            "workspace_root_path":header.workspace_root_path, "llm_connection":header.llm_connection,
+            "token_usage":header.token_usage}),
+        messages,
+    };
+    root.apply_workspace_rewrite(&mut conversation);
+    Ok(Some(conversation))
+}
+
+impl CraftAgentConnector {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl Connector for CraftAgentConnector {
+    fn detect(&self) -> DetectionResult {
+        franken_detection_for_connector(SLUG).unwrap_or_else(DetectionResult::not_found)
+    }
+
+    fn scan(&self, ctx: &ScanContext) -> Result<Vec<NormalizedConversation>> {
+        let mut items = Vec::new();
+        self.scan_with_callback(ctx, &mut |c| {
+            items.push(c);
+            Ok(())
+        })?;
+        Ok(items)
+    }
+    fn supports_streaming_scan(&self) -> bool {
+        true
+    }
+    fn supports_source_boundaries(&self) -> bool {
+        true
+    }
+
+    fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
+        Ok(sources(ctx)?
+            .into_iter()
+            .map(|(_, source)| source)
+            .filter(|source| open_session(&source.source_path).is_ok())
+            .collect())
+    }
+    fn scan_with_callback(
+        &self,
+        ctx: &ScanContext,
+        emit: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
+        self.scan_with_source_boundaries(ctx, &mut SourceScanHooks::default(), emit)
+    }
+    fn scan_with_source_boundaries(
+        &self,
+        ctx: &ScanContext,
+        hooks: &mut SourceScanHooks<'_>,
+        emit: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
+        let skip_subagents = std::env::var("CASS_SKIP_SUBAGENTS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        for (root, source) in sources(ctx)? {
+            if !hooks.should_scan(&source) {
+                continue;
+            }
+            if let Some(tick) = &ctx.progress_tick {
+                tick();
+            }
+            let item = match read_conversation(&root, &source.source_path, skip_subagents) {
+                Ok(item) => item,
+                Err(error) => {
+                    tracing::debug!(%error, path = %source.source_path.display(), "skipping unreadable Craft session");
+                    continue;
+                }
+            };
+            if source.fs_metadata_changed() {
+                continue;
+            }
+            let count = usize::from(item.is_some());
+            if let Some(item) = item {
+                emit(item)?;
+            }
+            if !source.fs_metadata_changed() {
+                hooks.complete(&SourceCompletion {
+                    source,
+                    required_sidecars: vec![],
+                    conversations_emitted: count,
+                })?;
+            }
+        }
+        Ok(())
+    }
+}

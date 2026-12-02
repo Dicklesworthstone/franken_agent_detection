@@ -817,6 +817,7 @@ selected owner's metadata scope and exclusion policy.
 | `continue` | Continue IDE / CLI | native session JSON snapshots |
 | `copilot` / `github-copilot` | VS Code Copilot Chat | chat-session JSON and append logs; legacy `state.vscdb` |
 | `copilot_cli` | Copilot CLI | session event logs |
+| `craft_agent` | Craft Agents | Workspace session JSONL, including registered external workspaces and macOS `workspaces.noindex` |
 | `crush` | Charm Crush | SQLite |
 | `cursor` | Cursor | `state.vscdb` and agent transcripts |
 | `devin` | Devin CLI | `sessions.db` (detection-only without `devin`) |
@@ -837,6 +838,16 @@ selected owner's metadata scope and exclusion policy.
 | `shelley` | Shelley | `shelley.db` |
 | `windsurf` | Windsurf | detection only |
 | `zcode` | ZCode CLI / Desktop | `~/.zcode/cli/db/db.sqlite` and explicit database overrides |
+
+Craft Agents reads the active installation under `CRAFT_CONFIG_DIR` or
+`~/.craft-agent`. It follows local workspace registrations in `config.json` and
+reads `sessions/<id>/session.jsonl`. You can also select a single workspace,
+sessions directory, session directory, or transcript. The connector retains
+authored messages, tool calls and results, plans, session titles, and working
+directories. Token totals belong to the conversation. Hidden sessions, unsent
+drafts, auth requests and cloud-evicted macOS files are skipped.
+`CASS_SKIP_SUBAGENTS` also skips sessions with a parent. The config directory
+contains credentials and has no raw remote probe.
 
 Pi-family transcripts keep every branch of a session (abandoned branches stay
 searchable), and each message records whether it is on the active branch and

@@ -1,0 +1,6 @@
+{"id":"demo","workspaceRootPath":"/workspace/craft","workingDirectory":"/project","name":"Inspect parser","createdAt":1767225600000,"lastUsedAt":1767225601000,"model":"claude-sonnet-4-5","tokenUsage":{"inputTokens":400,"outputTokens":95,"totalTokens":495}}
+{"id":"m1","type":"user","content":"Inspect {{SESSION_PATH}}/plans/review.md","timestamp":1767225600000}
+{"id":"m2","type":"tool","content":"","toolUseId":"call1","toolName":"Read","toolInput":{"file_path":"src/lib.rs"},"toolResult":"pub fn parse()","toolDisplayMeta":{"iconDataUrl":"EXCLUDED_ICON"}}
+{"id":"m3","type":"auth-request","content":"EXCLUDED_AUTH","authEmail":"EXCLUDED_EMAIL"}
+{"id":"m4","type":"user","content":"EXCLUDED_DRAFT","isQueued":true}
+{"id":"m5","type":"assistant","content":"The parser is exported.","timestamp":1767225601000}
