@@ -50,21 +50,9 @@ pub mod pi_wire;
 pub mod prime_agent;
 pub mod qwen;
 pub mod scan;
-mod source_read;
 #[cfg(feature = "shelley")]
 pub mod shelley;
-#[cfg(any(
-    feature = "t3code",
-    feature = "cursor",
-    feature = "devin",
-    feature = "shelley",
-    feature = "openclaw-sqlite",
-    feature = "hermes",
-    feature = "crush",
-    feature = "goose",
-    feature = "pi-sqlite",
-    feature = "opencode"
-))]
+mod source_read;
 mod sqlite_source;
 #[cfg(any(
     feature = "antigravity-sqlite",

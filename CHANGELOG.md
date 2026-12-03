@@ -89,6 +89,32 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Pi durable: reconstruct and certify complete source bundles.** Discover
+  active committed `pi.agent` documents, honor their exclusions before reading,
+  and refresh history after document-only repairs or exact document/WAL events,
+  including deletions. Preserve event scope, provenance and workspace rewrites.
+  JSONL completion receipts include required document fingerprints and are
+  suppressed for torn/corrupt logs or incomplete document reconstruction.
+  Actual source failures are returned after healthy stores stream, while
+  consumer cancellation stops immediately. SQLite-enabled builds use the
+  streaming fallback because a WAL can appear after an earlier scan, and
+  database/WAL/SHM exclusions cover the complete source even before sidecars
+  exist. SQLite reads retain their coherent transaction behavior.
+
+- **Claude: preserve readable thinking and JSON snapshot tool results.** Keep
+  thinking-only replies and mixed content order while omitting opaque blocks
+  from searchable text. Share tool-result normalization between JSONL and JSON,
+  retaining call IDs, timestamps and errors without duplicating invocations.
+  Preserve flat and wrapped reply model, usage and identity metadata before and
+  after compaction, including flat rows with non-object wrapper metadata.
+
+- **Goose and OpenCode: detect relocated platform history stores.** Include
+  native application-data directories and OpenCode's native configuration
+  directory in installation probes, including redirected Linux XDG locations.
+  Preserve existing fallbacks and explicit override precedence. Regression
+  cases cover detection-only probes and actual detection-to-ingestion handoff
+  for SQLite and JSONL/legacy histories.
+
 - **OpenCode: replay native corrections and preserve migration ownership.**
   Use database/WAL freshness to reconstruct complete 1.x and 2.x histories.
   Inventory native session IDs even when the store is unchanged or a session

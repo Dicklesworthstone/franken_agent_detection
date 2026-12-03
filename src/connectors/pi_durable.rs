@@ -62,6 +62,8 @@ use super::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks,
 };
+use super::source_read::SourceSnapshot;
+use super::sqlite_source::SqliteSource;
 use super::utils::{
     dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, read_capped,
     unwrap_skill_invocations,
@@ -136,6 +138,15 @@ struct DurableStore {
     session: bonsai::SessionInfo,
     /// Non-fatal fidelity notes surfaced in conversation metadata.
     notes: Vec<Value>,
+    /// JSONL documents actually consulted, fingerprinted before opening them.
+    required_sidecars: Vec<RequiredDocument>,
+}
+
+/// Preserve both the public resume fingerprint and the precise filesystem
+/// identity until every conversation derived from the document is delivered.
+struct RequiredDocument {
+    source: DiscoveredSourceFile,
+    snapshot: SourceSnapshot,
 }
 
 pub struct PiDurableConnector;
@@ -173,6 +184,10 @@ impl PiDurableConnector {
         let excluded = excluded_scan_paths_from_env()?;
         let mut out = Vec::new();
         if ctx.use_default_detection() {
+            if explicit_store_selection(&ctx.data_dir) {
+                collect_explicit(&ScanRoot::local(ctx.data_dir.clone()), &excluded, &mut out);
+                return Ok(filter_candidates(out, &excluded));
+            }
             let roots = if is_durable_root(&ctx.data_dir) {
                 vec![ctx.data_dir.clone()]
             } else if ctx
@@ -189,18 +204,15 @@ impl PiDurableConnector {
                 collect_default_layout(&ScanRoot::local(root), &mut out);
             }
         } else {
-            for scan_root in &ctx.scan_roots {
+            let mut roots: Vec<_> = ctx.scan_roots.iter().collect();
+            // Watch events carry more specific provenance than an overlapping
+            // directory selection, regardless of the caller's root ordering.
+            roots.sort_by_key(|root| std::cmp::Reverse(root.path.components().count()));
+            for scan_root in roots {
                 collect_explicit(scan_root, &excluded, &mut out);
             }
         }
-
-        let mut seen = HashSet::new();
-        out.retain(|candidate| {
-            !path_is_excluded(&candidate.path, &excluded)
-                && seen.insert(dedupe_path_key(&candidate.path))
-        });
-        out.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(out)
+        Ok(filter_candidates(out, &excluded))
     }
 
     /// Stores that were found but cannot be read in full, with the reason.
@@ -226,8 +238,11 @@ fn diagnostics(candidates: Result<Vec<StoreCandidate>>) -> Vec<DurableStoreDiagn
             return out;
         }
     };
+    let Ok(excluded) = excluded_scan_paths_from_env() else {
+        return out;
+    };
     for candidate in candidates {
-        match read_store(&candidate) {
+        match read_store(&candidate, &excluded) {
             Ok(store) => {
                 for note in &store.notes {
                     out.push(DurableStoreDiagnostic {
@@ -256,6 +271,60 @@ fn durable_root_of(agent_dir: &Path) -> PathBuf {
 fn is_durable_root(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|name| name == "durable-sessions")
+}
+
+fn document_id(path: &Path) -> Option<i64> {
+    let name = path.file_name()?.to_str()?;
+    let id = name
+        .strip_prefix("doc-")?
+        .strip_suffix(".jsonl")?
+        .parse()
+        .ok()?;
+    (name == format!("doc-{id}.jsonl")).then_some(id)
+}
+
+fn database_for_sidecar(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let database = name
+        .strip_suffix("-wal")
+        .or_else(|| name.strip_suffix("-shm"))?;
+    (!database.is_empty()).then(|| path.with_file_name(database))
+}
+
+fn explicit_store_selection(path: &Path) -> bool {
+    path.is_file()
+        || path
+            .file_name()
+            .is_some_and(|name| name == MAIN_FILE || name == SESSION_DB)
+        || document_id(path).is_some()
+        || database_for_sidecar(path).is_some()
+        || path.join(MAIN_FILE).is_file()
+        || path.join(SESSION_DB).is_file()
+}
+
+fn sqlite_source(candidate: &StoreCandidate, excluded: &[PathBuf]) -> Option<SqliteSource> {
+    SqliteSource::new(
+        candidate.slug,
+        candidate.root.clone(),
+        candidate.path.clone(),
+        excluded,
+    )
+}
+
+fn filter_candidates(
+    mut candidates: Vec<StoreCandidate>,
+    excluded: &[PathBuf],
+) -> Vec<StoreCandidate> {
+    let mut seen = HashSet::new();
+    candidates.retain(|candidate| {
+        !path_is_excluded(&candidate.root.path, excluded)
+            && !path_is_excluded(&candidate.path, excluded)
+            && (candidate.backend != DurableBackend::Sqlite
+                || sqlite_source(candidate, excluded).is_some())
+            && seen.insert(dedupe_path_key(&candidate.path))
+    });
+    candidates.sort_by(|a, b| a.path.cmp(&b.path));
+    candidates
 }
 
 /// `<24 lowercase hex>`: the host's per-cwd directory.
@@ -336,8 +405,45 @@ fn collect_explicit(scan_root: &ScanRoot, excluded: &[PathBuf], out: &mut Vec<St
     if path_is_excluded(path, excluded) || bonsai::database_path(path).is_some() {
         return;
     }
+    // Exact document and WAL events still select their owner after deletion.
+    // Never reinterpret a sidecar as an unrelated standalone database.
+    if document_id(path).is_some() {
+        if let Some(main) = path.parent().map(|parent| parent.join(MAIN_FILE)) {
+            if !path_is_excluded(&main, excluded) && looks_like_jsonl_store(&main) {
+                out.push(StoreCandidate {
+                    slug: "pi_durable",
+                    root: scan_root.clone(),
+                    path: main,
+                    backend: DurableBackend::Jsonl,
+                });
+            }
+        }
+        return;
+    }
+    if let Some(database) = database_for_sidecar(path) {
+        if database.is_file()
+            && std::fs::canonicalize(&database)
+                .ok()
+                .as_deref()
+                .and_then(bonsai::database_path)
+                .is_none()
+        {
+            out.push(StoreCandidate {
+                slug: "pi_durable",
+                root: scan_root.clone(),
+                path: database,
+                backend: DurableBackend::Sqlite,
+            });
+        }
+        return;
+    }
     if path.is_file() {
-        if std::fs::canonicalize(path).ok().as_deref().and_then(bonsai::database_path).is_some() {
+        if std::fs::canonicalize(path)
+            .ok()
+            .as_deref()
+            .and_then(bonsai::database_path)
+            .is_some()
+        {
             return;
         }
         if path.file_name().is_some_and(|n| n == MAIN_FILE) {
@@ -411,6 +517,8 @@ fn note_code(note: &Value) -> &'static str {
         Some("torn_final_marker") => "torn_final_marker",
         Some("corrupt_marker") => "corrupt_marker",
         Some("unconfirmed_document_record") => "unconfirmed_document_record",
+        Some("incomplete_document") => "incomplete_document",
+        Some("excluded_document") => "excluded_document",
         _ => "note",
     }
 }
@@ -464,9 +572,9 @@ fn diagnostic_from_error(
     }
 }
 
-fn read_store(candidate: &StoreCandidate) -> Result<DurableStore> {
+fn read_store(candidate: &StoreCandidate, excluded: &[PathBuf]) -> Result<DurableStore> {
     match candidate.backend {
-        DurableBackend::Jsonl => read_jsonl_store(&candidate.path),
+        DurableBackend::Jsonl => read_jsonl_store(candidate, excluded),
         DurableBackend::Sqlite => {
             if candidate.root.origin.is_remote() {
                 return Err(StoreError::RemoteSqlite.into());
@@ -492,10 +600,20 @@ fn as_i64(value: Option<&Value>) -> Option<i64> {
     value.and_then(Value::as_i64)
 }
 
-/// Read the committed state of a JSONL store from its `main.jsonl`.
+/// Read the committed primary log. Discovery retains only document identities;
+/// scanning also retains transcript records, without reading unrelated sidecars.
 #[allow(clippy::too_many_lines)]
-fn read_jsonl_store(main: &Path) -> Result<DurableStore> {
-    let content = read_capped(main)?
+fn read_jsonl_main(
+    main: &Path,
+    retain_transcript: bool,
+) -> Result<(DurableStore, BTreeMap<i64, AgentDocument>)> {
+    let content = read_capped(main)
+        .map_err(|error| {
+            anyhow::Error::new(error).context(format!(
+                "failed to read durable main log {}",
+                main.display()
+            ))
+        })?
         .ok_or_else(|| anyhow!("{} is over the scan size cap", main.display()))?;
     let mut store = DurableStore {
         format_version: SUPPORTED_JSONL_FORMAT,
@@ -564,14 +682,14 @@ fn read_jsonl_store(main: &Path) -> Result<DurableStore> {
 
         for write in writes {
             match write.get("type").and_then(Value::as_str) {
-                Some("conversation") => {
+                Some("conversation") if retain_transcript => {
                     if let Some(value) = write.get("value") {
                         if let Some(id) = as_i64(value.get("id")) {
                             store.conversations.insert(id, value.clone());
                         }
                     }
                 }
-                Some("entry") => {
+                Some("entry") if retain_transcript => {
                     if let Some(value) = write.get("value") {
                         if as_i64(value.get("id")).is_some() {
                             store.entries.push(value.clone());
@@ -629,23 +747,103 @@ fn read_jsonl_store(main: &Path) -> Result<DurableStore> {
         .entries
         .sort_by_key(|entry| as_i64(entry.get("id")).unwrap_or(i64::MAX));
 
-    let dir = main.parent().unwrap_or_else(|| Path::new("."));
+    Ok((store, documents))
+}
+
+fn document_source(candidate: &StoreCandidate, id: i64) -> DiscoveredSourceFile {
+    DiscoveredSourceFile::new(
+        candidate.slug,
+        &candidate.root,
+        candidate.path.with_file_name(format!("doc-{id}.jsonl")),
+        DiscoveredSourceRole::MetadataSidecar,
+        true,
+    )
+    .with_fs_metadata()
+}
+
+/// Reconstruct only active, committed `pi.agent` documents. Their snapshots
+/// are part of the receipt; a missing/latest-unconfirmed document keeps the
+/// transcript useful but cannot certify complete reconstruction.
+fn read_jsonl_store(candidate: &StoreCandidate, excluded: &[PathBuf]) -> Result<DurableStore> {
+    let (mut store, documents) = read_jsonl_main(&candidate.path, true)?;
     // Ascending ids: a later incarnation for the same conversation wins.
     for (id, doc) in &documents {
         if doc.retired {
             continue;
         }
-        if let Some(value) = latest_confirmed_base(&dir.join(format!("doc-{id}.jsonl")), *id, doc) {
-            store.agents.insert(doc.conversation_id, value);
+        let source = document_source(candidate, *id);
+        if path_is_excluded(&source.source_path, excluded) {
+            store.notes.push(note(
+                "excluded_document",
+                format!("doc-{id}.jsonl is excluded; its agent metadata was not read"),
+            ));
+            continue;
+        }
+        let snapshot = match SourceSnapshot::capture(&source) {
+            Ok(snapshot) => Some(snapshot),
+            Err(error)
+                if source.size_bytes.is_none()
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                None
+            }
+            Err(error) => {
+                return Err(error.context(format!(
+                    "failed to admit committed agent document {}",
+                    source.source_path.display()
+                )));
+            }
+        };
+        let base = if let Some(snapshot) = snapshot {
+            let base = latest_confirmed_base(&source.source_path, *id, doc).map_err(|error| {
+                error.context(format!(
+                    "failed to read committed agent document {}",
+                    source.source_path.display()
+                ))
+            })?;
+            snapshot.check(&source.source_path).map_err(|error| {
+                error.context(format!(
+                    "committed agent document {} changed while reading",
+                    source.source_path.display()
+                ))
+            })?;
+            store
+                .required_sidecars
+                .push(RequiredDocument { source, snapshot });
+            base
+        } else {
+            None
+        };
+        let complete = base.as_ref().is_some_and(|base| base.complete);
+        if let Some(base) = base {
+            store.agents.insert(doc.conversation_id, base.value);
+        }
+        if !complete {
+            store.notes.push(note(
+                "incomplete_document",
+                format!("doc-{id}.jsonl does not contain the latest committed agent metadata"),
+            ));
         }
     }
     Ok(store)
 }
 
+struct ConfirmedBase {
+    value: Value,
+    complete: bool,
+}
+
 /// Newest confirmed complete base in one `pi.agent` sidecar.
-fn latest_confirmed_base(sidecar: &Path, id: i64, doc: &AgentDocument) -> Option<Value> {
-    let content = read_capped(sidecar).ok().flatten()?;
-    let mut best: Option<(i64, Value)> = None;
+fn latest_confirmed_base(
+    sidecar: &Path,
+    id: i64,
+    doc: &AgentDocument,
+) -> Result<Option<ConfirmedBase>> {
+    let content = read_capped(sidecar)?
+        .ok_or_else(|| anyhow!("{} is over the scan size cap", sidecar.display()))?;
+    let mut best: Option<((i64, i64), Value)> = None;
     let mut segments: Vec<&str> = content.split('\n').collect();
     segments.pop(); // torn or empty tail: never confirmed
     for line in segments {
@@ -656,7 +854,8 @@ fn latest_confirmed_base(sidecar: &Path, id: i64, doc: &AgentDocument) -> Option
         else {
             continue;
         };
-        if record.get("type").and_then(Value::as_str) != Some("record")
+        if as_i64(record.get("format")) != Some(SUPPORTED_JSONL_FORMAT)
+            || record.get("type").and_then(Value::as_str) != Some("record")
             || record.pointer("/payload/type").and_then(Value::as_str) != Some("document")
             || as_i64(record.pointer("/payload/id")) != Some(id)
             || !doc.points.contains(&(seq, ordinal))
@@ -676,11 +875,18 @@ fn latest_confirmed_base(sidecar: &Path, id: i64, doc: &AgentDocument) -> Option
         else {
             continue;
         };
-        if best.as_ref().is_none_or(|(best_seq, _)| seq >= *best_seq) {
-            best = Some((seq, value.clone()));
+        let point = (seq, ordinal);
+        if best
+            .as_ref()
+            .is_none_or(|(best_point, _)| point >= *best_point)
+        {
+            best = Some((point, value.clone()));
         }
     }
-    best.map(|(_, value)| value)
+    Ok(best.map(|(point, value)| ConfirmedBase {
+        value,
+        complete: doc.points.iter().max() == Some(&point),
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1357,29 +1563,77 @@ fn normalize_store(store: &DurableStore, identity: &StoreIdentity) -> Vec<Normal
     out
 }
 
-fn store_modified_since(candidate: &StoreCandidate, since_ts: Option<i64>) -> bool {
-    if candidate.slug == "bonsai"
-        && candidate.root.path != candidate.path
-        && !candidate.root.path.exists()
-        && bonsai::database_path(&candidate.root.path).as_deref() == Some(candidate.path.as_path())
+fn store_modified_since(
+    candidate: &StoreCandidate,
+    ctx: &ScanContext,
+    excluded: &[PathBuf],
+) -> bool {
+    if candidate.backend == DurableBackend::Sqlite {
+        return sqlite_source(candidate, excluded).is_none_or(|source| source.modified_since(ctx));
+    }
+    // A document event belongs only to its adjacent main log, even after the
+    // document has been deleted or a copied repair retained its old mtime.
+    if document_id(&candidate.root.path).is_some()
+        && candidate.root.path.parent().is_some_and(|parent| {
+            dedupe_path_key(&parent.join(MAIN_FILE)) == dedupe_path_key(&candidate.path)
+        })
     {
         return true;
     }
-    // A missing WAL (checkpointed on close) is not a change, but
-    // `file_modified_since` treats a missing path as modified.
-    let wal = sidecar_path(&candidate.path, "-wal");
-    file_modified_since(&candidate.path, since_ts)
-        || (candidate.backend == DurableBackend::Sqlite
-            && wal.is_file()
-            && file_modified_since(&wal, since_ts))
+    if file_modified_since(&candidate.path, ctx.since_ts) {
+        return true;
+    }
+    // Metadata repairs and delayed copies do not append a new main marker.
+    // Stat possible document sidecars without reading application documents;
+    // the committed main log decides which payloads may actually be opened.
+    candidate.path.parent().is_some_and(|parent| {
+        std::fs::read_dir(parent).map_or(true, |entries| {
+            entries.flatten().any(|entry| {
+                document_id(&entry.path()).is_some()
+                    && !path_is_excluded(&entry.path(), excluded)
+                    && file_modified_since(&entry.path(), ctx.since_ts)
+            })
+        })
+    })
 }
 
-fn scan_candidate(candidate: &StoreCandidate) -> Result<Vec<NormalizedConversation>> {
-    let store = read_store(candidate)?;
-    if store.conversations.is_empty() && store.entries.is_empty() {
-        return Ok(Vec::new());
+struct ScannedStore {
+    conversations: Vec<NormalizedConversation>,
+    required_sidecars: Vec<RequiredDocument>,
+    complete: bool,
+}
+
+fn check_jsonl_snapshots(
+    primary: Option<&SourceSnapshot>,
+    path: &Path,
+    documents: &[RequiredDocument],
+) -> Result<()> {
+    // SQLite obtains a coherent read transaction instead of a filesystem
+    // snapshot. A later writer commit must not invalidate that transaction.
+    if let Some(primary) = primary {
+        primary.check(path)?;
+        for document in documents {
+            document
+                .snapshot
+                .check(&document.source.source_path)
+                .map_err(|error| {
+                    error.context(format!(
+                        "committed agent document {}",
+                        document.source.source_path.display()
+                    ))
+                })?;
+        }
     }
-    Ok(normalize_store(&store, &store_identity(candidate)))
+    Ok(())
+}
+
+fn scan_candidate(candidate: &StoreCandidate, excluded: &[PathBuf]) -> Result<ScannedStore> {
+    let store = read_store(candidate, excluded)?;
+    Ok(ScannedStore {
+        conversations: normalize_store(&store, &store_identity(candidate)),
+        complete: store.notes.is_empty(),
+        required_sidecars: store.required_sidecars,
+    })
 }
 
 /// The host supplies its on-disk layout and identity. The durable reader,
@@ -1392,9 +1646,12 @@ trait DurableHost {
 
 impl DurableHost for PiDurableConnector {
     const SLUG: &'static str = "pi_durable";
+    // A WAL may first appear after a database-only receipt was recorded.
+    // JSONL-only builds can certify the main log and its committed documents.
+    const SOURCE_BOUNDARIES: bool = !cfg!(feature = "pi-durable");
 
     fn candidates(ctx: &ScanContext) -> Result<Vec<StoreCandidate>> {
-        PiDurableConnector::candidates(ctx)
+        Self::candidates(ctx)
     }
 }
 
@@ -1428,38 +1685,89 @@ impl<H: DurableHost> Connector for H {
         Self::SOURCE_BOUNDARIES
     }
 
-    /// One store is one source (FAD#22): `main.jsonl` (every committed
-    /// change, `pi.agent` documents included, appends a marker to it) or
-    /// `session.sqlite` with its WAL as a required sidecar. Completion fires
-    /// only after every conversation of the store was delivered and neither
-    /// file changed while it was read.
+    /// One JSONL store is one source: its main log and every committed agent
+    /// document needed to reconstruct it. Partial/recovered stores never
+    /// authorize a resume skip. SQLite-enabled builds use the streaming
+    /// fallback because a WAL can appear after a database-only scan.
+    #[allow(clippy::too_many_lines)]
     fn scan_with_source_boundaries(
         &self,
         ctx: &ScanContext,
         hooks: &mut SourceScanHooks<'_>,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
+        let excluded = excluded_scan_paths_from_env()?;
+        let mut first_failure = None;
+        let mut failures = 0_usize;
         for candidate in Self::candidates(ctx)? {
-            if !store_modified_since(&candidate, ctx.since_ts) {
+            if !store_modified_since(&candidate, ctx, &excluded) {
                 continue;
             }
-            let (source, sidecars) = candidate_sources(&candidate);
+            let (source, mut sidecars) = candidate_sources(&candidate);
+            // Observe identity before host callbacks can replace the primary
+            // with equal-length bytes and a restored public mtime. A skipped
+            // source still ignores admission failures and emits nothing.
+            let primary_snapshot = (candidate.backend == DurableBackend::Jsonl)
+                .then(|| SourceSnapshot::capture(&source))
+                .transpose();
             if Self::SOURCE_BOUNDARIES && !hooks.should_scan(&source) {
                 continue;
             }
             ctx.tick();
-            match scan_candidate(&candidate) {
-                Ok(conversations) => {
-                    let emitted = conversations.len();
-                    for mut conversation in conversations {
+            let scanned = primary_snapshot
+                .and_then(|snapshot| {
+                    check_jsonl_snapshots(snapshot.as_ref(), &source.source_path, &[])?;
+                    Ok(snapshot)
+                })
+                .map_err(|error| {
+                    error.context(format!(
+                        "{} changed before reading; retry required",
+                        candidate.path.display()
+                    ))
+                })
+                .and_then(|snapshot| {
+                    scan_candidate(&candidate, &excluded).map(|scanned| (scanned, snapshot))
+                });
+            match scanned {
+                Ok((scanned, primary_snapshot)) => {
+                    sidecars.extend(
+                        scanned
+                            .required_sidecars
+                            .iter()
+                            .map(|document| document.source.clone()),
+                    );
+                    if let Err(error) = check_jsonl_snapshots(
+                        primary_snapshot.as_ref(),
+                        &source.source_path,
+                        &scanned.required_sidecars,
+                    ) {
+                        failures += 1;
+                        first_failure.get_or_insert_with(|| {
+                            error.context(format!(
+                                "{} changed while reading; retry required",
+                                candidate.path.display()
+                            ))
+                        });
+                        continue;
+                    }
+                    let emitted = scanned.conversations.len();
+                    for mut conversation in scanned.conversations {
                         candidate.root.apply_workspace_rewrite(&mut conversation);
                         on_conversation(conversation)?;
                     }
-                    let changed = source.fs_metadata_changed()
-                        || sidecars
-                            .iter()
-                            .any(DiscoveredSourceFile::fs_metadata_changed);
-                    if Self::SOURCE_BOUNDARIES && emitted > 0 && !changed {
+                    if let Err(error) = check_jsonl_snapshots(
+                        primary_snapshot.as_ref(),
+                        &source.source_path,
+                        &scanned.required_sidecars,
+                    ) {
+                        failures += 1;
+                        first_failure.get_or_insert_with(|| {
+                            error.context(format!(
+                                "{} changed during delivery; retry required",
+                                candidate.path.display()
+                            ))
+                        });
+                    } else if Self::SOURCE_BOUNDARIES && scanned.complete && emitted > 0 {
                         hooks.complete(&SourceCompletion {
                             source,
                             required_sidecars: sidecars,
@@ -1485,23 +1793,33 @@ impl<H: DurableHost> Connector for H {
                             diagnostic.detail
                         ),
                     }
+                    if diagnostic.code == "unreadable" {
+                        failures += 1;
+                        first_failure.get_or_insert(err);
+                    }
                 }
             }
         }
-        Ok(())
+        first_failure.map_or(Ok(()), |error: anyhow::Error| {
+            Err(error.context(format!(
+                "{}: {failures} source(s) could not be read completely",
+                Self::SLUG
+            )))
+        })
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
+        let excluded = excluded_scan_paths_from_env()?;
         let mut out = Vec::new();
         for candidate in Self::candidates(ctx)? {
-            if !store_modified_since(&candidate, ctx.since_ts) {
+            if !store_modified_since(&candidate, ctx, &excluded) {
                 continue;
             }
             let (source, required) = candidate_sources(&candidate);
             out.push(source);
             out.extend(required);
             if candidate.backend == DurableBackend::Sqlite {
-                let shm = sidecar_path(&candidate.path, "-shm");
+                let shm = sidecar_path(&dedupe_path_key(&candidate.path), "-shm");
                 if shm.is_file() {
                     out.push(
                         DiscoveredSourceFile::new(
@@ -1514,6 +1832,16 @@ impl<H: DurableHost> Connector for H {
                         .with_fs_metadata(),
                     );
                 }
+            } else if let Ok((_, documents)) = read_jsonl_main(&candidate.path, false) {
+                out.extend(documents.into_iter().filter_map(|(id, document)| {
+                    if document.retired {
+                        return None;
+                    }
+                    let source = document_source(&candidate, id);
+                    (source.source_path.is_file()
+                        && !path_is_excluded(&source.source_path, &excluded))
+                    .then_some(source)
+                }));
             }
         }
         Ok(out)
@@ -1521,10 +1849,24 @@ impl<H: DurableHost> Connector for H {
 }
 
 /// Pre-parse identity of a store: its primary source and the sidecars whose
-/// fingerprints also authorize a resume skip (a SQLite WAL).
+/// fingerprints must agree with the read. JSONL document snapshots are added
+/// by the reader after the main log identifies the committed agent documents.
 fn candidate_sources(
     candidate: &StoreCandidate,
 ) -> (DiscoveredSourceFile, Vec<DiscoveredSourceFile>) {
+    if candidate.backend == DurableBackend::Sqlite {
+        if let Some(bundle) = sqlite_source(candidate, &[]) {
+            return (
+                bundle.database.clone(),
+                bundle
+                    .files()
+                    .skip(1)
+                    .filter(|file| file.required_for_reconstruction)
+                    .cloned()
+                    .collect(),
+            );
+        }
+    }
     let role = match candidate.backend {
         DurableBackend::Jsonl => DiscoveredSourceRole::PrimarySessionLog,
         DurableBackend::Sqlite => DiscoveredSourceRole::SqliteDatabase,
@@ -1537,23 +1879,7 @@ fn candidate_sources(
         true,
     )
     .with_fs_metadata();
-    let mut sidecars = Vec::new();
-    if candidate.backend == DurableBackend::Sqlite {
-        let wal = sidecar_path(&candidate.path, "-wal");
-        if wal.is_file() {
-            sidecars.push(
-                DiscoveredSourceFile::new(
-                    candidate.slug,
-                    &candidate.root,
-                    wal,
-                    DiscoveredSourceRole::MetadataSidecar,
-                    true,
-                )
-                .with_fs_metadata(),
-            );
-        }
-    }
-    (source, sidecars)
+    (source, Vec::new())
 }
 
 #[cfg(test)]
@@ -1969,9 +2295,14 @@ mod tests {
         let connector = PiDurableConnector::new();
         let ctx = explicit_ctx(tmp.path());
         let sources = connector.discover_source_files(&ctx).unwrap();
-        assert_eq!(sources.len(), 1);
+        assert_eq!(sources.len(), 3);
         assert_eq!(sources[0].source_path, main);
         assert_eq!(sources[0].role, DiscoveredSourceRole::PrimarySessionLog);
+        assert!(
+            sources[1..]
+                .iter()
+                .all(|source| source.required_for_reconstruction)
+        );
         crate::connectors::assert_discovery_covers_scan_sources(&connector, &ctx);
 
         let diagnostics = connector.store_diagnostics(&ctx);
@@ -2068,11 +2399,16 @@ mod tests {
         assert!(!is_cwd_hash_dir("0123456789abcdef"));
     }
 
+    #[cfg(not(feature = "pi-durable"))]
     #[test]
     fn a_store_is_one_resumable_source() {
         use crate::connectors::SourceScanHooks;
         let tmp = TempDir::new().unwrap();
         let main = write_jsonl_store(&tmp.path().join("s"));
+        // This fixture normally has a deliberately torn final commit. Only a
+        // healthy primary and complete required documents authorize a receipt.
+        let content = fs::read_to_string(&main).unwrap();
+        fs::write(&main, &content[..=content.rfind('\n').unwrap()]).unwrap();
         let connector = PiDurableConnector::new();
         assert!(connector.supports_source_boundaries());
         let ctx = explicit_ctx(tmp.path());

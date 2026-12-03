@@ -9,6 +9,9 @@ use super::utils::{dedupe_path_key, path_is_excluded};
 /// a committed transaction can change only the WAL, leaving the main file's
 /// size and mtime untouched. SHM is discoverable but is not a freshness clock.
 pub(super) struct SqliteSource {
+    // Metadata-only feature sets need database/sidecars, while SQLite readers
+    // also reuse the selected root's provenance and workspace mappings.
+    #[allow(dead_code)]
     pub(super) root: ScanRoot,
     pub(super) database: DiscoveredSourceFile,
     sidecars: Vec<DiscoveredSourceFile>,
@@ -78,19 +81,6 @@ impl SqliteSource {
         std::iter::once(&self.database).chain(self.sidecars.iter())
     }
 
-    #[cfg(any(
-        test,
-        feature = "cursor",
-        feature = "opencode",
-        feature = "t3code",
-        feature = "devin",
-        feature = "shelley",
-        feature = "openclaw-sqlite",
-        feature = "hermes",
-        feature = "crush",
-        feature = "goose",
-        feature = "pi-sqlite"
-    ))]
     pub(super) fn modified_since(&self, ctx: &super::scan::ScanContext) -> bool {
         use super::utils::file_modified_since;
 

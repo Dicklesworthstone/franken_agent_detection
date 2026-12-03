@@ -133,6 +133,12 @@ restricted to the supplied paths. Reported roots are candidate locations;
 passing a database file as a scan context deliberately scopes applicable
 connectors to that file.
 
+Goose and OpenCode detection also follows their connectors' platform data
+directories, including `XDG_DATA_HOME` on Linux. OpenCode additionally probes
+the platform configuration directory, including `XDG_CONFIG_HOME`. Existing
+home-directory fallbacks and provider-specific override priorities remain
+available, so detection-gated hosts can ingest relocated histories.
+
 ZCode is a schema-aware exception: detection requires its identity, session,
 message, part, session-entry and turn-usage tables with supported columns.
 Its default store is `~/.zcode/cli/db/db.sqlite`. An explicit missing override
@@ -328,8 +334,23 @@ JSONL histories, and a WAL may first appear after a database-only scan.
 OpenClaw builds without that feature retain JSONL completion hooks.
 Pi and OMP likewise use the streaming fallback when `pi-sqlite` is enabled,
 because a SQLite WAL may appear after an initial database-only scan. Their
-JSONL-only builds retain source-boundary hooks. SQLite exclusions cover the
+JSONL-only builds retain source-boundary hooks. Pi durable also uses the
+streaming fallback when `pi-durable` is enabled. SQLite exclusions cover the
 whole database/WAL/SHM source, including excluded sidecars that do not yet exist.
+
+Pi durable JSONL discovery includes the active, committed `pi.agent` documents
+required to reconstruct each `main.jsonl` store, without importing task state
+or unrelated application documents. Document-only repairs refresh the history
+even when the main log is unchanged. Exact document and WAL events, including
+deletions, remain scoped to their owning store and retain source provenance
+and workspace rewrites. In JSONL-only builds, completion receipts include all
+required document fingerprints. Torn or corrupt primary logs, missing or
+excluded documents, and missing latest committed document revisions retain
+useful transcript prefixes and diagnostics but never authorize a resume skip.
+JSONL source changes or actual read failures require a retry after healthy
+selected stores have streamed; consumer errors stop immediately. SQLite reads
+retain their coherent transaction behavior.
+
 Devin and Shelley select changed histories from database/WAL freshness and
 reconstruct complete conversations in a coherent read transaction. Historical
 corrections remain visible even when session and message timestamps stay old.
@@ -616,6 +637,13 @@ roles. A qualified missing, malformed, foreign or symlinked selection stays
 empty; it cannot scan unrelated histories in its transport container.
 Overlapping selections share one discovered source and conversation while
 retaining the owning source's provenance and workspace mappings.
+
+Claude JSONL and JSON snapshots preserve readable thinking in content-block
+order, including replies containing only thinking. Opaque signatures, redacted
+thinking and image payloads stay out of searchable text. JSON snapshots also
+retain tool results with their call IDs, error flags and timestamps. Flat and
+wrapped replies preserve model, token usage and reply identity across the
+existing metadata compaction threshold.
 
 Factory accepts exact session JSONL files and neighboring `*.settings.json`
 watch events, including settings deletion. Explicit roots stay scoped, and

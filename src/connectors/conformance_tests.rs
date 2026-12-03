@@ -780,7 +780,8 @@ mod conformance {
                 ];
                 let expected_boundaries = !cross_source_connectors.contains(&slug)
                     && !(slug == "openclaw" && cfg!(feature = "openclaw-sqlite"))
-                    && !(matches!(slug, "pi_agent" | "omp") && cfg!(feature = "pi-sqlite"));
+                    && !(matches!(slug, "pi_agent" | "omp") && cfg!(feature = "pi-sqlite"))
+                    && !(slug == "pi_durable" && cfg!(feature = "pi-durable"));
                 assert_eq!(
                     connector.supports_source_boundaries(),
                     expected_boundaries,
@@ -1380,7 +1381,8 @@ mod conformance {
                 ];
                 let expected_boundaries = !cross_source_connectors.contains(&slug)
                     && !(slug == "openclaw" && cfg!(feature = "openclaw-sqlite"))
-                    && !(matches!(slug, "pi_agent" | "omp") && cfg!(feature = "pi-sqlite"));
+                    && !(matches!(slug, "pi_agent" | "omp") && cfg!(feature = "pi-sqlite"))
+                    && !(slug == "pi_durable" && cfg!(feature = "pi-durable"));
                 assert_eq!(
                     connector.supports_source_boundaries(),
                     expected_boundaries,
