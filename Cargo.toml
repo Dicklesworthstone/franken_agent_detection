@@ -115,7 +115,9 @@ shelley = [
 # agents/<agent>/agent/openclaw-agent.sqlite (transcript_events rows). Legacy
 # JSONL sessions need no SQLite and remain available with the base
 # `connectors` feature.
-openclaw-sqlite = ["connectors", "dep:frankensqlite", "dep:asupersync", "dep:zstd"]
+openclaw-sqlite = ["connectors", "dep:frankensqlite", "dep:asupersync", "openclaw-zstd"]
+# Retained OpenClaw reset/deletion archives can be read without a SQLite engine.
+openclaw-zstd = ["connectors", "dep:zstd"]
 # Codex: read `rollout-*.jsonl.zst`, the form Codex's
 # `local_thread_store_compression` feature gives a finished session. Without
 # it those sessions are not discovered.

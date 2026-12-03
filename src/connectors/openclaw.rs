@@ -25,10 +25,17 @@
 //!
 //! The SQLite path is behind the `openclaw-sqlite` feature, admits a
 //! database by sniffing the schema (never by version strings), opens it
-//! read-only so a live `OpenClaw` Gateway is undisturbed, and skips legacy
-//! JSONL files whose session id already came out of the SQLite store (the
-//! migration leaves archived `*.jsonl.deleted.<ts>.zst` artifacts behind, and
-//! partially migrated trees may briefly hold both).
+//! read-only so a live `OpenClaw` Gateway is undisturbed, and skips active
+//! legacy JSONL migration leftovers whose session ID is owned by that native
+//! store. A matching session ID does not establish ownership of an archived
+//! generation; retained archives remain independently searchable.
+//!
+//! Retained `*.jsonl.reset.<timestamp>[.<generation>]` and `.deleted` histories
+//! are independent archive generations. Their optional `.zst` encoding needs
+//! `openclaw-zstd` (also enabled by `openclaw-sqlite`). Runtime trajectories,
+//! compaction checkpoints, temporary files and `.bak` copies are not history.
+
+mod archives;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,11 +49,14 @@ use super::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks,
 };
+use super::source_read::{SourceFailures, SourceSnapshot};
 #[cfg(feature = "openclaw-sqlite")]
 use super::sqlite_source::{SqliteSource, database_for_wal};
 use super::utils::{excluded_scan_paths_from_env, path_is_excluded, unwrap_skill_invocations};
-use super::{Connector, file_modified_since, flatten_content, parse_timestamp};
+use super::{Connector, flatten_content, parse_timestamp};
 use crate::types::{DetectionResult, NormalizedConversation, NormalizedMessage};
+
+use archives::TranscriptName;
 
 pub struct OpenClawConnector;
 
@@ -245,13 +255,15 @@ impl OpenClawConnector {
     }
 
     fn session_root_from_candidate(path: &Path) -> Option<PathBuf> {
-        let dir = if path.is_file() {
+        let dir = if path.is_file()
+            || (!path.is_dir() && TranscriptName::for_path(path).is_some())
+        {
             path.parent().unwrap_or(path)
         } else {
             path
         };
 
-        if dir.file_name().and_then(|n| n.to_str()) == Some("sessions") && dir.is_dir() {
+        if dir.file_name().and_then(|n| n.to_str()) == Some("sessions") {
             return Some(dir.to_path_buf());
         }
 
@@ -271,7 +283,9 @@ impl OpenClawConnector {
         {
             // Preserve a selected file as the traversal boundary. Its parent
             // supplies agent/session identity later, never sibling admission.
-            roots.push(if path.is_file() {
+            roots.push(if path.is_file()
+                || (!path.is_dir() && TranscriptName::for_path(path).is_some())
+            {
                 path.to_path_buf()
             } else {
                 explicit
@@ -327,7 +341,7 @@ impl OpenClawConnector {
             if !entry.file_type().is_file() {
                 continue;
             }
-            if entry.path().extension().and_then(|s| s.to_str()) == Some("jsonl") {
+            if TranscriptName::for_path(entry.path()).is_some_and(TranscriptName::supported) {
                 out.push(entry.path().to_path_buf());
             }
         }
@@ -435,7 +449,15 @@ impl OpenClawConnector {
             }
         }
 
-        roots.sort_by(|a, b| a.path.cmp(&b.path));
+        // A precise watcher selection owns its provenance and refreshes even
+        // when the archived file retained an old mtime during a rename.
+        roots.sort_by(|a, b| {
+            b.path
+                .components()
+                .count()
+                .cmp(&a.path.components().count())
+                .then_with(|| a.path.cmp(&b.path))
+        });
         roots.dedup_by(|a, b| a.path == b.path);
         roots
     }
@@ -454,18 +476,22 @@ impl OpenClawConnector {
             if path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
+            let exact_file = root.path.is_file();
             let files = Self::session_files(&root.path);
             if root.path.is_file() {
                 let parent = root.path.parent().unwrap_or(&root.path).to_path_buf();
                 root = root.with_path(parent);
             }
             for file in files {
-                if path_is_excluded(&file, &excluded_paths)
-                    || !seen_files.insert(super::utils::dedupe_path_key(&file))
-                {
+                let Some(name) = TranscriptName::for_path(&file) else {
+                    continue;
+                };
+                if path_is_excluded(&file, &excluded_paths) {
                     continue;
                 }
-                if !file_modified_since(&file, ctx.since_ts) {
+                if (!exact_file && !name.modified_since(&file, ctx.since_ts))
+                    || !seen_files.insert(name.dedupe_key(&file))
+                {
                     continue;
                 }
                 out.push(
@@ -566,7 +592,11 @@ impl OpenClawConnector {
                 &root.path
             };
             if Self::session_files(&root.path).iter().any(|file| {
-                !path_is_excluded(file, excluded_paths) && file_modified_since(file, ctx.since_ts)
+                !path_is_excluded(file, excluded_paths)
+                    && TranscriptName::for_path(file).is_some_and(|name| {
+                        name.archive.is_none()
+                            && (root.path.is_file() || name.modified_since(file, ctx.since_ts))
+                    })
             }) && let Some(agent) = sessions.parent()
             {
                 legacy_agents.insert(Self::agent_directory_key(agent));
@@ -645,7 +675,7 @@ impl OpenClawConnector {
         let mut roots: Vec<ScanRoot> = Vec::new();
         if ctx.use_default_detection() {
             let scoped_to_jsonl = Self::session_root_from_candidate(&ctx.data_dir)
-                .is_some_and(|p| Self::looks_like_openclaw_storage(&p) && p.exists());
+                .is_some_and(|p| Self::looks_like_openclaw_storage(&p));
             let from_data = Self::sqlite_roots_from_scan_path(&ctx.data_dir);
             let scoped_to_database = ctx.data_dir.file_name().is_some_and(|name| {
                 name == Self::AGENT_DB_FILE_NAME || name == "openclaw-agent.sqlite-wal"
@@ -794,19 +824,22 @@ impl OpenClawConnector {
         reader: impl std::io::BufRead,
     ) -> std::io::Result<Option<NormalizedConversation>> {
         let source_path = file.to_path_buf();
+        let name = TranscriptName::for_path(file);
         let external_id = source_path
             .strip_prefix(root)
             .ok()
             .and_then(|rel| {
-                rel.with_extension("")
+                name.map_or_else(|| rel.with_extension(""), |name| rel.with_file_name(name.identity))
                     .to_str()
                     .map(std::string::ToString::to_string)
             })
             .or_else(|| {
-                source_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(std::string::ToString::to_string)
+                name.map(|name| name.identity.to_string()).or_else(|| {
+                    source_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(std::string::ToString::to_string)
+                })
             });
 
         let external_id = if agent_directory == "openclaw" {
@@ -846,11 +879,23 @@ impl OpenClawConnector {
         let title = acc.title();
         let workspace = acc.session_cwd.as_ref().map(PathBuf::from);
 
-        let metadata = serde_json::json!({
+        let mut metadata = serde_json::json!({
             "source": "openclaw",
             "cwd": acc.session_cwd,
             "agent_directory": agent_directory,
         });
+        if let Some(name) = name
+            && let Some(archive) = name.archive
+        {
+            metadata["session_id"] = serde_json::json!(acc.session_id.as_deref().unwrap_or(name.session_id));
+            metadata["archive"] = serde_json::json!({
+                "reason": archive.reason,
+                "timestamp": archive.timestamp,
+                "archived_at_ms": archive.archived_at_ms,
+                "generation": archive.generation,
+                "encoding": if name.compressed { "zstd" } else { "identity" },
+            });
+        }
 
         Ok(Some(NormalizedConversation {
             agent_slug: agent_slug.to_string(),
@@ -878,6 +923,7 @@ struct SessionEventAccumulator {
     started_at: Option<i64>,
     ended_at: Option<i64>,
     session_cwd: Option<String>,
+    session_id: Option<String>,
 }
 
 impl SessionEventAccumulator {
@@ -890,6 +936,7 @@ impl SessionEventAccumulator {
         match line_type {
             "session" => {
                 // Extract session metadata
+                self.session_id = val.get("id").and_then(Value::as_str).map(String::from);
                 self.session_cwd = val.get("cwd").and_then(|v| v.as_str()).map(String::from);
                 if let Some(ts) = val
                     .get("timestamp")
@@ -1393,12 +1440,14 @@ impl Connector for OpenClawConnector {
         let mut scanned_agents = 0usize;
         let mut total_sessions = 0usize;
         let mut seen_files = std::collections::HashSet::new();
+        let mut source_failures = SourceFailures::default();
 
         for mut root in roots {
             if path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
             let mirrored_agent = Self::mirrored_agent_name(&root);
+            let exact_file = root.path.is_file();
             let files = Self::session_files(&root.path);
             if root.path.is_file() {
                 let parent = root.path.parent().unwrap_or(&root.path).to_path_buf();
@@ -1422,31 +1471,33 @@ impl Connector for OpenClawConnector {
                 "openclaw: scanning agent directory"
             );
             for file in files {
-                if path_is_excluded(&file, &excluded_paths)
-                    || !seen_files.insert(super::utils::dedupe_path_key(&file))
-                {
+                let Some(name) = TranscriptName::for_path(&file) else {
+                    continue;
+                };
+                if path_is_excluded(&file, &excluded_paths) {
                     continue;
                 }
                 agent_file_count += 1;
-                if !file_modified_since(&file, ctx.since_ts) {
+                if (!exact_file && !name.modified_since(&file, ctx.since_ts))
+                    || !seen_files.insert(name.dedupe_key(&file))
+                {
                     continue;
                 }
 
-                if !sqlite_sessions.is_empty() {
-                    let stem = file
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default();
-                    if migration_agent_directory.as_ref().is_some_and(|directory| {
-                        sqlite_sessions.contains(&(directory.clone(), stem.to_string()))
-                    }) {
-                        tracing::debug!(
-                            agent = %agent_directory,
-                            path = %file.display(),
-                            "openclaw: skipping JSONL session already covered by sqlite store"
-                        );
-                        continue;
-                    }
+                // A native session ID owns its active migration leftovers, but
+                // cannot prove that an archived historical generation is covered.
+                if name.archive.is_none()
+                    && !sqlite_sessions.is_empty()
+                    && migration_agent_directory.as_ref().is_some_and(|directory| {
+                        sqlite_sessions.contains(&(directory.clone(), name.session_id.to_string()))
+                    })
+                {
+                    tracing::debug!(
+                        agent = %agent_directory,
+                        path = %file.display(),
+                        "openclaw: skipping JSONL session already covered by sqlite store"
+                    );
+                    continue;
                 }
 
                 let discovered = DiscoveredSourceFile::new(
@@ -1457,31 +1508,33 @@ impl Connector for OpenClawConnector {
                     true,
                 )
                 .with_fs_metadata();
+                let snapshot = SourceSnapshot::capture(&discovered);
                 if !hooks.should_scan(&discovered) {
                     continue;
                 }
                 ctx.tick();
 
-                let file_handle = match fs::File::open(&file) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        tracing::debug!(path = %file.display(), error = %e, "openclaw: skipping unreadable session");
-                        agent_error_count += 1;
-                        continue;
-                    }
-                };
-                let reader = std::io::BufReader::new(file_handle);
-                match Self::parse_session_reader(
-                    &root.path,
-                    &file,
-                    &agent_directory,
-                    &agent_slug,
-                    reader,
-                ) {
-                    Ok(Some(mut conv)) => {
+                let parsed = snapshot.and_then(|snapshot| {
+                    snapshot.check(&file)?;
+                    let reader = archives::open(&file, name)?;
+                    let conversation = Self::parse_session_reader(
+                        &root.path,
+                        &file,
+                        &agent_directory,
+                        &agent_slug,
+                        reader,
+                    )?;
+                    snapshot.check(&file)?;
+                    Ok((conversation, snapshot))
+                });
+                match parsed {
+                    Ok((Some(mut conv), snapshot)) => {
                         root.apply_workspace_rewrite(&mut conv);
                         on_conversation(conv)?;
-                        if !discovered.fs_metadata_changed() {
+                        if let Err(error) = snapshot.check(&file) {
+                            source_failures.record(&file, error);
+                            agent_error_count += 1;
+                        } else {
                             hooks.complete(&SourceCompletion {
                                 source: discovered,
                                 required_sidecars: Vec::new(),
@@ -1491,8 +1544,9 @@ impl Connector for OpenClawConnector {
                         agent_session_count += 1;
                         total_sessions += 1;
                     }
-                    Ok(None) => {}
-                    Err(_) => {
+                    Ok((None, _)) => {}
+                    Err(error) => {
+                        source_failures.record(&file, error);
                         agent_error_count += 1;
                     }
                 }
@@ -1516,7 +1570,7 @@ impl Connector for OpenClawConnector {
 
         #[cfg(feature = "openclaw-sqlite")]
         read_result?;
-        Ok(())
+        source_failures.finish("openclaw")
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {

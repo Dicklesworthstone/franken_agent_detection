@@ -766,6 +766,23 @@ Unchanged native stores still establish ownership before incremental filtering,
 so a freshly copied legacy transcript cannot replace authoritative SQLite
 history merely because its filesystem timestamp is newer.
 
+OpenClaw also reads retained `*.jsonl.reset.<timestamp>[.<generation>]` and
+`*.jsonl.deleted.<timestamp>[.<generation>]` histories. Plain archives work with
+`connectors`; enable `openclaw-zstd` to read their optional `.zst` encoding
+without a SQLite dependency. `openclaw-sqlite` enables that decoder too.
+Each archive generation keeps a distinct stable identity across compression,
+with the original session ID, reason and timestamp preserved as metadata.
+A native SQLite session with the same ID does not erase older generations.
+Plain and compressed copies of one generation are deduplicated. Runtime
+trajectories, compaction checkpoints, backups and staging files are excluded.
+
+Archive timestamps refresh renamed histories whose file modification times
+remain old, and exact transcript-file events refresh their selected history.
+Archive reads enforce raw and decoded byte budgets and check the source before
+reading, before delivery and before completion. Source changes or incomplete
+compressed frames produce a retry error after healthy histories stream;
+consumer cancellation stops immediately.
+
 Hermes incremental scans use database and WAL freshness, then reconstruct all
 sessions inside one read transaction. New activity in an open session is no
 longer hidden by its original start time, and corrections to old sessions are
@@ -822,6 +839,7 @@ cannot be covered by an earlier database-only receipt.
 | `zcode` | Schema-aware ZCode CLI / Desktop SQLite transcripts |
 | `t3code` | T3 Code SQLite thread history across provider handoffs and V1/V2 migrations |
 | `openclaw-sqlite` | OpenClaw 2 per-agent SQLite transcripts (zstd events included) |
+| `openclaw-zstd` | Compressed OpenClaw reset/deletion archives, without SQLite |
 | `codex-zstd` | Codex rollouts compressed to `rollout-*.jsonl.zst` (Codex's `local_thread_store_compression`) |
 | `dsh` | DeepSeek Harness version 1–4 session logs, including concatenated zstd frames |
 | `copilot-vscdb` | Legacy VS Code Copilot chat sessions in `state.vscdb` |
@@ -957,7 +975,7 @@ selected owner's metadata scope and exclusion policy.
 | `hermes` | Hermes Agent | `state.db` |
 | `kimi`, `kiro`, `qwen`, `vibe`, `muse` | Kimi Code, Kiro CLI, Qwen Code, Mistral Vibe, Muse Code | their session logs |
 | `omp` | Oh My Pi | session JSONL, profiles and XDG layouts |
-| `openclaw` | OpenClaw | session JSONL; OpenClaw 2 SQLite |
+| `openclaw` | OpenClaw | active and archived session JSONL; OpenClaw 2 SQLite |
 | `opencode` | OpenCode | JSON files and `opencode.db` |
 | `openhands` | OpenHands | conversation event JSON |
 | `pi_agent` | pi-mono and `pi_agent_rust` | session JSONL; SQLite sessions with `pi-sqlite` |

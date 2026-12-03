@@ -78,6 +78,16 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **OpenClaw: recover retained reset and deletion histories.** Import native
+  archived generations with stable identities and archive metadata, including
+  optional zstd compression through `openclaw-zstd` (also enabled by
+  `openclaw-sqlite`). Keep generations independent of active SQLite session
+  ownership and deduplicate plain/compressed representations. Exclude runtime
+  trajectories, compaction checkpoints, backups and staging artifacts. Honor
+  archive rename freshness, exact file selections, remote identities and
+  exclusions; bound raw/decoded reads and reject incomplete or changing sources
+  without issuing a completion receipt.
+
 - **ChatGPT: import explicitly selected bulk exports.** An exact
   `conversations.json` can contain a plaintext array of mapping-based or simple
   conversations. Shared native normalization preserves message IDs, voice text
