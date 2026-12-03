@@ -23,6 +23,7 @@ use walkdir::WalkDir;
 
 use super::jsonl::JsonlLines;
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
+use super::source_read::{SourceFailures, SourceSnapshot};
 use super::utils::{
     dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, read_capped,
     unwrap_skill_invocations,
@@ -267,6 +268,7 @@ impl Connector for FactoryConnector {
         }
 
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
+        let mut failures = SourceFailures::default();
 
         for root in roots {
             if path_is_excluded(&root.path, &excluded_paths) {
@@ -286,22 +288,77 @@ impl Connector for FactoryConnector {
                     continue;
                 }
 
+                // Capture before the host tick: it can run arbitrary code,
+                // including removing or replacing a selected source.
+                let snapshots = std::iter::once((
+                    path.as_path(),
+                    DiscoveredSourceRole::PrimarySessionLog,
+                    true,
+                ))
+                .chain(
+                    settings
+                        .as_deref()
+                        .map(|path| (path, DiscoveredSourceRole::MetadataSidecar, false)),
+                )
+                .map(|(path, role, required)| {
+                    let source = DiscoveredSourceFile::new(
+                        "factory",
+                        &root,
+                        path.to_owned(),
+                        role,
+                        required,
+                    )
+                    .with_fs_metadata();
+                    SourceSnapshot::capture(&source).map(|snapshot| (path, snapshot))
+                })
+                .collect::<Result<Vec<_>>>();
+                let candidate = path.with_extension("settings.json");
+                let missing_settings = (settings.is_none()
+                    && !path_is_excluded(&candidate, &excluded_paths))
+                .then_some(candidate);
                 ctx.tick();
-
-                match parse_factory_session(&path, settings.as_deref()) {
+                let snapshots = match snapshots {
+                    Ok(snapshots) => snapshots,
+                    Err(error) => {
+                        failures.record(&path, error);
+                        continue;
+                    }
+                };
+                let check = || -> Result<()> {
+                    for (path, snapshot) in &snapshots {
+                        snapshot
+                            .check(path)
+                            .with_context(|| format!("check Factory source {}", path.display()))?;
+                    }
+                    if missing_settings.as_ref().is_some_and(|path| path.is_file()) {
+                        return Err(std::io::Error::other(
+                            "Factory settings appeared during scanning; retry required",
+                        )
+                        .into());
+                    }
+                    Ok(())
+                };
+                let parsed = check()
+                    .and_then(|()| parse_factory_session(&path, settings.as_deref()))
+                    .and_then(|conversation| {
+                        check()?;
+                        Ok(conversation)
+                    });
+                match parsed {
                     Ok(Some(mut conv)) => {
                         root.apply_workspace_rewrite(&mut conv);
                         on_conversation(conv)?;
+                        if let Err(error) = check() {
+                            failures.record(&path, error);
+                        }
                     }
                     Ok(None) => {}
-                    Err(e) => {
-                        tracing::debug!(path = %path.display(), error = %format_args!("{e:#}"), "factory parse error");
-                    }
+                    Err(error) => failures.record(&path, error),
                 }
             }
         }
 
-        Ok(())
+        failures.finish("factory")
     }
 
     fn supports_source_boundaries(&self) -> bool {
@@ -506,13 +563,25 @@ fn parse_factory_session_reader(
 
     // Consult only the sidecar admitted by the shared source selection. An
     // excluded optional settings file must never be reopened by the parser.
-    let model_info = settings.and_then(|settings_path| {
-        read_capped(settings_path)
-            .ok()
-            .flatten()
+    let model_info = if let Some(settings_path) = settings {
+        let contents = match read_capped(settings_path) {
+            // Invalid text is a format skip, not a transient filesystem error.
+            Err(error)
+                if error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<std::str::Utf8Error>()) =>
+            {
+                None
+            }
+            result => result
+                .with_context(|| format!("read Factory settings {}", settings_path.display()))?,
+        };
+        contents
             .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
             .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
-    });
+    } else {
+        None
+    };
 
     Ok(Some(NormalizedConversation {
         agent_slug: "factory".into(),

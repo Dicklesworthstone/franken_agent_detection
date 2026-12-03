@@ -31,6 +31,7 @@ use walkdir::WalkDir;
 
 use super::jsonl::JsonlLines;
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
+use super::source_read::{SourceFailures, SourceSnapshot};
 use super::utils::{
     excluded_scan_paths_from_env, path_is_excluded, read_capped, unwrap_skill_invocations,
 };
@@ -396,29 +397,85 @@ impl Connector for KimiConnector {
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
+        let mut failures = SourceFailures::default();
         for source in Self::selected_sources(ctx, &excluded_paths) {
+            let snapshots = std::iter::once((
+                source.wire_path.as_path(),
+                DiscoveredSourceRole::PrimarySessionLog,
+                true,
+            ))
+            .chain(
+                source
+                    .state_path
+                    .as_deref()
+                    .map(|path| (path, DiscoveredSourceRole::MetadataSidecar, false)),
+            )
+            .map(|(path, role, required)| {
+                let discovered = DiscoveredSourceFile::new(
+                    "kimi",
+                    &source.root,
+                    path.to_owned(),
+                    role,
+                    required,
+                )
+                .with_fs_metadata();
+                SourceSnapshot::capture(&discovered).map(|snapshot| (path, snapshot))
+            })
+            .collect::<Result<Vec<_>>>();
+            let missing_state = state_path_for_wire(&source.wire_path).filter(|path| {
+                source.state_path.is_none()
+                    && !path_is_excluded(path, &excluded_paths)
+                    && state_is_in_scope(&source.root, path)
+            });
             ctx.tick();
-            let state = read_kimi_state(source.state_path.as_deref());
-            let parsed = modern_wire_layout(&source.wire_path).map_or_else(
-                || parse_kimi_session(&source.wire_path, state.as_ref()),
-                |layout| parse_kimi_code_session(&source.wire_path, &layout, state.as_ref()),
-            );
+            let snapshots = match snapshots {
+                Ok(snapshots) => snapshots,
+                Err(error) => {
+                    failures.record(&source.wire_path, error);
+                    continue;
+                }
+            };
+            let check = || -> Result<()> {
+                for (path, snapshot) in &snapshots {
+                    snapshot
+                        .check(path)
+                        .with_context(|| format!("check Kimi source {}", path.display()))?;
+                }
+                if missing_state.as_ref().is_some_and(|path| path.is_file()) {
+                    return Err(std::io::Error::other(
+                        "Kimi state appeared during scanning; retry required",
+                    )
+                    .into());
+                }
+                Ok(())
+            };
+            let parsed = check()
+                .and_then(|()| {
+                    let state = read_kimi_state(source.state_path.as_deref())?;
+                    modern_wire_layout(&source.wire_path).map_or_else(
+                        || parse_kimi_session(&source.wire_path, state.as_ref()),
+                        |layout| {
+                            parse_kimi_code_session(&source.wire_path, &layout, state.as_ref())
+                        },
+                    )
+                })
+                .and_then(|conversation| {
+                    check()?;
+                    Ok(conversation)
+                });
             match parsed {
                 Ok(Some(mut conversation)) => {
                     source.root.apply_workspace_rewrite(&mut conversation);
                     on_conversation(conversation)?;
+                    if let Err(error) = check() {
+                        failures.record(&source.wire_path, error);
+                    }
                 }
                 Ok(None) => {}
-                Err(error) => {
-                    tracing::debug!(
-                        path = %source.wire_path.display(),
-                        error = %format_args!("{error:#}"),
-                        "kimi parse error"
-                    );
-                }
+                Err(error) => failures.record(&source.wire_path, error),
             }
         }
-        Ok(())
+        failures.finish("kimi")
     }
 
     fn supports_source_boundaries(&self) -> bool {
@@ -474,11 +531,22 @@ fn state_path_for_wire(wire_path: &Path) -> Option<PathBuf> {
 
 /// Read only the metadata admitted by source selection. An excluded sidecar
 /// never reaches this function, including through legacy workspace inference.
-fn read_kimi_state(path: Option<&Path>) -> Option<Value> {
-    read_capped(path?)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok())
+fn read_kimi_state(path: Option<&Path>) -> Result<Option<Value>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let contents = match read_capped(path) {
+        // Preserve tolerance for malformed metadata while exposing I/O loss.
+        Err(error)
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<std::str::Utf8Error>()) =>
+        {
+            None
+        }
+        result => result.with_context(|| format!("read Kimi state {}", path.display()))?,
+    };
+    Ok(contents.and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()))
 }
 
 fn update_time_bounds(started_at: &mut Option<i64>, ended_at: &mut Option<i64>, ts: Option<i64>) {

@@ -607,6 +607,14 @@ mapping. Settings-only changes refresh the conversation; excluded settings are
 neither discovered nor read. A newly created settings file cannot be missed by
 reusing a transcript-only resume receipt.
 
+Factory and Kimi read each selected transcript together with its admitted
+settings or state file as one checked snapshot. If a file disappears, changes,
+or gains eligible metadata during the scan, that source requires a retry.
+Healthy siblings still stream before the first original I/O error and failure
+count are returned. Consumer cancellation stops immediately. Their boundary
+APIs keep the streaming fallback so later metadata creation cannot be hidden
+by a transcript-only completion receipt.
+
 OpenHands accepts conversation directories, `events` directories, individual
 event files, and `base_state.json` watch events. New events, metadata updates,
 directory membership changes, and targeted deletion events refresh the complete
