@@ -570,6 +570,15 @@ impl CopilotCliConnector {
                 );
                 return Ok(Vec::new());
             }
+            Err(error)
+                if error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<std::str::Utf8Error>()) =>
+            {
+                // Unreadable text is an unsupported legacy format. Preserve
+                // the tolerant skip without hiding actual reader failures.
+                return Ok(Vec::new());
+            }
             Err(e) => return Err(e.into()),
         };
 

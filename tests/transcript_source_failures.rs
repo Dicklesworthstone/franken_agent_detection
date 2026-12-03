@@ -390,3 +390,38 @@ fn copilot_legacy_array_stops_delivery_when_its_source_changes() {
     assert!(format!("{error:#}").contains("retry required"));
     assert!(error.to_string().contains("1 source(s)"));
 }
+
+#[test]
+fn malformed_utf8_legacy_copilot_json_is_a_format_skip() {
+    let fixture = Fixture::new("copilot_cli");
+    let invalid = fixture.context.scan_roots[0].path.join("broken.json");
+    fs::write(&invalid, b"{\"messages\":[\xff]}").unwrap();
+    let connector = CopilotCliConnector::new();
+    assert!(
+        connector
+            .discover_source_files(&fixture.context)
+            .unwrap()
+            .iter()
+            .any(|source| source.source_path == invalid)
+    );
+    let mut completed = Vec::new();
+    let mut delivered = Vec::new();
+    connector
+        .scan_with_source_boundaries(
+            &fixture.context,
+            &mut SourceScanHooks {
+                should_scan_source: None,
+                on_source_complete: Some(&mut |completion| {
+                    completed.push(completion.source.source_path.clone());
+                    Ok(())
+                }),
+            },
+            &mut |conversation| {
+                delivered.push(conversation.source_path);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(delivered, fixture.files);
+    assert_eq!(completed, delivered);
+}

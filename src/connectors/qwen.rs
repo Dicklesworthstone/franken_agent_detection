@@ -25,6 +25,7 @@ use walkdir::WalkDir;
 
 use super::jsonl::JsonlLines;
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
+use super::source_read::{SourceFailures, SourceSnapshot};
 use super::utils::{
     dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, read_capped,
     unwrap_skill_invocations,
@@ -338,6 +339,7 @@ impl Connector for QwenConnector {
     ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
+        let mut failures = SourceFailures::default();
         for source_root in Self::source_roots(ctx) {
             let root = source_root.root;
             if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
@@ -355,12 +357,47 @@ impl Connector for QwenConnector {
                 if !qwen_source_modified_since(&session_path, ctx.since_ts) {
                     continue;
                 }
+                let discovered = DiscoveredSourceFile::new(
+                    "qwen",
+                    &root,
+                    session_path.clone(),
+                    DiscoveredSourceRole::PrimarySessionLog,
+                    true,
+                )
+                .with_fs_metadata();
+                let snapshot = SourceSnapshot::capture(&discovered);
                 ctx.tick();
+                let snapshot = match snapshot.and_then(|snapshot| {
+                    snapshot.check(&session_path)?;
+                    Ok(snapshot)
+                }) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        failures.record(&session_path, error);
+                        continue;
+                    }
+                };
 
-                match parse_qwen_session(&session_path) {
+                // Preserve the original reader error when the source also
+                // disappears before its final filesystem check.
+                let parsed = match parse_qwen_session(&session_path) {
+                    Err(error) if error.downcast_ref::<std::io::Error>().is_some() => {
+                        failures.record(&session_path, error);
+                        continue;
+                    }
+                    parsed => parsed,
+                };
+                if let Err(error) = snapshot.check(&session_path) {
+                    failures.record(&session_path, error);
+                    continue;
+                }
+                match parsed {
                     Ok(Some(mut conv)) => {
                         root.apply_workspace_rewrite(&mut conv);
                         on_conversation(conv)?;
+                        if let Err(error) = snapshot.check(&session_path) {
+                            failures.record(&session_path, error);
+                        }
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -374,7 +411,7 @@ impl Connector for QwenConnector {
             }
         }
 
-        Ok(())
+        failures.finish("qwen")
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
@@ -1008,6 +1045,16 @@ fn parse_qwen_session(path: &Path) -> Result<Option<NormalizedConversation>> {
                 path = %path.display(),
                 "qwen: session exceeds the scan size cap; skipping"
             );
+            return Ok(None);
+        }
+        Err(error)
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<std::str::Utf8Error>()) =>
+        {
+            // The bounded read completed, but its bytes are not valid text.
+            // Keep this format skip distinct from a reader's InvalidData I/O.
+            tracing::debug!(path = %path.display(), %error, "qwen: skipping invalid UTF-8 session");
             return Ok(None);
         }
         Err(e) => {

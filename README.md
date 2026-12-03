@@ -536,6 +536,14 @@ an earlier transcript-only receipt; the boundary API uses the streaming
 fallback. Overlapping and aliased roots preserve the selected source's origin
 and workspace mapping.
 
+Gemini, Qwen and Kiro report selected transcript read failures after delivering
+healthy sessions, preserving the first underlying I/O error and failure count.
+Sources changed or replaced during a scan require a retry; collecting scans
+cannot return a successful partial result. Callback cancellation takes effect
+immediately. Gemini withholds completion for changed sources, while Qwen and
+Kiro retain their conservative streaming boundary fallback. Malformed records
+and invalid UTF-8 content keep their established tolerant parsing behavior.
+
 Gemini CLI JSONL sessions are replayed into their final message history.
 Repeated native message IDs replace earlier versions in place; `$patch`
 updates content and tool results, removes messages, or reorders surviving

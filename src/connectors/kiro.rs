@@ -46,6 +46,7 @@ use walkdir::WalkDir;
 
 use super::jsonl::JsonlLines;
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
+use super::source_read::{SourceFailures, SourceSnapshot};
 use super::utils::{
     dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, read_capped,
     unwrap_skill_invocations,
@@ -245,24 +246,14 @@ impl KiroConnector {
     }
 
     /// Parse one Kiro CLI `<uuid>.jsonl` log (with its optional `<uuid>.json`
-    /// metadata sidecar) into a normalized conversation. `None` for
-    /// unreadable files or logs that yield no messages.
+    /// metadata sidecar) into a normalized conversation. Empty/unsupported
+    /// logs are skipped; underlying transcript read failures require a retry.
     fn parse_session_file(
         root: &ScanRoot,
         file: &Path,
         sidecar: Option<&Path>,
-    ) -> Option<NormalizedConversation> {
-        let handle = match fs::File::open(file) {
-            Ok(handle) => handle,
-            Err(error) => {
-                tracing::debug!(
-                    path = %file.display(),
-                    %error,
-                    "kiro: skipping unreadable session log"
-                );
-                return None;
-            }
-        };
+    ) -> Result<Option<NormalizedConversation>> {
+        let handle = fs::File::open(file)?;
         Self::parse_session_reader(root, file, BufReader::new(handle), sidecar)
     }
 
@@ -272,7 +263,7 @@ impl KiroConnector {
         file: &Path,
         reader: impl BufRead,
         sidecar: Option<&Path>,
-    ) -> Option<NormalizedConversation> {
+    ) -> Result<Option<NormalizedConversation>> {
         let source_path = file.to_path_buf();
 
         // Root-relative external id (fall back to the bare file stem/uuid).
@@ -343,17 +334,7 @@ impl KiroConnector {
         // rather than being clamped up to `created_at`/file mtime.
         let mut last_ts: Option<i64> = None;
         for line in JsonlLines::new(reader) {
-            let line = match line {
-                Ok(line) => line,
-                Err(error) => {
-                    tracing::debug!(
-                        path = %file.display(),
-                        %error,
-                        "kiro: discarding incomplete session after read error"
-                    );
-                    return None;
-                }
-            };
+            let line = line?;
             let line = line.trim();
             if line.is_empty() {
                 continue;
@@ -429,7 +410,7 @@ impl KiroConnector {
         }
 
         if messages.is_empty() {
-            return None;
+            return Ok(None);
         }
 
         let title = json_title
@@ -455,7 +436,7 @@ impl KiroConnector {
             "updated_at": updated_at_str,
         });
 
-        Some(NormalizedConversation {
+        Ok(Some(NormalizedConversation {
             agent_slug: "kiro".to_string(),
             external_id,
             title,
@@ -465,7 +446,7 @@ impl KiroConnector {
             ended_at,
             metadata,
             messages,
-        })
+        }))
     }
 }
 
@@ -513,6 +494,7 @@ impl Connector for KiroConnector {
         let roots = Self::source_roots(ctx);
         let metadata_events = Self::metadata_events(&roots, &excluded_paths);
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
+        let mut failures = SourceFailures::default();
         for root in roots {
             if path_is_excluded(&root.path, &excluded_paths) {
                 continue;
@@ -535,16 +517,47 @@ impl Connector for KiroConnector {
                 ) {
                     continue;
                 }
+                let discovered = DiscoveredSourceFile::new(
+                    "kiro",
+                    &root,
+                    file.clone(),
+                    DiscoveredSourceRole::PrimarySessionLog,
+                    true,
+                )
+                .with_fs_metadata();
+                let snapshot = SourceSnapshot::capture(&discovered);
                 ctx.tick();
-                if let Some(mut conversation) =
-                    Self::parse_session_file(&root, &file, sidecar.as_deref())
-                {
+                let snapshot = match snapshot.and_then(|snapshot| {
+                    snapshot.check(&file)?;
+                    Ok(snapshot)
+                }) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        failures.record(&file, error);
+                        continue;
+                    }
+                };
+                let parsed = match Self::parse_session_file(&root, &file, sidecar.as_deref()) {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        failures.record(&file, error);
+                        continue;
+                    }
+                };
+                if let Err(error) = snapshot.check(&file) {
+                    failures.record(&file, error);
+                    continue;
+                }
+                if let Some(mut conversation) = parsed {
                     root.apply_workspace_rewrite(&mut conversation);
                     on_conversation(conversation)?;
+                    if let Err(error) = snapshot.check(&file) {
+                        failures.record(&file, error);
+                    }
                 }
             }
         }
-        Ok(())
+        failures.finish("kiro")
     }
 
     fn supports_source_boundaries(&self) -> bool {
@@ -1151,6 +1164,7 @@ mod tests {
             "{\"version\":\"v1\",\"kind\":\"AssistantMessage\",\"data\":{\"content\":\"partial",
         );
         let healthy = KiroConnector::parse_session_reader(&root, &file, Cursor::new(prefix), None)
+            .unwrap()
             .expect("a clean EOF retains the complete record and ignores malformed JSON");
         assert_eq!(healthy.messages[0].content, "complete prefix");
         for kind in [
@@ -1159,7 +1173,7 @@ mod tests {
             io::ErrorKind::Interrupted,
         ] {
             let attempts = Rc::new(Cell::new(0));
-            let conversation = KiroConnector::parse_session_reader(
+            let error = KiroConnector::parse_session_reader(
                 &root,
                 &file,
                 FailingReader {
@@ -1168,11 +1182,10 @@ mod tests {
                     attempts: Rc::clone(&attempts),
                 },
                 None,
-            );
-            assert!(
-                conversation.is_none(),
-                "{kind:?} must discard accumulated messages"
-            );
+            )
+            .unwrap_err();
+            assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), kind);
+            assert_eq!(error.to_string(), "injected transcript read failure");
             assert_eq!(attempts.get(), 1, "the failed read must not be retried");
         }
     }
@@ -1198,7 +1211,7 @@ mod tests {
         }));
         let mut emitted = Vec::new();
         let mut completed = Vec::new();
-        KiroConnector::new()
+        let error = KiroConnector::new()
             .scan_with_source_boundaries(
                 &ctx,
                 &mut SourceScanHooks {
@@ -1215,7 +1228,8 @@ mod tests {
                     Ok(())
                 },
             )
-            .unwrap();
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("retry required"));
         assert_eq!(emitted, std::slice::from_ref(&healthy));
         assert!(completed.is_empty());
         assert_eq!(fs::read_to_string(saved).unwrap(), bytes);

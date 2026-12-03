@@ -1864,7 +1864,7 @@ mod tests {
     #[test]
     #[cfg(feature = "pi-sqlite")]
     fn native_sqlite_failures_preserve_healthy_streaming_and_skip_foreign_databases() {
-        use super::super::sqlite_sync::{Connection, ConnectionExt};
+        use super::super::sqlite_sync::Connection;
         use super::super::{ScanContext, ScanRoot, SourceScanHooks};
 
         let directory = tempfile::tempdir().unwrap();
