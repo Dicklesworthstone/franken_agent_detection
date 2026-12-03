@@ -83,6 +83,7 @@ use super::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks,
 };
+use super::source_read::{SourceFailures, SourceSnapshot};
 use super::utils::{
     dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded,
     unwrap_skill_invocations,
@@ -804,6 +805,7 @@ fn scan_muse_with_hooks(
     let excluded_paths = excluded_scan_paths_from_env()?;
     let roots = MuseConnector::source_roots(ctx);
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut failures = SourceFailures::default();
 
     for root in roots {
         if !root.path.exists() {
@@ -828,29 +830,41 @@ fn scan_muse_with_hooks(
                 true,
             )
             .with_fs_metadata();
+            let snapshot = SourceSnapshot::capture(&discovered);
             if !hooks.should_scan(&discovered) {
                 continue;
             }
             ctx.tick();
+            let snapshot = match snapshot.and_then(|snapshot| {
+                snapshot.check(&session_file)?;
+                Ok(snapshot)
+            }) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    failures.record(&session_file, error);
+                    continue;
+                }
+            };
             let conversation =
                 match parse_session_with_parent(&session_file, root.mirrored_file_parent_name()) {
                     Ok(conversation) => conversation,
                     Err(error) => {
-                        tracing::warn!(
-                            transcript = %session_file.display(),
-                            error = %format_args!("{error:#}"),
-                            "muse: skipping failed transcript"
-                        );
+                        failures.record(&session_file, error);
                         continue;
                     }
                 };
+            if let Err(error) = snapshot.check(&session_file) {
+                failures.record(&session_file, error);
+                continue;
+            }
             if let Some(mut conversation) = conversation {
                 root.apply_workspace_rewrite(&mut conversation);
                 on_conversation(conversation).with_context(|| {
                     format!("emit muse conversation {}", session_file.display())
                 })?;
-                // Withheld when the file changed while being parsed.
-                if !discovered.fs_metadata_changed() {
+                if let Err(error) = snapshot.check(&session_file) {
+                    failures.record(&session_file, error);
+                } else {
                     hooks.complete(&SourceCompletion {
                         source: discovered,
                         required_sidecars: Vec::new(),
@@ -861,7 +875,7 @@ fn scan_muse_with_hooks(
         }
     }
 
-    Ok(())
+    failures.finish(AGENT_SLUG)
 }
 
 fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
@@ -1214,12 +1228,18 @@ mod tests {
             on_source_complete: Some(&mut on_complete),
         };
 
-        MuseConnector::new()
+        let scan_error = MuseConnector::new()
             .scan_with_source_boundaries(&ctx_for(temp.path()), &mut hooks, &mut |conversation| {
                 conversations.push(conversation);
                 Ok(())
             })
-            .expect("healthy sources remain reachable after one source fails");
+            .expect_err("the selected missing source must remain retryable");
+
+        assert_eq!(
+            scan_error.downcast_ref::<io::Error>().unwrap().kind(),
+            ErrorKind::NotFound
+        );
+        assert!(scan_error.to_string().contains("1 source(s)"));
 
         assert_eq!(visited, [failed.clone(), healthy.clone()]);
         assert_eq!(conversations.len(), 1);

@@ -93,6 +93,13 @@ collecting API returns an error instead of a partial vector. Changes during
 reading require a retry; changes during delivery suppress completion receipts.
 Conversation and completion callback errors stop the scan immediately.
 
+Copilot CLI, Prime Agent and Muse apply the same retry contract to their
+selected transcript files. Replaced files are detected even when size and
+modification time are preserved on Unix. A Copilot CLI legacy file can contain
+several conversations; if it changes during delivery, the connector stops
+emitting that file, withholds its completion receipt, and continues healthy
+sibling files before reporting the failure.
+
 Pi and OMP also ingest individually copied JSONL sessions and subagent files
 inside remote mirror containers. Selected OMP profile directories retain their
 profile names in both native and XDG layouts, including legacy direct histories.

@@ -848,6 +848,7 @@ fn emit_entry(
 ///
 /// System messages (prompt sections and tool declarations) and compaction
 /// system checkpoints are never indexed as conversation text.
+#[must_use]
 pub fn parse_session_file(
     path: &Path,
     sessions_dir: &Path,
@@ -885,17 +886,14 @@ pub(crate) fn try_parse_session_file(
     // Session transcripts are append-only logs that grow without bound;
     // enforce the project's 100MB scan cap (chatgpt policy) instead of
     // reading an arbitrarily large file into memory.
-    let reader = match open_capped_reader(&source_path)
+    let Some(reader) = open_capped_reader(&source_path)
         .with_context(|| format!("open {agent_slug} session {}", source_path.display()))?
-    {
-        Some(reader) => reader,
-        None => {
-            tracing::debug!(
-                path = %source_path.display(),
-                "{agent_slug}: skipping session over the scan size cap"
-            );
-            return Ok(None);
-        }
+    else {
+        tracing::debug!(
+            path = %source_path.display(),
+            "{agent_slug}: skipping session over the scan size cap"
+        );
+        return Ok(None);
     };
 
     try_parse_session_file_reader(reader, source_path, external_id, agent_slug)
@@ -1339,6 +1337,7 @@ fn read_sqlite_records(path: &Path) -> Result<Option<Vec<String>>> {
 /// Archive semantics match [`parse_session_file`]. The external id is the
 /// sessions-relative path (`….sqlite`), and `metadata.storage = "sqlite"`.
 #[cfg(feature = "pi-sqlite")]
+#[must_use]
 pub fn parse_sqlite_session(
     path: &Path,
     sessions_dir: &Path,
@@ -1746,6 +1745,7 @@ fn parse_sqlite_source(
 }
 
 #[cfg(not(feature = "pi-sqlite"))]
+#[allow(clippy::unnecessary_wraps)] // Keep the enabled/disabled parser seam identical.
 const fn parse_sqlite_source(
     _path: &Path,
     _sessions_dir: &Path,

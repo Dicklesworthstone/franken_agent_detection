@@ -31,6 +31,7 @@ use super::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks,
 };
+use super::source_read::{SourceFailures, SourceSnapshot};
 use super::utils::{
     MAX_SCAN_FILE_BYTES, excluded_scan_paths_from_env, path_is_excluded, read_capped,
 };
@@ -1130,29 +1131,51 @@ impl Connector for CopilotCliConnector {
     ) -> Result<()> {
         let sources = Self::discover_sources(ctx)?;
         let roots = Self::source_roots(ctx);
+        let mut failures = SourceFailures::default();
         for source in sources {
+            let snapshot = SourceSnapshot::capture(&source);
             if !hooks.should_scan(&source) {
                 continue;
             }
             ctx.tick();
+            let snapshot = match snapshot.and_then(|snapshot| {
+                snapshot.check(&source.source_path)?;
+                Ok(snapshot)
+            }) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    failures.record(&source.source_path, error);
+                    continue;
+                }
+            };
             let mirror_parent = roots
                 .iter()
                 .find(|root| root.path == source.scan_root)
                 .and_then(ScanRoot::mirrored_file_parent_name);
             match self.parse_event_log(&source.source_path, mirror_parent) {
                 Ok(convs) => {
+                    if let Err(error) = snapshot.check(&source.source_path) {
+                        failures.record(&source.source_path, error);
+                        continue;
+                    }
                     tracing::debug!(
                         file = %source.source_path.display(),
                         conversations = convs.len(),
                         "copilot_cli: parsed event file"
                     );
                     let mut conversations_emitted = 0usize;
+                    let mut changed = false;
                     for mut conv in convs {
                         ctx.apply_workspace_rewrite_for_path(&source.source_path, &mut conv);
                         on_conversation(conv)?;
                         conversations_emitted += 1;
+                        if let Err(error) = snapshot.check(&source.source_path) {
+                            failures.record(&source.source_path, error);
+                            changed = true;
+                            break;
+                        }
                     }
-                    if conversations_emitted > 0 && !source.fs_metadata_changed() {
+                    if conversations_emitted > 0 && !changed {
                         hooks.complete(&SourceCompletion {
                             source,
                             required_sidecars: Vec::new(),
@@ -1160,16 +1183,12 @@ impl Connector for CopilotCliConnector {
                         })?;
                     }
                 }
-                Err(e) => {
-                    tracing::debug!(
-                        file = %source.source_path.display(),
-                        error = %e,
-                        "copilot_cli: skipping unparseable file"
-                    );
+                Err(error) => {
+                    failures.record(&source.source_path, error);
                 }
             }
         }
-        Ok(())
+        failures.finish("copilot_cli")
     }
 
     fn scan(&self, ctx: &ScanContext) -> Result<Vec<NormalizedConversation>> {

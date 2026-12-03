@@ -36,6 +36,7 @@ use super::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks,
 };
+use super::source_read::{SourceFailures, SourceSnapshot};
 use super::utils::{
     dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, unwrap_skill_invocations,
 };
@@ -1047,6 +1048,7 @@ impl Connector for PrimeAgentConnector {
     ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
+        let mut failures = SourceFailures::default();
         for root in Self::source_roots(ctx) {
             if path_is_excluded(&root.path, &excluded_paths) {
                 continue;
@@ -1069,15 +1071,32 @@ impl Connector for PrimeAgentConnector {
                     true,
                 )
                 .with_fs_metadata();
+                let snapshot = SourceSnapshot::capture(&discovered);
                 if !hooks.should_scan(&discovered) {
                     continue;
                 }
                 ctx.tick();
+                let snapshot = match snapshot.and_then(|snapshot| {
+                    snapshot.check(&file)?;
+                    Ok(snapshot)
+                }) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        failures.record(&file, error);
+                        continue;
+                    }
+                };
                 match parse_session_file(&file) {
                     Ok(Some(mut conversation)) => {
+                        if let Err(error) = snapshot.check(&file) {
+                            failures.record(&file, error);
+                            continue;
+                        }
                         root.apply_workspace_rewrite(&mut conversation);
                         on_conversation(conversation)?;
-                        if !discovered.fs_metadata_changed() {
+                        if let Err(error) = snapshot.check(&file) {
+                            failures.record(&file, error);
+                        } else {
                             hooks.complete(&SourceCompletion {
                                 source: discovered,
                                 required_sidecars: Vec::new(),
@@ -1085,19 +1104,18 @@ impl Connector for PrimeAgentConnector {
                             })?;
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if let Err(error) = snapshot.check(&file) {
+                            failures.record(&file, error);
+                        }
+                    }
                     Err(error) => {
-                        tracing::debug!(
-                            connector = "prime_agent",
-                            path = %file.display(),
-                            error = %format_args!("{error:#}"),
-                            "prime_agent: skipping unreadable session file"
-                        );
+                        failures.record(&file, error);
                     }
                 }
             }
         }
-        Ok(())
+        failures.finish("prime_agent")
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
