@@ -21,6 +21,9 @@ use super::{
 };
 use crate::types::{DetectionResult, NormalizedConversation, NormalizedMessage};
 
+mod mirror;
+use mirror::SessionRoot;
+
 #[cfg(test)]
 mod read_failures;
 
@@ -173,14 +176,6 @@ impl ClaudeCodeConnector {
         })
     }
 
-    fn discovered_source_role(path: &Path) -> DiscoveredSourceRole {
-        if Self::path_is_desktop_sidecar(path) {
-            DiscoveredSourceRole::MetadataSidecar
-        } else {
-            DiscoveredSourceRole::PrimarySessionLog
-        }
-    }
-
     fn non_empty_json_string(value: &Value, key: &str) -> Option<String> {
         value
             .get(key)
@@ -252,10 +247,10 @@ impl ClaudeCodeConnector {
         })
     }
 
-    fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
+    fn source_roots(ctx: &ScanContext) -> Vec<SessionRoot> {
         let looks_like_root = |path: &PathBuf| path.join("projects").exists();
 
-        let mut roots: Vec<ScanRoot> = if ctx.use_default_detection() {
+        let roots: Vec<ScanRoot> = if ctx.use_default_detection() {
             if looks_like_root(&ctx.data_dir) {
                 vec![ScanRoot::local(ctx.data_dir.clone())]
             } else {
@@ -265,18 +260,17 @@ impl ClaudeCodeConnector {
                     .collect()
             }
         } else {
-            ctx.scan_roots
-                .iter()
-                .map(|scan_root| {
-                    scan_root
-                        .mirrored_store(&[".claude", "projects"])
-                        .map_or_else(|| scan_root.clone(), |path| scan_root.with_path(path))
-                })
-                .collect()
+            ctx.scan_roots.clone()
         };
 
-        roots.sort_by(|a, b| a.path.cmp(&b.path));
-        roots.dedup_by(|a, b| a.path == b.path);
+        let mut roots: Vec<_> = roots
+            .into_iter()
+            .flat_map(|root| {
+                mirror::selected(&root).unwrap_or_else(|| vec![SessionRoot::native(root)])
+            })
+            .collect();
+        roots.sort_by(|a, b| a.root.path.cmp(&b.root.path));
+        roots.dedup_by(|a, b| a.root.path == b.root.path);
         roots
     }
 
@@ -292,7 +286,9 @@ impl ClaudeCodeConnector {
         excluded_paths: &[PathBuf],
     ) -> Vec<DiscoveredSourceFile> {
         let mut out = Vec::new();
-        for root in Self::source_roots(ctx) {
+        let mut seen_files = HashSet::new();
+        for selection in Self::source_roots(ctx) {
+            let root = &selection.root;
             let scan_target = root.path.clone();
             if !scan_target.exists() {
                 continue;
@@ -313,12 +309,19 @@ impl ClaudeCodeConnector {
                 if !file_modified_since(&path, ctx.since_ts) {
                     continue;
                 }
+                if !seen_files.insert(dedupe_path_key(&path)) {
+                    continue;
+                }
                 out.push(
                     DiscoveredSourceFile::new(
                         "claude_code",
-                        &root,
+                        root,
                         path.clone(),
-                        Self::discovered_source_role(&path),
+                        if selection.is_desktop_sidecar(&path) {
+                            DiscoveredSourceRole::MetadataSidecar
+                        } else {
+                            DiscoveredSourceRole::PrimarySessionLog
+                        },
                         true,
                     )
                     .with_fs_metadata(),
@@ -603,7 +606,7 @@ fn scan_claude_with_readers<R: BufRead>(
     open_jsonl: &mut impl FnMut(&Path) -> io::Result<R>,
     read_json: &mut impl FnMut(&Path) -> io::Result<String>,
 ) -> Result<()> {
-    let roots: Vec<ScanRoot> = ClaudeCodeConnector::source_roots(ctx);
+    let roots = ClaudeCodeConnector::source_roots(ctx);
     // Overlapping explicit roots (or a symlinked CLAUDE_CONFIG_DIR aliasing
     // another root) reach the same transcript twice; dedupe on the
     // lossless path key across ALL roots, first occurrence wins.
@@ -612,15 +615,10 @@ fn scan_claude_with_readers<R: BufRead>(
     let mut file_count = 0;
     let mut read_failures = SourceReadFailures::default();
 
-    for root in roots {
+    for selection in roots {
+        let root = &selection.root;
         let explicit_file_root = root.path.is_file();
         let scan_target = root.path.clone();
-        let external_id_root = if explicit_file_root {
-            ClaudeCodeConnector::projects_root_for_explicit_file(&root.path)
-                .or_else(|| root.path.parent().map(Path::to_path_buf))
-        } else {
-            Some(scan_target.clone())
-        };
 
         if !scan_target.exists() {
             continue;
@@ -652,9 +650,13 @@ fn scan_claude_with_readers<R: BufRead>(
             // BEFORE the file is opened (FAD#22).
             let discovered = DiscoveredSourceFile::new(
                 "claude_code",
-                &root,
+                root,
                 path.clone(),
-                ClaudeCodeConnector::discovered_source_role(&path),
+                if selection.is_desktop_sidecar(&path) {
+                    DiscoveredSourceRole::MetadataSidecar
+                } else {
+                    DiscoveredSourceRole::PrimarySessionLog
+                },
                 true,
             )
             .with_fs_metadata();
@@ -696,12 +698,13 @@ fn scan_claude_with_readers<R: BufRead>(
             // `<session>/subagents/agent-*.jsonl` and are separate
             // conversations; surface the relationship instead of leaving the
             // parent link implicit in the path.
-            let is_subagent_transcript = path
+            let logical_path = selection.logical_path(&path);
+            let is_subagent_transcript = logical_path
                 .components()
                 .any(|c| c.as_os_str().to_str() == Some("subagents"));
             let mut parent_session_id: Option<String> = None;
             if is_subagent_transcript {
-                let components: Vec<_> = path.components().collect();
+                let components: Vec<_> = logical_path.components().collect();
                 if let Some(pos) = components
                     .iter()
                     .position(|c| c.as_os_str().to_str() == Some("subagents"))
@@ -992,7 +995,7 @@ fn scan_claude_with_readers<R: BufRead>(
                     }
                 }
                 if messages.is_empty()
-                    && ClaudeCodeConnector::path_is_desktop_sidecar(&path)
+                    && selection.is_desktop_sidecar(&path)
                     && let Some(message) =
                         ClaudeCodeConnector::desktop_sidecar_metadata_message(&val)
                 {
@@ -1037,16 +1040,7 @@ fn scan_claude_with_readers<R: BufRead>(
                 external_id: if source_kind == "claude_code_desktop_sidecar" {
                     cli_session_id.clone().or_else(|| session_id.clone())
                 } else {
-                    external_id_root
-                        .as_deref()
-                        .and_then(|base| path.strip_prefix(base).ok())
-                        .and_then(|rel| rel.to_str())
-                        .map(std::string::ToString::to_string)
-                        .or_else(|| {
-                            path.file_name()
-                                .and_then(|s| s.to_str())
-                                .map(std::string::ToString::to_string)
-                        })
+                    selection.external_id(&path)
                 },
                 title,
                 workspace,

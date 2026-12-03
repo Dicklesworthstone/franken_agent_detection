@@ -608,6 +608,15 @@ The collecting `scan()` API remains all-or-error, so its caller receives no
 partial vector. Conversation-callback and completion-callback errors stop
 traversal immediately, including when a source error was already deferred.
 
+Claude Code remote mirrors accept exact transcripts and selected project,
+session, and subagent directories, alongside CLI, XDG, Desktop and whole-home
+copies. Original projects-relative identities and subagent parent links survive
+transport renaming, and Desktop metadata-only sessions retain their source
+roles. A qualified missing, malformed, foreign or symlinked selection stays
+empty; it cannot scan unrelated histories in its transport container.
+Overlapping selections share one discovered source and conversation while
+retaining the owning source's provenance and workspace mappings.
+
 Factory accepts exact session JSONL files and neighboring `*.settings.json`
 watch events, including settings deletion. Explicit roots stay scoped, and
 overlapping sources retain the more specific owner's provenance and workspace

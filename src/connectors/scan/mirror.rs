@@ -157,6 +157,14 @@ fn supports_home_mirror(store: &[&str]) -> bool {
         || matches!(
             store,
             [".codex", "sessions" | "archived_sessions"]
+                | [".claude", "projects"]
+                | [".config", "claude-code", "projects"]
+                | [
+                    "Library",
+                    "Application Support",
+                    "Claude",
+                    "claude-code-sessions" | "local-agent-mode-sessions",
+                ]
                 | [".dsh", "sessions"]
                 | [".continue", "sessions"]
                 | [".clawdbot", "sessions"]
