@@ -1,5 +1,7 @@
 //! Craft Agents workspace histories (craft-ai-agents/craft-agents-oss,
 //! packages/shared/src/sessions/{types,jsonl}.ts and packages/core/src/types/message.ts).
+mod mirror;
+
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::BufReader;
@@ -256,7 +258,11 @@ pub(crate) fn detect_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-type Source = (ScanRoot, DiscoveredSourceFile);
+struct Source {
+    root: ScanRoot,
+    file: DiscoveredSourceFile,
+    remote_session_dir: Option<String>,
+}
 
 fn sources(ctx: &ScanContext) -> Result<Vec<Source>> {
     let excluded = excluded_scan_paths_from_env()?;
@@ -271,11 +277,19 @@ fn sources(ctx: &ScanContext) -> Result<Vec<Source>> {
     let mut sources = Vec::new();
     let mut seen = HashSet::new();
     for root in roots {
-        // A remote config may name absolute workspaces on a different machine.
-        if root.origin.is_remote() {
-            continue;
-        }
-        let mut files = candidates(&root.path, &excluded);
+        let remote = if root.origin.is_remote() {
+            let Some(selection) = mirror::Selection::resolve(&root, &excluded) else {
+                continue;
+            };
+            Some(selection)
+        } else {
+            None
+        };
+        let selected_root = remote.as_ref().map_or(&root, |selection| &selection.root);
+        let mut files = remote.as_ref().map_or_else(
+            || candidates(&root.path, &excluded),
+            |selection| selection.files(&excluded),
+        );
         files.sort();
         for path in files {
             if path_is_excluded(&path, &excluded)
@@ -287,15 +301,22 @@ fn sources(ctx: &ScanContext) -> Result<Vec<Source>> {
             if !seen.insert(fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
                 continue;
             }
-            let source = DiscoveredSourceFile::new(
+            let remote_session_dir = remote
+                .as_ref()
+                .and_then(|selection| selection.session_directory(&path));
+            let file = DiscoveredSourceFile::new(
                 SLUG,
-                &root,
+                selected_root,
                 path,
                 DiscoveredSourceRole::PrimarySessionLog,
                 true,
             )
             .with_fs_metadata();
-            sources.push((root.clone(), source));
+            sources.push(Source {
+                root: selected_root.clone(),
+                file,
+                remote_session_dir,
+            });
         }
     }
     Ok(sources)
@@ -376,15 +397,23 @@ fn read_conversation(
     root: &ScanRoot,
     path: &Path,
     skip_subagents: bool,
+    remote_session_dir: Option<&str>,
 ) -> Result<Option<NormalizedConversation>> {
     let (header, lines) = open_session(path)?;
     if header.hidden == Some(true) || (skip_subagents && header.parent_session_id.is_some()) {
         return Ok(None);
     }
-    let session_dir = path
-        .parent()
-        .context("missing session directory")?
-        .to_string_lossy();
+    let session_dir = if root.origin.is_remote() {
+        remote_session_dir.map_or_else(
+            || mirror::recorded_session_directory(&header.workspace_root_path, &header.id),
+            str::to_owned,
+        )
+    } else {
+        path.parent()
+            .context("missing session directory")?
+            .to_string_lossy()
+            .into_owned()
+    };
     let mut messages = Vec::new();
     for line in lines {
         let line = line?;
@@ -410,12 +439,17 @@ fn read_conversation(
         external_id: Some(format!("{}:{}", header.workspace_root_path, header.id)),
         title,
         source_path: path.to_owned(),
-        workspace: Some(workspace_path(
-            header
+        workspace: Some({
+            let workspace = header
                 .working_directory
                 .as_deref()
-                .unwrap_or(&header.workspace_root_path),
-        )),
+                .unwrap_or(&header.workspace_root_path);
+            if root.origin.is_remote() {
+                PathBuf::from(workspace)
+            } else {
+                workspace_path(workspace)
+            }
+        }),
         started_at: Some(header.created_at),
         ended_at: Some(header.last_message_at.unwrap_or(header.last_used_at)),
         metadata: json!({"origin":root.origin, "session_id":header.id, "parent_session_id":header.parent_session_id,
@@ -423,6 +457,9 @@ fn read_conversation(
             "token_usage":header.token_usage}),
         messages,
     };
+    if root.origin.is_remote() {
+        conversation.metadata["cass"] = json!({"session_path_original": session_dir});
+    }
     root.apply_workspace_rewrite(&mut conversation);
     Ok(Some(conversation))
 }
@@ -457,7 +494,7 @@ impl Connector for CraftAgentConnector {
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let mut discovered = Vec::new();
         let mut failures = SourceFailures::default();
-        for (_, source) in sources(ctx)? {
+        for Source { file: source, .. } in sources(ctx)? {
             match open_session(&source.source_path) {
                 Ok(_) => discovered.push(source),
                 Err(error) if error.downcast_ref::<std::io::Error>().is_some() => {
@@ -485,7 +522,12 @@ impl Connector for CraftAgentConnector {
         let skip_subagents = std::env::var("CASS_SKIP_SUBAGENTS")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
         let mut failures = SourceFailures::default();
-        for (root, source) in sources(ctx)? {
+        for Source {
+            root,
+            file: source,
+            remote_session_dir,
+        } in sources(ctx)?
+        {
             let snapshot = SourceSnapshot::capture(&source);
             if !hooks.should_scan(&source) {
                 continue;
@@ -503,7 +545,12 @@ impl Connector for CraftAgentConnector {
                     continue;
                 }
             };
-            let item = match read_conversation(&root, &source.source_path, skip_subagents) {
+            let item = match read_conversation(
+                &root,
+                &source.source_path,
+                skip_subagents,
+                remote_session_dir.as_deref(),
+            ) {
                 Ok(item) => item,
                 Err(error) => {
                     if let Err(changed) = snapshot.check(&source.source_path) {

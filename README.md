@@ -901,6 +901,15 @@ drafts, auth requests and cloud-evicted macOS files are skipped.
 `CASS_SKIP_SUBAGENTS` also skips sessions with a parent. The config directory
 contains credentials and has no raw remote probe.
 
+Explicit remote copies can select one Craft workspace, its sessions directory,
+one session directory, or one `session.jsonl`. The selected source stays scoped:
+copied configuration and credential roots are rejected, and remote scans never
+follow workspace registrations. `metadata.cass.session_path_original` preserves
+the original session directory for portable `{{SESSION_PATH}}` placeholders;
+direct remote roots without transport mapping use the recorded workspace and
+session ID. Recorded `~` paths remain literal until an explicit workspace
+mapping is applied, and the source origin and platform stay attached.
+
 Pi-family transcripts keep every branch of a session (abandoned branches stay
 searchable), and each message records whether it is on the active branch and
 in the active model context, with summaries, injected context and shell runs
