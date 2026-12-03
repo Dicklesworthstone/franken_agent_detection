@@ -25,6 +25,7 @@
     clippy::unreadable_literal
 )]
 
+mod agent_transcripts;
 mod storage_roots;
 
 use std::collections::{HashMap, HashSet};
@@ -287,7 +288,9 @@ impl CursorConnector {
 
     fn database_sources(ctx: &ScanContext, excluded: &[PathBuf]) -> Vec<SqliteSource> {
         let roots = if ctx.use_default_detection() {
-            if Self::looks_like_base(&ctx.data_dir) {
+            if Self::looks_like_base(&ctx.data_dir)
+                || agent_transcripts::selected_scope(&ctx.data_dir)
+            {
                 vec![ScanRoot::local(ctx.data_dir.clone())]
             } else {
                 Self::app_support_dir()
@@ -1201,6 +1204,8 @@ impl CursorConnector {
 // (`composerData:*`) path above. It writes clean per-session JSONL transcripts:
 //
 //   ~/.cursor/projects/<url-encoded-project>/agent-transcripts/<sid>/<sid>.jsonl
+//   ~/.cursor/projects/<url-encoded-project>/agent-transcripts/<sid>.jsonl
+//   ~/.cursor/projects/<url-encoded-project>/agent-transcripts/<sid>/subagents/<child>.jsonl
 //
 // Each line is one message in (essentially) Anthropic's wire shape:
 //
@@ -1236,164 +1241,20 @@ impl CursorConnector {
         dirs::home_dir().map(|h| h.join(".cursor").join("projects"))
     }
 
-    /// Roots under which to look for Agent transcripts. Mirrors the Composer
-    /// root policy: a default-detection `data_dir` that itself looks like a
-    /// Cursor base scopes the whole scan to that base (so fixture/mirror
-    /// scans stay hermetic); otherwise default detection uses
-    /// `~/.cursor/projects`, with `CASS_CURSOR_PROJECTS_ROOT` still taking
-    /// precedence for CI. Marked remote roots resolve only their copied
-    /// `.cursor/projects` scope; other explicit roots retain structural discovery.
-    fn agent_scan_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
-        let mut roots: Vec<ScanRoot> = if ctx.use_default_detection() {
-            if Self::selected_database(&ctx.data_dir).is_some()
-                || (Self::looks_like_base(&ctx.data_dir)
-                    && env_path_nonempty("CASS_CURSOR_PROJECTS_ROOT").is_none())
-            {
-                vec![ScanRoot::local(ctx.data_dir.clone())]
-            } else {
-                Self::agent_projects_root()
-                    .into_iter()
-                    .map(ScanRoot::local)
-                    .collect()
-            }
-        } else {
-            ctx.scan_roots
-                .iter()
-                .filter_map(|root| {
-                    if root.origin.is_remote() && root.mirrored_source_path.is_some() {
-                        root.mirrored_store(&[".cursor", "projects"])
-                            .map(|projects| root.with_path(projects))
-                    } else {
-                        Some(root.clone())
-                    }
-                })
-                .collect()
-        };
-        roots.sort_by(|a, b| a.path.cmp(&b.path));
-        roots.dedup_by(|a, b| a.path == b.path);
-        roots
-    }
-
-    /// True only for a *primary* session transcript
-    /// `<...>/agent-transcripts/<sid>/<sid>.jsonl`. Subagent transcripts (under a
-    /// `subagents/` subtree, or any file whose stem differs from its parent dir
-    /// name) are excluded.
-    fn is_primary_agent_transcript(path: &Path) -> bool {
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            return false;
-        }
-        if path
-            .components()
-            .any(|c| c.as_os_str().to_str() == Some("subagents"))
-        {
-            return false;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            return false;
-        };
-        let Some(parent) = path.parent() else {
-            return false;
-        };
-        // `<sid>/<sid>.jsonl`: the file's stem equals its directory name.
-        if parent.file_name().and_then(|s| s.to_str()) != Some(stem) {
-            return false;
-        }
-        // Grandparent must be the `agent-transcripts` directory.
-        parent
-            .parent()
-            .and_then(|gp| gp.file_name())
-            .and_then(|s| s.to_str())
-            == Some(AGENT_TRANSCRIPTS_DIR)
-    }
-
-    /// Resolve every primary Agent transcript reachable from a scan target.
-    fn agent_transcript_files(scan_target: &Path) -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        for entry in WalkDir::new(scan_target)
-            .min_depth(1)
-            .max_depth(8)
-            .into_iter()
-            .flatten()
-        {
-            if entry.file_type().is_file() && Self::is_primary_agent_transcript(entry.path()) {
-                out.push(entry.path().to_path_buf());
-            }
-        }
-        out.sort();
-        out.dedup();
-        out
-    }
-
-    /// The `(root, transcript)` pairs that BOTH `scan()` and
-    /// `discover_source_files()` consume, so discovery always covers every
-    /// scanned source (the connector conformance contract).
-    fn agent_transcript_sources(
-        ctx: &ScanContext,
-        excluded_paths: &[PathBuf],
-    ) -> Vec<(ScanRoot, PathBuf)> {
-        let mut out = Vec::new();
-        let mut seen: HashSet<PathBuf> = HashSet::new();
-        for root in Self::agent_scan_roots(ctx) {
-            if !root.path.exists() || path_is_excluded(&root.path, excluded_paths) {
-                continue;
-            }
-            for transcript in Self::agent_transcript_files(&root.path) {
-                if path_is_excluded(&transcript, excluded_paths) {
-                    continue;
-                }
-                let workspace_metadata_changed = Self::agent_workspace_metadata_path(&transcript)
-                    .is_some_and(|path| {
-                        path.is_file()
-                            && !path_is_excluded(&path, excluded_paths)
-                            && file_modified_since(&path, ctx.since_ts)
-                    });
-                if !file_modified_since(&transcript, ctx.since_ts) && !workspace_metadata_changed {
-                    continue;
-                }
-                if !seen.insert(dedupe_path_key(&transcript)) {
-                    continue;
-                }
-                out.push((root.clone(), transcript));
-            }
-        }
-        out
-    }
-
-    /// The encoded `<project>` directory name for a transcript path.
-    fn agent_project_dir_name(transcript: &Path) -> Option<String> {
-        // <project>/agent-transcripts/<sid>/<sid>.jsonl
-        transcript
-            .parent()? // <sid>/
-            .parent()? // agent-transcripts/
-            .parent()? // <project>/
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(String::from)
-    }
-
+    #[cfg(test)]
     fn agent_workspace_metadata_path(transcript: &Path) -> Option<PathBuf> {
-        Some(
-            transcript
-                .parent()?
-                .parent()?
-                .parent()?
-                .join(".workspace-trusted"),
-        )
+        agent_transcripts::workspace_metadata_path(transcript)
     }
 
     /// Project slugs lose the distinction between separators and literal
     /// hyphens. Only the explicit workspacePath can establish attribution.
     /// Accept foreign absolute paths too: exported sources need not exist on
     /// the scanning host, and ScanRoot applies source mappings afterward.
-    fn agent_workspace_from_metadata(
-        transcript: &Path,
-        excluded_paths: &[PathBuf],
-    ) -> Option<PathBuf> {
-        let path = Self::agent_workspace_metadata_path(transcript)?;
-        if path_is_excluded(&path, excluded_paths) {
+    fn agent_workspace_from_metadata(path: &Path, excluded_paths: &[PathBuf]) -> Option<PathBuf> {
+        if path_is_excluded(path, excluded_paths) {
             return None;
         }
-        let text = read_capped(&path).ok()??;
+        let text = read_capped(path).ok()??;
         let metadata: Value = serde_json::from_str(&text).ok()?;
         let workspace = metadata.get("workspacePath")?.as_str()?;
         let bytes = workspace.as_bytes();
@@ -1538,10 +1399,10 @@ impl CursorConnector {
 
     /// Parse a single Agent transcript file into a normalized conversation.
     fn parse_agent_transcript(
-        transcript: &Path,
-        root: &ScanRoot,
+        source: &agent_transcripts::Source,
         excluded_paths: &[PathBuf],
     ) -> Option<NormalizedConversation> {
+        let transcript = &source.path;
         let records = Self::read_agent_transcript_records(transcript);
         if records.is_empty() {
             return None;
@@ -1586,12 +1447,14 @@ impl CursorConnector {
 
         reindex_messages(&mut messages);
 
-        let external_id = transcript
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(String::from);
-        let project = Self::agent_project_dir_name(transcript);
-        let explicit_workspace = Self::agent_workspace_from_metadata(transcript, excluded_paths);
+        let external_id = Some(source.parent_session_id.as_ref().map_or_else(
+            || source.native_session_id.clone(),
+            |parent| format!("{parent}/subagents/{}", source.native_session_id),
+        ));
+        let explicit_workspace = source
+            .workspace_metadata
+            .as_ref()
+            .and_then(|path| Self::agent_workspace_from_metadata(path, excluded_paths));
         let attribution = if explicit_workspace.is_some() {
             "workspace_trusted"
         } else {
@@ -1618,8 +1481,22 @@ impl CursorConnector {
             "cursor_workspace_attribution".to_string(),
             Value::String(attribution.to_string()),
         );
-        if let Some(p) = &project {
-            metadata.insert("cursor_project_dir".to_string(), Value::String(p.clone()));
+        if let Some(project) = &source.project {
+            metadata.insert(
+                "cursor_project_dir".to_string(),
+                Value::String(project.clone()),
+            );
+        }
+        if let Some(parent) = &source.parent_session_id {
+            metadata.insert(
+                "parent_session_id".to_string(),
+                Value::String(parent.clone()),
+            );
+            metadata.insert(
+                "native_session_id".to_string(),
+                Value::String(source.native_session_id.clone()),
+            );
+            metadata.insert("is_sidechain".to_string(), Value::Bool(true));
         }
 
         let mut conv = NormalizedConversation {
@@ -1633,7 +1510,7 @@ impl CursorConnector {
             metadata: Value::Object(metadata),
             messages,
         };
-        root.apply_workspace_rewrite(&mut conv);
+        source.root.apply_workspace_rewrite(&mut conv);
         Some(conv)
     }
 
@@ -1643,9 +1520,9 @@ impl CursorConnector {
         excluded_paths: &[PathBuf],
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
-        for (root, transcript) in Self::agent_transcript_sources(ctx, excluded_paths) {
+        for source in agent_transcripts::sources(ctx, excluded_paths) {
             ctx.tick();
-            if let Some(conv) = Self::parse_agent_transcript(&transcript, &root, excluded_paths) {
+            if let Some(conv) = Self::parse_agent_transcript(&source, excluded_paths) {
                 on_conversation(conv)?;
             }
         }
@@ -1659,8 +1536,8 @@ impl CursorConnector {
         out: &mut Vec<DiscoveredSourceFile>,
     ) {
         let mut seen_metadata = HashSet::new();
-        for (root, transcript) in Self::agent_transcript_sources(ctx, excluded_paths) {
-            if let Some(path) = Self::agent_workspace_metadata_path(&transcript)
+        for source in agent_transcripts::sources(ctx, excluded_paths) {
+            if let Some(path) = source.workspace_metadata
                 && path.is_file()
                 && !path_is_excluded(&path, excluded_paths)
                 && seen_metadata.insert(dedupe_path_key(&path))
@@ -1668,7 +1545,7 @@ impl CursorConnector {
                 out.push(
                     DiscoveredSourceFile::new(
                         CURSOR_AGENT_SLUG,
-                        &root,
+                        &source.root,
                         path,
                         DiscoveredSourceRole::MetadataSidecar,
                         true,
@@ -1679,8 +1556,8 @@ impl CursorConnector {
             out.push(
                 DiscoveredSourceFile::new(
                     CURSOR_AGENT_SLUG,
-                    &root,
-                    transcript,
+                    &source.root,
+                    source.path,
                     DiscoveredSourceRole::PrimarySessionLog,
                     true,
                 )
@@ -3378,11 +3255,11 @@ mod agent_transcript_tests {
     }
 
     #[test]
-    fn subagent_and_non_primary_transcripts_are_skipped() {
+    fn unsupported_nested_child_and_non_primary_sibling_are_skipped() {
         let tmp = TempDir::new().unwrap();
         // Primary (kept).
         write_transcript(tmp.path(), "proj", "main-sid", &[USER_LINE]);
-        // Subagent transcript under subagents/ (skipped).
+        // Unsupported extra session directory below subagents/ (skipped).
         let sub = tmp
             .path()
             .join("proj")

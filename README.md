@@ -379,6 +379,15 @@ whole source, and marked SQLite mirrors do not scan unrelated Agent transcripts.
 Composer IDs deduplicate within `origin.source_id`, so equal IDs from different
 hosts remain independent. SQLite conversation metadata includes its origin.
 
+Cursor Agent history also includes legacy flat JSONL files, current nested
+transcripts, and delegated histories under `<parent>/subagents/<child>.jsonl`.
+Child conversations use `<parent>/subagents/<child>` identities and retain the
+native child and parent IDs, so a divergent top-level copy or a same-named child
+under another parent stays independent. Exact files, selected subtrees, and
+copied remote histories keep their scope, origin, and workspace mappings.
+Project metadata changes and deletion watches refresh their owning transcripts;
+`CASS_SKIP_SUBAGENTS` excludes delegated histories before reading transcripts.
+
 OpenCode uses database/WAL freshness to replay complete native 1.x and 2.x
 histories, including corrections whose session timestamps remain old. One read
 transaction inventories native session IDs and streams one conversation before
