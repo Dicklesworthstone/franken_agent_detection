@@ -187,13 +187,19 @@ fn usage_only_and_reasoning_only_snapshots_survive_including_zero() {
     assert_eq!(conversation.messages.len(), 4);
     assert_eq!(conversation.title.as_deref(), Some("Keep this title"));
     for index in [0, 2, 3] {
-        assert!(conversation.messages[index].content.trim().is_empty());
         assert_eq!(conversation.messages[index].extra, rows[index]);
         assert_eq!(
             usage(&conversation.messages[index]).data_source,
             TokenDataSource::Api
         );
     }
+    for index in [0, 3] {
+        assert!(conversation.messages[index].content.trim().is_empty());
+    }
+    assert_eq!(
+        conversation.messages[2].content,
+        "[Thinking]\nPrivate reasoning"
+    );
     assert_eq!(usage(&conversation.messages[0]).total_tokens(), Some(0));
     assert_eq!(usage(&conversation.messages[3]).cache_read_tokens, Some(0));
     assert_eq!(api_total(&conversation), 5);

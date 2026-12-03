@@ -17,6 +17,8 @@ use super::{
 };
 use crate::types::{DetectionResult, NormalizedConversation, NormalizedMessage};
 
+mod native_content;
+
 pub struct AmpConnector;
 impl Default for AmpConnector {
     fn default() -> Self {
@@ -499,14 +501,13 @@ impl Connector for AmpConnector {
                         .and_then(|v| v.as_str())
                         .map(std::string::ToString::to_string)
                         .or_else(|| {
-                            messages.iter().find_map(|message| {
-                                message
-                                    .content
-                                    .lines()
-                                    .next()
-                                    .filter(|line| !line.trim().is_empty())
-                                    .map(std::string::ToString::to_string)
-                            })
+                            // Newly visible tool results and reasoning are not
+                            // authored titles. Preserve the ordinary-text/tool
+                            // title fallback used before those blocks were
+                            // projected into searchable message content.
+                            messages
+                                .iter()
+                                .find_map(|message| infer_message_title(&message.extra))
                         });
 
                     let workspace = infer_workspace(&val).or_else(|| {
@@ -627,7 +628,9 @@ fn extract_messages(val: &Value, _since_ts: Option<i64>) -> Option<Vec<Normalize
             .and_then(|v| v.as_str());
         let role = normalize_amp_role(raw_role);
 
-        // Handle content as either string or array of content blocks
+        // Keep one normalized message per saved native turn. In particular,
+        // Amp stores tool results inside user turns, sometimes alongside the
+        // next authored prompt; splitting them would duplicate raw metadata.
         let content = extract_content_value(m.get("content"))
             .or_else(|| extract_content_value(m.get("text")))
             .or_else(|| extract_content_value(m.get("body")))
@@ -703,16 +706,33 @@ fn normalize_amp_role(raw: Option<&str>) -> &'static str {
     }
 }
 
-/// Extract text content from a value that may be a string or an array of content blocks.
-/// Uses the shared `flatten_content` helper for consistent handling across all connectors.
+/// Extract readable content from native Amp blocks, including tool outcomes.
 fn extract_content_value(val: Option<&Value>) -> Option<String> {
     let val = val?;
-    let result = flatten_content(val);
+    let result = native_content::flatten(val);
     if result.is_empty() {
         None
     } else {
         Some(result)
     }
+}
+
+fn infer_message_title(message: &Value) -> Option<String> {
+    ["content", "text", "body"]
+        .into_iter()
+        .find_map(|key| {
+            message
+                .get(key)
+                .map(flatten_content)
+                .filter(|content| !content.is_empty())
+        })
+        .and_then(|content| {
+            content
+                .lines()
+                .next()
+                .filter(|line| !line.trim().is_empty())
+                .map(str::to_owned)
+        })
 }
 
 fn infer_workspace(val: &Value) -> Option<PathBuf> {
