@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::io::{BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::de::{SeqAccess, Visitor};
@@ -62,17 +62,10 @@ impl ContinueConnector {
 
     fn expand_root(root: &ScanRoot) -> Vec<ScanRoot> {
         if root.origin.is_remote() && root.mirrored_source_path.is_some() {
-            if fs::symlink_metadata(&root.path).is_ok_and(|metadata| metadata.is_file()) {
-                return vec![root.with_path(root.path.clone())];
-            }
-            return root
-                .mirrored_file_in_store(&[".continue", "sessions"])
-                .or_else(|| {
-                    root.mirrored_store(&[".continue", "sessions"])
-                        .map(|path| root.with_path(path))
-                })
-                .into_iter()
-                .collect();
+            return Self::expand_mirror(root).into_iter().collect();
+        }
+        if root.origin.is_remote() && !Self::unlinked_selection(&root.path, &root.path) {
+            return Vec::new();
         }
         if root.path.is_file() {
             return vec![root.clone()];
@@ -84,7 +77,9 @@ impl ContinueConnector {
             root.path.join(".continue/sessions"),
             root.path.join("sessions"),
         ] {
-            if candidate.is_dir() {
+            if candidate.is_dir()
+                && (!root.origin.is_remote() || Self::unlinked_selection(&root.path, &candidate))
+            {
                 expanded.push(root.with_path(candidate));
             }
         }
@@ -92,6 +87,93 @@ impl ContinueConnector {
             expanded.push(root.clone());
         }
         expanded
+    }
+
+    /// A transport's remote identity remains authoritative even when the host
+    /// delivers a native watch event for a file inside that copied store.
+    fn expand_mirror(root: &ScanRoot) -> Option<ScanRoot> {
+        let source = root.mirrored_source_path.as_deref()?;
+        let parts: Vec<_> = source
+            .split(['/', '\\'])
+            .filter(|part| !part.is_empty())
+            .collect();
+        if source.chars().any(char::is_control)
+            || parts.is_empty()
+            || parts.iter().enumerate().any(|(index, part)| {
+                matches!(*part, "." | "..")
+                    || (part.contains(':')
+                        && !(index == 0
+                            && part.len() == 2
+                            && part.as_bytes()[0].is_ascii_alphabetic()
+                            && part.ends_with(':')))
+            })
+        {
+            return None;
+        }
+        let suffix = root.mirrored_source_suffix(&[".continue", "sessions"]);
+        let selected_file = suffix
+            .as_ref()
+            .and_then(|suffix| suffix.last())
+            .copied()
+            .filter(|name| Path::new(name).extension().is_some_and(|ext| ext == "json"));
+        if selected_file.is_some() && source.ends_with(['/', '\\']) {
+            return None;
+        }
+        if fs::symlink_metadata(&root.path).is_ok_and(|metadata| metadata.is_file()) {
+            // A watcher may retain its parent store's identity. An exact file
+            // identity, however, must still name this file, never its sibling.
+            let suffix = suffix?;
+            if (!suffix.is_empty() && selected_file.is_none())
+                || selected_file
+                    .is_some_and(|name| root.path.file_name().is_none_or(|actual| actual != name))
+                || !root
+                    .path
+                    .parent()
+                    .is_some_and(|parent| Self::unlinked_selection(parent, &root.path))
+            {
+                return None;
+            }
+            return Some(root.with_path(root.path.clone()));
+        }
+        // The shared resolver accepts '/' as a contents-copy suffix. Remote
+        // Windows paths use the same policy without becoming local paths.
+        let resolver = root
+            .clone()
+            .with_mirrored_source_path(source.replace('\\', "/"));
+        if selected_file.is_some() {
+            return resolver.mirrored_file_in_store(&[".continue", "sessions"]);
+        }
+        resolver
+            .mirrored_store(&[".continue", "sessions"])
+            .map(|path| root.with_path(path))
+    }
+
+    /// Do not follow links introduced inside an explicitly selected copy.
+    fn unlinked_selection(boundary: &Path, path: &Path) -> bool {
+        if boundary
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+        {
+            return false;
+        }
+        let Ok(relative) = path.strip_prefix(boundary) else {
+            return false;
+        };
+        let mut current = boundary.to_path_buf();
+        if !fs::symlink_metadata(&current).is_ok_and(|metadata| !metadata.is_symlink()) {
+            return false;
+        }
+        for part in relative.components() {
+            match part {
+                Component::Normal(name) => current.push(name),
+                Component::CurDir => continue,
+                _ => return false,
+            }
+            if !fs::symlink_metadata(&current).is_ok_and(|metadata| !metadata.is_symlink()) {
+                return false;
+            }
+        }
+        true
     }
 
     fn sources(ctx: &ScanContext) -> Result<Vec<Source>> {
@@ -106,11 +188,41 @@ impl ContinueConnector {
         } else {
             ctx.scan_roots.clone()
         };
-        let mut roots: Vec<_> = roots.iter().flat_map(Self::expand_root).collect();
-        roots.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut roots: Vec<_> = roots
+            .iter()
+            .filter(|root| !path_is_excluded(&root.path, &excluded_paths))
+            .flat_map(|selection| {
+                let depth = selection
+                    .mirrored_source_path
+                    .as_deref()
+                    .filter(|_| selection.origin.is_remote())
+                    .map_or_else(
+                        || selection.path.components().count(),
+                        |source| {
+                            source
+                                .split(['/', '\\'])
+                                .filter(|part| !part.is_empty())
+                                .count()
+                        },
+                    );
+                Self::expand_root(selection)
+                    .into_iter()
+                    .map(move |root| (root, depth))
+            })
+            .collect();
+        // Specific selections own their provenance and workspace mappings,
+        // even when a broader root expands to the very same sessions folder.
+        roots.sort_by(|(a, a_depth), (b, b_depth)| {
+            b.path
+                .components()
+                .count()
+                .cmp(&a.path.components().count())
+                .then_with(|| b_depth.cmp(a_depth))
+                .then_with(|| a.path.cmp(&b.path))
+        });
         let mut seen = HashSet::new();
         let mut sources = Vec::new();
-        for root in roots {
+        for (root, _) in roots {
             let mut files = if root.path.is_file() {
                 vec![root.path.clone()]
             } else {
@@ -126,6 +238,8 @@ impl ContinueConnector {
             for file in files {
                 if file.extension().is_none_or(|extension| extension != "json")
                     || file.file_name().is_some_and(|name| name == "sessions.json")
+                    || (root.origin.is_remote()
+                        && !fs::symlink_metadata(&file).is_ok_and(|metadata| metadata.is_file()))
                     || path_is_excluded(&file, &excluded_paths)
                     || !file_modified_since(&file, ctx.since_ts)
                 {

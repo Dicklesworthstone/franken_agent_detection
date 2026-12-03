@@ -99,6 +99,14 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Continue: retain selected-source isolation for remote file events.**
+  Validate the original provider identity and exact filename before reading a
+  copied snapshot, reject malformed or symlinked selections, and keep an exact
+  file selection from expanding into a same-named directory. Preserve Windows
+  contents-only copies and valid store watcher events. Overlapping roots use
+  the most specific source's provenance and workspace mappings consistently
+  across discovery, streaming and completion receipts.
+
 - **OpenHands: reconstruct selected remote conversation fragments.** Support
   copied stores, conversations, event directories, exact events and whole-home
   layouts without probing unrelated transport histories. Keep event-only

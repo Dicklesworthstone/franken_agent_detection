@@ -524,7 +524,10 @@ exclusions still apply to the home, transcript and optional state separately.
 Continue reads IDE and CLI snapshots from
 `~/.continue/sessions/<sessionId>.json`, or `CONTINUE_GLOBAL_DIR/sessions`.
 Explicit home, global-home, session-directory and exact-file scopes stay
-isolated; overlapping and symlinked paths yield each source once. The native
+isolated; overlapping local aliases yield each source once. Remote copies
+reject symlinked selections and transcript leaves. Their original source
+identity stays authoritative for native file-watch events, and overlapping
+selections retain the most specific provenance and workspace mappings. The native
 session ID must match the filename. The connector supports callback streaming,
 source discovery and per-source completion hooks. Invalid or interrupted
 snapshots never authorize a resume skip. The shared `sessions.json` list is
