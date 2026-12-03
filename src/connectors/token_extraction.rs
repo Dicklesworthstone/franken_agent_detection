@@ -1333,6 +1333,129 @@ fn extract_zcode_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
     usage
 }
 
+/// Goose persists per-reply usage under message metadata. Its input count
+/// includes both cache buckets; this API exposes disjoint additive buckets.
+/// The pinned native contract is recorded in tests/goose_token_usage.rs.
+fn extract_goose_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
+    let first_string = |paths: &[&str]| {
+        paths
+            .iter()
+            .filter_map(|path| extra.pointer(path).and_then(Value::as_str))
+            .find(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let model_name = first_string(&[
+        "/metadata/inference/resolvedModel",
+        "/metadata/inference/requestedModel",
+        "/model",
+        "/cass/model",
+        "/message/model",
+        "/modelConfig/modelName",
+        "/modelInfo/modelName",
+        "/modelType",
+        "/modelID",
+        "/model_name",
+        "/_meta/modelId",
+        "/metadata/model_slug",
+        "/data/model",
+        "/payload/model",
+        "/session_state/model_info/model_id",
+    ]);
+    let provider = first_string(&[
+        "/metadata/inference/provider",
+        "/provider",
+        "/provider_name",
+        "/message/provider",
+        "/modelInfo/provider",
+        "/cass/provider",
+    ])
+    .or_else(|| model_name.as_deref().map(|model| normalize_model(model).provider));
+    let mut extracted = ExtractedTokenUsage {
+        model_name,
+        provider,
+        ..Default::default()
+    };
+    // The producer attaches usage to the last assistant reply, never a user
+    // prompt or tool response. Session/compaction ledger totals are separate.
+    if role != "assistant" {
+        return extracted;
+    }
+    extracted.tool_call_count = goose_tool_call_count(extra);
+    extracted.has_tool_calls = extracted.tool_call_count > 0;
+    let usage = extra.pointer("/metadata/usage");
+    let count = |key: &str| {
+        usage
+            .and_then(|value| value.get(key))
+            .and_then(Value::as_i64)
+            .filter(|count| *count >= 0)
+    };
+    extracted.input_tokens = count("inputTokens");
+    extracted.output_tokens = count("outputTokens");
+    extracted.cache_read_tokens = count("cacheReadTokens");
+    extracted.cache_creation_tokens = count("cacheWriteTokens");
+    if let Some(inclusive_input) = extracted.input_tokens {
+        let uncached = extracted
+            .cache_read_tokens
+            .unwrap_or(0)
+            .checked_add(extracted.cache_creation_tokens.unwrap_or(0))
+            .and_then(|cached| inclusive_input.checked_sub(cached))
+            .filter(|uncached| *uncached >= 0);
+        if let Some(uncached) = uncached {
+            extracted.input_tokens = Some(uncached);
+        } else {
+            // An impossible breakdown cannot manufacture tokens above the
+            // recorded total. Retain the inclusive input without subdivision.
+            extracted.cache_read_tokens = None;
+            extracted.cache_creation_tokens = None;
+        }
+    }
+    if extracted.has_token_data() {
+        extracted.data_source = TokenDataSource::Api;
+    }
+    extracted
+}
+
+fn goose_tool_call_count(extra: &Value) -> u32 {
+    if let Some(count) = extra
+        .pointer("/cass/tool_call_count")
+        .and_then(Value::as_u64)
+        .and_then(|count| u32::try_from(count).ok())
+    {
+        return count;
+    }
+    let native = extra
+        .get("content")
+        .and_then(Value::as_array)
+        .map_or(0, |blocks| {
+            blocks
+                .iter()
+                .filter(|block| {
+                    if block.get("type").and_then(Value::as_str) != Some("toolRequest") {
+                        return false;
+                    }
+                    block.get("toolCall").is_some_and(|call| {
+                        call.get("status").and_then(Value::as_str) != Some("error")
+                            && call
+                                .get("value")
+                                .unwrap_or(call)
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .is_some_and(|name| !name.trim().is_empty())
+                    })
+                })
+                .count()
+        });
+    let count = if native == 0 {
+        extra
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    } else {
+        native
+    };
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
 /// Extract token usage from a message, dispatching by agent type.
 #[must_use]
 #[allow(clippy::too_many_lines)]
@@ -1355,6 +1478,7 @@ pub fn extract_tokens_for_agent(
         "copilot" | "github-copilot" | "copilot_vscode" => extract_copilot_tokens(extra, role),
         "amp" => extract_amp_tokens(extra, role),
         "opencode" => extract_opencode_tokens(extra, role),
+        "goose" => extract_goose_tokens(extra, role),
         // The modern Kimi parser attaches recognized usage.record input and
         // output counts to the preceding assistant message. Read only that
         // attachment: raw bookkeeping events and cumulative/session totals
@@ -1647,7 +1771,7 @@ pub fn extract_tokens_for_agent(
                 }
             }
         }
-        "cursor" | "factory" | "grok" | "goose" | "vibe" | "clawdbot" | "codebuff"
+        "cursor" | "factory" | "grok" | "vibe" | "clawdbot" | "codebuff"
         | "copilot_cli" | "hermes" | "devin" | "chatgpt" | "kiro" | "muse" | "openhands"
         | "aider" | "grok_bot" | "craft_agent" | "t3code" => {
             let model_name = extra

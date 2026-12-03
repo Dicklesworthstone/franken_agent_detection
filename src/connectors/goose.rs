@@ -29,6 +29,7 @@ use frankensqlite::{Row, SqliteValue, params};
 use super::jsonl::JsonlLines;
 use super::sqlite_source::{SqliteSource, database_for_wal};
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
+use super::token_extraction::extract_tokens_for_agent;
 use serde::Deserialize;
 use walkdir::WalkDir;
 
@@ -574,6 +575,14 @@ impl GooseConnector {
 
             owned_ids.extend(sessions.iter().map(|session| session.id.clone()));
             let mut seen_in_store = HashSet::new();
+            let message_columns: Vec<String> = conn.query_map_collect(
+                "PRAGMA table_info(messages)",
+                &[],
+                |row| row.get_typed(1),
+            )?;
+            let has_message_sequence = message_columns
+                .iter()
+                .any(|column| column.eq_ignore_ascii_case("id"));
 
             for session in sessions {
                 if !seen_in_store.insert(session.id.clone()) {
@@ -611,6 +620,7 @@ impl GooseConnector {
                     &session.id,
                     model_name.as_deref(),
                     session.provider_name.as_deref(),
+                    has_message_sequence,
                 )?;
                 if messages.is_empty() {
                     continue;
@@ -659,10 +669,20 @@ impl GooseConnector {
         session_id: &str,
         session_model: Option<&str>,
         session_provider: Option<&str>,
+        has_message_sequence: bool,
     ) -> Result<Vec<NormalizedMessage>> {
-        let rows: Vec<GooseSqliteMessage> = conn.query_map_collect(
+        // Native Goose timestamps have second precision. Its integer id,
+        // rather than the arbitrary message_id, orders tool activity within
+        // that second. Keep accepting older projected schemas without id.
+        let query = if has_message_sequence {
             "SELECT message_id, role, content_json, created_timestamp, tokens, metadata_json \
-             FROM messages WHERE session_id = ? ORDER BY created_timestamp ASC",
+             FROM messages WHERE session_id = ? ORDER BY created_timestamp ASC, id ASC"
+        } else {
+            "SELECT message_id, role, content_json, created_timestamp, tokens, metadata_json \
+             FROM messages WHERE session_id = ? ORDER BY created_timestamp ASC"
+        };
+        let rows: Vec<GooseSqliteMessage> = conn.query_map_collect(
+            query,
             params![session_id],
             |row| {
                 Ok(GooseSqliteMessage {
@@ -676,7 +696,7 @@ impl GooseConnector {
             },
         )?;
 
-        let mut pending: Vec<(Option<i64>, String, NormalizedMessage)> = Vec::new();
+        let mut messages = Vec::new();
 
         for row in rows {
             let msg_id = row.message_id.unwrap_or_default();
@@ -684,62 +704,45 @@ impl GooseConnector {
                 continue;
             }
 
-            let role = row.role.unwrap_or_else(|| "assistant".to_string());
+            let raw_role = row.role.unwrap_or_else(|| "assistant".to_string());
             let created_at = row
                 .created_timestamp
                 .as_ref()
                 .and_then(normalize_goose_ts_value);
 
             // Parse content_json to extract text and tool invocations
-            let (content_text, invocations) =
+            let content =
                 parse_goose_content_json(row.content_json.as_deref().unwrap_or("[]"));
-
-            if content_text.trim().is_empty() && invocations.is_empty() {
-                continue;
-            }
+            let role = content.normalized_role(&raw_role).to_string();
 
             // Extract model and provider info from metadata_json or session defaults
             let parsed_meta = row
                 .metadata_json
                 .as_deref()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .filter(serde_json::Value::is_object);
             let author = if role == "assistant" {
-                parsed_meta
-                    .as_ref()
-                    .and_then(|v| {
-                        v.get("model")
-                            .or_else(|| v.get("model_name"))
-                            .and_then(|m| m.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(std::string::ToString::to_string)
-                    })
-                    .or_else(|| {
-                        session_model
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    })
+                goose_metadata_label(
+                    parsed_meta.as_ref(),
+                    &[
+                        "/inference/resolvedModel",
+                        "/inference/requestedModel",
+                        "/model",
+                        "/model_name",
+                    ],
+                    session_model,
+                )
+            } else if role == "tool" {
+                None
             } else {
                 Some("user".to_string())
             };
             let provider = if role == "assistant" {
-                parsed_meta
-                    .as_ref()
-                    .and_then(|v| {
-                        v.get("provider")
-                            .or_else(|| v.get("provider_name"))
-                            .and_then(|p| p.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(std::string::ToString::to_string)
-                    })
-                    .or_else(|| {
-                        session_provider
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    })
+                goose_metadata_label(
+                    parsed_meta.as_ref(),
+                    &["/inference/provider", "/provider", "/provider_name"],
+                    session_provider,
+                )
             } else {
                 None
             };
@@ -756,37 +759,50 @@ impl GooseConnector {
             if let Some(ref provider) = provider {
                 extra["provider"] = serde_json::json!(provider);
             }
-            if !invocations.is_empty() {
-                extra["cass"] = serde_json::json!({ "tool_call_count": invocations.len() });
+            if let Some(metadata) = parsed_meta {
+                extra["metadata"] = metadata;
             }
+            content.annotate_extra(&mut extra, &raw_role);
             if let Some(tokens) = row.tokens {
                 extra["tokens"] = serde_json::json!(tokens);
             }
 
-            pending.push((
+            if content.text.trim().is_empty()
+                && content.invocations.is_empty()
+                && !extract_tokens_for_agent("goose", &extra, "", &role).has_token_data()
+            {
+                continue;
+            }
+
+            messages.push(NormalizedMessage {
+                idx: 0,
+                role,
+                author,
                 created_at,
-                msg_id.clone(),
-                NormalizedMessage {
-                    idx: 0,
-                    role,
-                    author,
-                    created_at,
-                    content: content_text,
-                    extra,
-                    invocations,
-                    snippets: Vec::new(),
-                },
-            ));
+                content: content.text,
+                extra,
+                invocations: content.invocations,
+                snippets: Vec::new(),
+            });
         }
 
-        // Sort by timestamp, then by message id
-        pending.sort_by(|a, b| {
-            let a_ts = a.0.unwrap_or(i64::MAX);
-            let b_ts = b.0.unwrap_or(i64::MAX);
-            a_ts.cmp(&b_ts).then_with(|| a.1.cmp(&b.1))
+        // Native sequence wins timestamp ties. Id-less projected stores keep
+        // their existing message-ID tie-break for compatibility.
+        messages.sort_by(|left, right| {
+            let chronological = left
+                .created_at
+                .unwrap_or(i64::MAX)
+                .cmp(&right.created_at.unwrap_or(i64::MAX));
+            if has_message_sequence {
+                chronological
+            } else {
+                chronological.then_with(|| {
+                    left.extra["message_id"]
+                        .as_str()
+                        .cmp(&right.extra["message_id"].as_str())
+                })
+            }
         });
-        let mut messages: Vec<NormalizedMessage> =
-            pending.into_iter().map(|(_, _, msg)| msg).collect();
         crate::types::reindex_messages(&mut messages);
 
         Ok(messages)
@@ -824,10 +840,14 @@ struct GooseJsonlLine {
     content: Option<serde_json::Value>,
     #[serde(default)]
     created_at: Option<serde_json::Value>,
+    #[serde(default)]
+    created: Option<serde_json::Value>,
     #[serde(default, alias = "message_id")]
     id: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    metadata: Option<serde_json::Value>,
 }
 
 impl Connector for GooseConnector {
@@ -1045,26 +1065,80 @@ fn normalize_goose_timestamp(ts: Option<i64>) -> Option<i64> {
     })
 }
 
-/// Parse Goose's content_json array.
-///
-/// Goose stores message content as a JSON array with mixed element types:
-/// - `{"type": "text", "text": "..."}` — plain text
-/// - `{"type": "toolRequest", "toolCall": {"value": {"name": "...", "arguments": {...}}}}` — tool call
-/// - `{"type": "toolResult", ...}` — tool result
-///
-/// Returns `(concatenated_text, tool_invocations)`.
-fn parse_goose_content_json(json_str: &str) -> (String, Vec<NormalizedInvocation>) {
-    let arr: Vec<serde_json::Value> = match serde_json::from_str(json_str) {
-        Ok(serde_json::Value::Array(arr)) => arr,
-        // Sometimes content_json is a bare string
-        Ok(serde_json::Value::String(s)) => return (s, Vec::new()),
-        _ => return (String::new(), Vec::new()),
+/// Prefer recorded per-message identity while retaining legacy fallbacks.
+fn goose_metadata_label(
+    metadata: Option<&serde_json::Value>,
+    pointers: &[&str],
+    fallback: Option<&str>,
+) -> Option<String> {
+    pointers
+        .iter()
+        .filter_map(|pointer| metadata?.pointer(pointer)?.as_str())
+        .chain(fallback)
+        .map(str::trim)
+        .find(|label| !label.is_empty())
+        .map(str::to_string)
+}
+
+#[derive(Default)]
+struct GooseContent {
+    text: String,
+    invocations: Vec<NormalizedInvocation>,
+    tool_results: Vec<serde_json::Value>,
+    has_non_response_content: bool,
+}
+
+impl GooseContent {
+    fn normalized_role<'a>(&self, role: &'a str) -> &'a str {
+        if !self.tool_results.is_empty() && !self.has_non_response_content {
+            "tool"
+        } else {
+            role
+        }
+    }
+
+    fn annotate_extra(&self, extra: &mut serde_json::Value, raw_role: &str) {
+        let mut cass = serde_json::Map::new();
+        if !self.invocations.is_empty() {
+            cass.insert("tool_call_count".into(), self.invocations.len().into());
+        }
+        if !self.tool_results.is_empty() {
+            cass.insert("tool_results".into(), self.tool_results.clone().into());
+        }
+        if self.normalized_role(raw_role) != raw_role {
+            cass.insert("original_role".into(), raw_role.into());
+        }
+        if !cass.is_empty() {
+            extra["cass"] = cass.into();
+        }
+    }
+}
+
+/// Native Goose stores `toolResponse` results as tagged success/error values,
+/// alongside text, thinking and toolRequest blocks. Older projections also
+/// used `toolResult`/`result`; retain that spelling without changing its role.
+fn parse_goose_content_json(json_str: &str) -> GooseContent {
+    serde_json::from_str(json_str)
+        .map(|value| parse_goose_content(&value))
+        .unwrap_or_default()
+}
+
+fn parse_goose_content(value: &serde_json::Value) -> GooseContent {
+    if let Some(text) = value.as_str() {
+        return GooseContent {
+            text: text.to_string(),
+            has_non_response_content: !text.trim().is_empty(),
+            ..Default::default()
+        };
+    }
+    let Some(arr) = value.as_array() else {
+        return GooseContent::default();
     };
 
     let mut text_pieces: Vec<String> = Vec::new();
-    let mut invocations: Vec<NormalizedInvocation> = Vec::new();
+    let mut parsed = GooseContent::default();
 
-    for item in &arr {
+    for item in arr {
         let item_type = item.get("type").and_then(|v| v.as_str());
 
         match item_type {
@@ -1072,12 +1146,30 @@ fn parse_goose_content_json(json_str: &str) -> (String, Vec<NormalizedInvocation
                 if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
                     if !text.trim().is_empty() {
                         text_pieces.push(text.to_string());
+                        parsed.has_non_response_content = true;
                     }
+                }
+            }
+            Some("thinking") => {
+                if let Some(text) = item.get("thinking").and_then(|v| v.as_str())
+                    && !text.trim().is_empty()
+                {
+                    text_pieces.push(format!("[Thinking] {text}"));
+                    parsed.has_non_response_content = true;
                 }
             }
             Some("toolRequest") => {
                 // Extract tool call: {"toolCall": {"value": {"name": "...", "arguments": {...}}}}
                 if let Some(tool_call) = item.get("toolCall") {
+                    // A failed native request has no executable tool call.
+                    // Keep its diagnostic without inventing an invocation.
+                    if tool_call.get("status").and_then(|v| v.as_str()) == Some("error") {
+                        if let Some(error) = goose_tool_error(tool_call) {
+                            text_pieces.push(format!("[Tool Request Error]\n{error}"));
+                            parsed.has_non_response_content = true;
+                        }
+                        continue;
+                    }
                     let value = tool_call.get("value").unwrap_or(tool_call);
 
                     let name = value
@@ -1091,14 +1183,63 @@ fn parse_goose_content_json(json_str: &str) -> (String, Vec<NormalizedInvocation
                         .and_then(|v| v.as_str())
                         .map(std::string::ToString::to_string);
 
-                    invocations.push(NormalizedInvocation {
+                    parsed.invocations.push(NormalizedInvocation {
                         kind: "tool".to_string(),
                         name: name.to_string(),
                         raw_name: None,
                         call_id,
                         arguments,
                     });
+                    parsed.has_non_response_content = true;
                 }
+            }
+            Some("toolResponse") => {
+                let Some(result) = item.get("toolResult") else {
+                    continue;
+                };
+                let (text, is_error) = match result.get("status").and_then(|v| v.as_str()) {
+                    Some("success") => {
+                        let Some(value) = result.get("value") else {
+                            continue;
+                        };
+                        let blocks = value.as_array().or_else(|| {
+                            value.get("content").and_then(serde_json::Value::as_array)
+                        });
+                        let Some(blocks) = blocks else {
+                            continue;
+                        };
+                        let text = blocks
+                            .iter()
+                            .filter_map(goose_result_text)
+                            .filter(|text| !text.trim().is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        (
+                            text,
+                            value.get("isError").and_then(|v| v.as_bool()) == Some(true),
+                        )
+                    }
+                    Some("error") => (
+                        goose_tool_error(result).unwrap_or_default().to_string(),
+                        true,
+                    ),
+                    _ => continue,
+                };
+                let label = if is_error {
+                    "[Tool Error]"
+                } else {
+                    "[Tool Result]"
+                };
+                text_pieces.push(if text.is_empty() {
+                    label.to_string()
+                } else {
+                    format!("{label}\n{text}")
+                });
+                let mut result_extra = serde_json::json!({"is_error": is_error});
+                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                    result_extra["tool_call_id"] = id.into();
+                }
+                parsed.tool_results.push(result_extra);
             }
             Some("toolResult") => {
                 // Include tool result text in content for context
@@ -1107,6 +1248,7 @@ fn parse_goose_content_json(json_str: &str) -> (String, Vec<NormalizedInvocation
                     match result {
                         serde_json::Value::String(s) if !s.trim().is_empty() => {
                             text_pieces.push(format!("[Tool Result]\n{s}"));
+                            parsed.has_non_response_content = true;
                         }
                         serde_json::Value::Array(arr) => {
                             for block in arr {
@@ -1114,6 +1256,7 @@ fn parse_goose_content_json(json_str: &str) -> (String, Vec<NormalizedInvocation
                                     if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
                                         if !text.trim().is_empty() {
                                             text_pieces.push(format!("[Tool Result]\n{text}"));
+                                            parsed.has_non_response_content = true;
                                         }
                                     }
                                 }
@@ -1123,19 +1266,42 @@ fn parse_goose_content_json(json_str: &str) -> (String, Vec<NormalizedInvocation
                     }
                 }
             }
+            // These typed blocks carry opaque or binary data, not transcript
+            // text. Do not fall through even if an extra text field exists.
+            Some("redactedThinking" | "image" | "document") => {}
             _ => {
                 // Unknown type — try to extract any text content
                 if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
                     if !text.trim().is_empty() {
                         text_pieces.push(text.to_string());
+                        parsed.has_non_response_content = true;
                     }
                 }
             }
         }
     }
 
-    unwrap_skill_invocations(&mut invocations);
-    (text_pieces.join("\n\n"), invocations)
+    unwrap_skill_invocations(&mut parsed.invocations);
+    parsed.text = text_pieces.join("\n\n");
+    parsed
+}
+
+fn goose_tool_error(result: &serde_json::Value) -> Option<&str> {
+    result
+        .pointer("/error_data/message")
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| result.get("error").and_then(serde_json::Value::as_str))
+}
+
+fn goose_result_text(block: &serde_json::Value) -> Option<&str> {
+    match block.get("type").and_then(serde_json::Value::as_str) {
+        Some("text") => block.get("text").and_then(serde_json::Value::as_str),
+        Some("resource") => block
+            .pointer("/resource/text")
+            .and_then(serde_json::Value::as_str),
+        _ => None,
+    }
 }
 
 /// Parse a legacy Goose JSONL session file.
@@ -1159,7 +1325,7 @@ fn parse_goose_jsonl_reader(
     session_id: &str,
     reader: impl BufRead,
 ) -> Result<NormalizedConversation> {
-    let mut pending: Vec<(Option<i64>, String, NormalizedMessage)> = Vec::new();
+    let mut messages = Vec::new();
 
     for (line_idx, line_res) in JsonlLines::with_byte_limit(reader, MAX_SCAN_FILE_BYTES).enumerate()
     {
@@ -1185,24 +1351,19 @@ fn parse_goose_jsonl_reader(
             .id
             .unwrap_or_else(|| format!("{session_id}-{line_idx}"));
 
-        let role = entry.role.unwrap_or_else(|| "assistant".to_string());
+        let raw_role = entry.role.unwrap_or_else(|| "assistant".to_string());
 
         // Parse content — may be a string or an array of content blocks
-        let (content_text, invocations) = match &entry.content {
-            Some(serde_json::Value::String(s)) => (s.clone(), Vec::new()),
-            Some(serde_json::Value::Array(_)) => {
-                let json_str = serde_json::to_string(&entry.content).unwrap_or_default();
-                parse_goose_content_json(&json_str)
-            }
-            _ => (String::new(), Vec::new()),
-        };
+        let content = entry
+            .content
+            .as_ref()
+            .map(parse_goose_content)
+            .unwrap_or_default();
+        let role = content.normalized_role(&raw_role).to_string();
 
-        if content_text.trim().is_empty() && invocations.is_empty() {
-            continue;
-        }
-
-        // Parse created_at timestamp
-        let created_at = match &entry.created_at {
+        // Goose's native Message uses created. Keep existing projected
+        // created_at timestamps, including ISO-8601 and millisecond values.
+        let created_at = match entry.created_at.as_ref().or(entry.created.as_ref()) {
             Some(serde_json::Value::Number(n)) => {
                 if let Some(i) = n.as_i64() {
                     normalize_goose_timestamp(Some(i))
@@ -1230,46 +1391,75 @@ fn parse_goose_jsonl_reader(
             _ => None,
         };
 
+        let metadata = entry.metadata.filter(serde_json::Value::is_object);
         let author = if role == "assistant" {
-            entry.model.clone()
+            goose_metadata_label(
+                metadata.as_ref(),
+                &[
+                    "/inference/resolvedModel",
+                    "/inference/requestedModel",
+                    "/model",
+                    "/model_name",
+                ],
+                entry.model.as_deref(),
+            )
+        } else if role == "tool" {
+            None
         } else {
             Some("user".to_string())
         };
+        let provider = (role == "assistant")
+            .then(|| {
+                goose_metadata_label(
+                    metadata.as_ref(),
+                    &["/inference/provider", "/provider", "/provider_name"],
+                    None,
+                )
+            })
+            .flatten();
 
         let mut extra = serde_json::json!({
             "message_id": msg_id,
             "session_id": session_id,
         });
-        if let Some(ref model) = entry.model {
+        let model = if role == "assistant" {
+            author.as_ref()
+        } else {
+            entry.model.as_ref()
+        };
+        if let Some(model) = model {
             extra["model"] = serde_json::json!(model);
         }
-        if !invocations.is_empty() {
-            extra["cass"] = serde_json::json!({ "tool_call_count": invocations.len() });
+        if let Some(provider) = provider {
+            extra["provider"] = provider.into();
+        }
+        if let Some(metadata) = metadata {
+            extra["metadata"] = metadata;
+        }
+        content.annotate_extra(&mut extra, &raw_role);
+
+        if content.text.trim().is_empty()
+            && content.invocations.is_empty()
+            && !extract_tokens_for_agent("goose", &extra, "", &role).has_token_data()
+        {
+            continue;
         }
 
-        pending.push((
+        messages.push(NormalizedMessage {
+            idx: 0,
+            role,
+            author,
             created_at,
-            msg_id.clone(),
-            NormalizedMessage {
-                idx: 0,
-                role,
-                author,
-                created_at,
-                content: content_text,
-                extra,
-                invocations,
-                snippets: Vec::new(),
-            },
-        ));
+            content: content.text,
+            extra,
+            invocations: content.invocations,
+            snippets: Vec::new(),
+        });
     }
 
-    // Sort by timestamp, then by message id
-    pending.sort_by(|a, b| {
-        let a_ts = a.0.unwrap_or(i64::MAX);
-        let b_ts = b.0.unwrap_or(i64::MAX);
-        a_ts.cmp(&b_ts).then_with(|| a.1.cmp(&b.1))
-    });
-    let mut messages: Vec<NormalizedMessage> = pending.into_iter().map(|(_, _, msg)| msg).collect();
+    // A physical log orders tied/missing timestamps. Provider message IDs
+    // are identities, not sortable sequence numbers.
+    messages.sort_by_key(|message| message.created_at.unwrap_or(i64::MAX));
     crate::types::reindex_messages(&mut messages);
 
     let started_at = messages.iter().filter_map(|m| m.created_at).min();
@@ -1452,7 +1642,7 @@ mod tests {
     #[test]
     fn parse_content_json_text_block() {
         let json = r#"[{"type": "text", "text": "Hello, world!"}]"#;
-        let (text, invocations) = parse_goose_content_json(json);
+        let GooseContent { text, invocations, .. } = parse_goose_content_json(json);
         assert_eq!(text, "Hello, world!");
         assert!(invocations.is_empty());
     }
@@ -1473,7 +1663,7 @@ mod tests {
             }
         ]);
         let json_str = serde_json::to_string(&json).unwrap();
-        let (text, invocations) = parse_goose_content_json(&json_str);
+        let GooseContent { text, invocations, .. } = parse_goose_content_json(&json_str);
         assert_eq!(text, "Let me read that file.");
         assert_eq!(invocations.len(), 1);
         assert_eq!(invocations[0].name, "read_file");
@@ -1493,7 +1683,7 @@ mod tests {
             {"type": "toolRequest", "toolCall": {"value": {"name": "write_file", "arguments": {"path": "a.txt"}}}}
         ]);
         let json_str = serde_json::to_string(&json).unwrap();
-        let (text, invocations) = parse_goose_content_json(&json_str);
+        let GooseContent { text, invocations, .. } = parse_goose_content_json(&json_str);
         assert_eq!(text, "Done.");
         assert_eq!(invocations.len(), 2);
         assert_eq!(invocations[0].name, "bash");
@@ -1502,21 +1692,21 @@ mod tests {
 
     #[test]
     fn parse_content_json_bare_string() {
-        let (text, invocations) = parse_goose_content_json(r#""just a string""#);
+        let GooseContent { text, invocations, .. } = parse_goose_content_json(r#""just a string""#);
         assert_eq!(text, "just a string");
         assert!(invocations.is_empty());
     }
 
     #[test]
     fn parse_content_json_empty() {
-        let (text, invocations) = parse_goose_content_json("[]");
+        let GooseContent { text, invocations, .. } = parse_goose_content_json("[]");
         assert_eq!(text, "");
         assert!(invocations.is_empty());
     }
 
     #[test]
     fn parse_content_json_invalid() {
-        let (text, invocations) = parse_goose_content_json("not json");
+        let GooseContent { text, invocations, .. } = parse_goose_content_json("not json");
         assert_eq!(text, "");
         assert!(invocations.is_empty());
     }
@@ -1527,7 +1717,7 @@ mod tests {
             {"type": "toolResult", "result": "file contents here"}
         ]);
         let json_str = serde_json::to_string(&json).unwrap();
-        let (text, _invocations) = parse_goose_content_json(&json_str);
+        let GooseContent { text, .. } = parse_goose_content_json(&json_str);
         assert!(text.contains("file contents here"));
     }
 
@@ -1537,7 +1727,7 @@ mod tests {
             {"type": "toolResult", "result": [{"type": "text", "text": "output line 1"}]}
         ]);
         let json_str = serde_json::to_string(&json).unwrap();
-        let (text, _invocations) = parse_goose_content_json(&json_str);
+        let GooseContent { text, .. } = parse_goose_content_json(&json_str);
         assert!(text.contains("output line 1"));
     }
 
@@ -1554,7 +1744,7 @@ mod tests {
             }
         ]);
         let json_str = serde_json::to_string(&json).unwrap();
-        let (_text, invocations) = parse_goose_content_json(&json_str);
+        let GooseContent { invocations, .. } = parse_goose_content_json(&json_str);
         assert_eq!(invocations.len(), 1);
         assert_eq!(invocations[0].name, "shell");
     }

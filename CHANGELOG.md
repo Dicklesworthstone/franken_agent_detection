@@ -89,6 +89,14 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Goose: preserve native tool cycles, reasoning and recorded usage.** Read
+  current and legacy native tool-response envelopes, text resources and errors;
+  retain call identity while keeping results separate from invocations. Preserve
+  native thinking text, per-turn model/provider metadata and usage-only assistant
+  rows. Use native SQLite sequence IDs and physical JSONL order for timestamp
+  ties. Extract assistant API counters with cache-inclusive input semantics,
+  retaining zero and partial counts without multiplying session totals.
+
 - **Prime Agent: ingest exactly the selected remote history.** Read individually
   copied sessions, selected stores/project subtrees and whole-home copies.
   Qualified remote identity prevents fallback into unrelated transport

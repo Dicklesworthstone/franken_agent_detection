@@ -782,6 +782,15 @@ events. Database/sidecar exclusions apply to the whole source. Read failures
 are returned after healthy delivery, callback errors stop immediately, and
 the boundary API uses the streaming fallback instead of incomplete receipts.
 
+Goose native messages retain readable thinking and tool-response text, including
+tagged errors and embedded text resources. Response-only rows use the tool role
+and retain call IDs without creating extra invocations. Native SQLite sequence
+IDs and JSONL append order resolve timestamp ties. Per-message inference
+metadata supplies the resolved model and provider, and assistant usage records
+remain available even when no readable text was returned. Cache reads and
+writes are subsets of Goose's input-token total; extraction separates those
+buckets before summing, and never repeats session totals on every message.
+
 Crush also selects complete histories by database and WAL freshness. Edits to
 old replies, session titles and usage counters refresh the conversation even
 when message timestamps stay unchanged. Discovery includes required WALs and
