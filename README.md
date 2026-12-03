@@ -446,6 +446,20 @@ first source error with a failure count and its original error chain so the
 host can retry. Conversation and completion callback errors stop immediately.
 The collecting `scan` API still returns an error if any selected source failed.
 
+Codex paginated histories also import native `event_msg/item_completed` records:
+user and assistant messages, reasoning, plans, hook context, tool invocations
+and readable results. Mixed raw/completed histories reconcile matching native
+item or call identities within their owning thread and turn; repeated text in
+independent turns remains separate. Raw tool arguments and completion metadata
+survive that reconciliation, including the large-rollout compaction path.
+
+Native Codex `token_usage_record` entries retain each response's usage once,
+with its sampled model, including reasoning-only and usage-only responses.
+Turn/thread cumulative totals are excluded. Cache reads and cache writes are
+separated from inclusive input, and reasoning remains a subset of output, so
+aggregate counts do not double-count either. Legacy token-count notifications
+remain supported without replacing an explicitly identified native response.
+
 `JsonlLines::with_byte_limit` also supports a whole-source raw-byte budget.
 Copilot CLI event logs, VS Code Copilot append logs, Cursor transcripts, Gemini,
 Goose and Pi-family JSONL readers enforce their existing 100 MiB source limit during reading, so a

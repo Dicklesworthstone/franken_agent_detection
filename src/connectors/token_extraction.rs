@@ -664,28 +664,31 @@ pub fn extract_claude_code_tokens(extra: &Value) -> ExtractedTokenUsage {
     }
 }
 
-/// Codex includes cache hits in input and reasoning in output. Keep the
+/// Codex includes cache reads/writes in input and reasoning in output. Keep the
 /// native counters on the attachment and split cache only during extraction.
 #[derive(Default)]
 pub(super) struct CodexTokenCounts {
     input: Option<i64>,
     output: Option<i64>,
     cached: Option<i64>,
+    cache_write: Option<i64>,
     reasoning: Option<i64>,
 }
 
 impl CodexTokenCounts {
-    fn from_block(block: &Value) -> Option<Self> {
+    pub(super) fn from_block(block: &Value) -> Option<Self> {
         let read = |key: &str| block.get(key).and_then(Value::as_i64).filter(|n| *n >= 0);
         let counts = Self {
             input: read("input_tokens"),
             output: read("output_tokens").or_else(|| read("tokens")),
             cached: read("cached_input_tokens"),
+            cache_write: read("cache_write_input_tokens"),
             reasoning: read("reasoning_output_tokens"),
         };
         (counts.input.is_some()
             || counts.output.is_some()
             || counts.cached.is_some()
+            || counts.cache_write.is_some()
             || counts.reasoning.is_some())
         .then_some(counts)
     }
@@ -704,6 +707,7 @@ impl CodexTokenCounts {
             ("input_tokens", self.input),
             ("output_tokens", self.output),
             ("cached_input_tokens", self.cached),
+            ("cache_write_input_tokens", self.cache_write),
             ("reasoning_output_tokens", self.reasoning),
         ] {
             if let Some(count) = count {
@@ -720,6 +724,12 @@ pub(super) fn codex_model(extra: &Value) -> Option<&str> {
         .into_iter()
         .filter_map(|path| extra.pointer(path)?.as_str())
         .find(|model| !model.trim().is_empty())
+        .or_else(|| {
+            (extra.get("type").and_then(Value::as_str) == Some("token_usage_record"))
+                .then(|| extra.pointer("/payload/model").and_then(Value::as_str))
+                .flatten()
+                .filter(|model| !model.trim().is_empty())
+        })
 }
 
 /// Number of tool calls on a provider record before large-rollout compaction.
@@ -763,14 +773,21 @@ pub(super) fn codex_raw_tool_call_count(extra: &Value) -> u32 {
 pub fn extract_codex_tokens(extra: &Value) -> ExtractedTokenUsage {
     let attached = extra.pointer("/cass/token_usage");
     let counts = attached.and_then(CodexTokenCounts::from_block).or_else(|| {
-        if extra.get("type").and_then(Value::as_str) == Some("event_msg")
-            && extra.pointer("/payload/type").and_then(Value::as_str) == Some("token_count")
-        {
-            extra
-                .get("payload")
-                .and_then(CodexTokenCounts::from_payload)
-        } else {
-            None
+        match extra.get("type").and_then(Value::as_str) {
+            Some("event_msg")
+                if extra.pointer("/payload/type").and_then(Value::as_str)
+                    == Some("token_count") =>
+            {
+                extra
+                    .get("payload")
+                    .and_then(CodexTokenCounts::from_payload)
+            }
+            // Only this completed response's usage is additive. The adjacent
+            // turn/thread counters and total-only observations are cumulative.
+            Some("token_usage_record") => extra
+                .pointer("/payload/usage")
+                .and_then(CodexTokenCounts::from_block),
+            _ => None,
         }
     });
     let data_source = if counts.is_some()
@@ -787,9 +804,14 @@ pub fn extract_codex_tokens(extra: &Value) -> ExtractedTokenUsage {
     let cache_read_tokens = counts
         .cached
         .filter(|cached| counts.input.is_none_or(|total| *cached <= total));
+    let cache_creation_tokens = counts.cache_write.filter(|written| {
+        counts
+            .input
+            .is_none_or(|total| *written <= total - cache_read_tokens.unwrap_or(0))
+    });
     let input_tokens = counts
         .input
-        .map(|total| total - cache_read_tokens.unwrap_or(0));
+        .map(|total| total - cache_read_tokens.unwrap_or(0) - cache_creation_tokens.unwrap_or(0));
     let thinking_tokens = counts
         .reasoning
         .filter(|reasoning| counts.output.is_none_or(|total| *reasoning <= total));
@@ -817,6 +839,7 @@ pub fn extract_codex_tokens(extra: &Value) -> ExtractedTokenUsage {
         input_tokens,
         output_tokens: counts.output,
         cache_read_tokens,
+        cache_creation_tokens,
         thinking_tokens,
         has_tool_calls: tool_call_count > 0,
         tool_call_count,
@@ -1369,7 +1392,11 @@ fn extract_goose_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
         "/modelInfo/provider",
         "/cass/provider",
     ])
-    .or_else(|| model_name.as_deref().map(|model| normalize_model(model).provider));
+    .or_else(|| {
+        model_name
+            .as_deref()
+            .map(|model| normalize_model(model).provider)
+    });
     let mut extracted = ExtractedTokenUsage {
         model_name,
         provider,
@@ -1771,9 +1798,9 @@ pub fn extract_tokens_for_agent(
                 }
             }
         }
-        "cursor" | "factory" | "grok" | "vibe" | "clawdbot" | "codebuff"
-        | "copilot_cli" | "hermes" | "devin" | "chatgpt" | "kiro" | "muse" | "openhands"
-        | "aider" | "grok_bot" | "craft_agent" | "t3code" => {
+        "cursor" | "factory" | "grok" | "vibe" | "clawdbot" | "codebuff" | "copilot_cli"
+        | "hermes" | "devin" | "chatgpt" | "kiro" | "muse" | "openhands" | "aider" | "grok_bot"
+        | "craft_agent" | "t3code" => {
             let model_name = extra
                 .get("model")
                 .or_else(|| extra.pointer("/cass/model"))

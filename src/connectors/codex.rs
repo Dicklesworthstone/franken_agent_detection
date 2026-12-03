@@ -1,3 +1,4 @@
+mod completed_items;
 mod reader;
 mod user_prompts;
 
@@ -49,10 +50,40 @@ impl UsageWindow {
         self.previous = None;
     }
 
-    fn target(&mut self, messages: &[NormalizedMessage]) -> Option<usize> {
+    fn target(
+        &mut self,
+        messages: &[NormalizedMessage],
+        duplicate_projections: &HashSet<usize>,
+        scope: (Option<&str>, Option<&str>),
+    ) -> Option<usize> {
         let mut text = None;
         let mut tool = None;
+        let matches_scope = |message: &NormalizedMessage| {
+            message
+                .extra
+                .pointer("/cass/usage_only")
+                .and_then(Value::as_bool)
+                != Some(true)
+                && scope.0.is_none_or(|thread| {
+                    message
+                        .extra
+                        .pointer("/cass/thread_id")
+                        .and_then(Value::as_str)
+                        == Some(thread)
+                })
+                && scope.1.is_none_or(|turn| {
+                    message
+                        .extra
+                        .pointer("/cass/turn_id")
+                        .and_then(Value::as_str)
+                        == Some(turn)
+                })
+        };
         for (offset, message) in messages[self.start..].iter().enumerate() {
+            let index = self.start + offset;
+            if duplicate_projections.contains(&index) || !matches_scope(message) {
+                continue;
+            }
             if message.role != "assistant" {
                 continue;
             }
@@ -60,7 +91,6 @@ impl UsageWindow {
             // cannot own the call. Don't revise a previously counted reply.
             self.previous = None;
             if message.author.is_none() {
-                let index = self.start + offset;
                 if message.invocations.is_empty() {
                     text = Some(index);
                 } else {
@@ -70,7 +100,10 @@ impl UsageWindow {
         }
         // Prefer the assistant's prose within this call when the same
         // response also issued tools. A tool-only call owns its own usage.
-        self.previous = text.or(tool).or(self.previous);
+        self.previous = text.or(tool).or_else(|| {
+            self.previous
+                .filter(|&index| matches_scope(&messages[index]))
+        });
         self.start = messages.len();
         self.previous
     }
@@ -123,14 +156,13 @@ impl ModelContext {
             .map(str::to_owned)
     }
 
-    fn annotate(&self, message: &mut NormalizedMessage) {
+    fn annotate(&self, message: &mut NormalizedMessage, model_in_scope: bool) {
         if message.role != "assistant" {
             return;
         }
-        let model = self
-            .model
-            .as_deref()
-            .filter(|_| super::token_extraction::codex_model(&message.extra).is_none());
+        let model = self.model.as_deref().filter(|_| {
+            model_in_scope && super::token_extraction::codex_model(&message.extra).is_none()
+        });
         if model.is_none() && self.provider.is_none() {
             return;
         }
@@ -575,6 +607,11 @@ impl CodexConnector {
         line_number: usize,
     ) {
         if let Some(target) = target {
+            // An identified native usage record is authoritative for this
+            // response. Legacy notifications can repeat its counters later.
+            if target.extra.pointer("/cass/usage_response_id").is_some() {
+                return;
+            }
             if !target.extra.is_object() {
                 target.extra = Value::Object(serde_json::Map::new());
             }
@@ -790,6 +827,7 @@ fn scan_codex_with_hooks(
             let mut user_prompts = user_prompts::UserPrompts::default();
             let mut usage_window = UsageWindow::default();
             let mut model_context = ModelContext::default();
+            let mut native_history = completed_items::NativeHistory::default();
 
             if matches!(
                 format,
@@ -822,6 +860,7 @@ fn scan_codex_with_hooks(
                     };
                     let entry_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let created = val.get("timestamp").and_then(parse_timestamp);
+                    let identity = native_history.observe(&val);
 
                     let next_message = messages.len();
                     match entry_type {
@@ -844,6 +883,16 @@ fn scan_codex_with_hooks(
                             model_context.model = val
                                 .get("payload")
                                 .and_then(|p| ModelContext::label(p, "model"));
+                        }
+                        "token_usage_record" => {
+                            native_history.attach_usage(
+                                &val,
+                                created,
+                                compact_message_extra,
+                                &mut usage_window,
+                                &mut messages,
+                            );
+                            update_time_bounds(&mut started_at, &mut ended_at, created);
                         }
                         "response_item" => {
                             if let Some(payload) = val.get("payload") {
@@ -953,7 +1002,7 @@ fn scan_codex_with_hooks(
                                                 messages.len(),
                                                 &content_str,
                                                 created,
-                                                payload.get("turn_id").and_then(Value::as_str),
+                                                identity.turn_id.as_deref(),
                                             );
                                         }
                                         let mut invocations = payload.get("content").map_or_else(
@@ -985,6 +1034,31 @@ fn scan_codex_with_hooks(
                                 let event_type = payload.get("type").and_then(|v| v.as_str());
 
                                 match event_type {
+                                    Some("item_completed") => {
+                                        for message in completed_items::parse(
+                                            &val,
+                                            created,
+                                            compact_message_extra,
+                                        ) {
+                                            if message.role == "user" {
+                                                usage_window.reset(messages.len());
+                                                user_prompts.observe(
+                                                    user_prompts::Stream::Event,
+                                                    line_idx,
+                                                    messages.len(),
+                                                    &message.content,
+                                                    created,
+                                                    identity.turn_id.as_deref(),
+                                                );
+                                            }
+                                            update_time_bounds(
+                                                &mut started_at,
+                                                &mut ended_at,
+                                                message.created_at,
+                                            );
+                                            messages.push(message);
+                                        }
+                                    }
                                     Some("task_started" | "turn_started") => {
                                         model_context.model = None;
                                         usage_window.reset(messages.len());
@@ -1007,7 +1081,7 @@ fn scan_codex_with_hooks(
                                                 messages.len(),
                                                 text,
                                                 created,
-                                                payload.get("turn_id").and_then(Value::as_str),
+                                                identity.turn_id.as_deref(),
                                             );
                                             messages.push(NormalizedMessage {
                                                 idx: 0,
@@ -1099,7 +1173,11 @@ fn scan_codex_with_hooks(
                                         if let Some(token_usage) =
                                             CodexConnector::token_usage_from_payload(payload)
                                         {
-                                            let target = usage_window.target(&messages);
+                                            let target = usage_window.target(
+                                                &messages,
+                                                native_history.duplicates(),
+                                                native_history.scope(),
+                                            );
                                             CodexConnector::attach_token_usage(
                                                 target.and_then(|index| messages.get_mut(index)),
                                                 token_usage,
@@ -1120,11 +1198,18 @@ fn scan_codex_with_hooks(
                         }
                         _ => {}
                     }
-                    if let Some(message) = messages.get_mut(next_message) {
-                        model_context.annotate(message);
+                    for (offset, message) in messages[next_message..].iter_mut().enumerate() {
+                        identity.annotate(message);
+                        let model_in_scope = !matches!(
+                            (identity.turn_id.as_deref(), native_history.scope().1),
+                            (Some(item_turn), Some(active_turn)) if item_turn != active_turn
+                        );
+                        model_context.annotate(message, model_in_scope);
+                        native_history.observe_message(next_message + offset, message);
                     }
                 }
                 user_prompts.finish(&mut messages);
+                completed_items::coalesce(&mut messages);
                 crate::types::reindex_messages(&mut messages);
             } else {
                 // Legacy single-file rollouts can be huge; enforce the
