@@ -151,7 +151,9 @@ impl EventProjection {
                 .collect::<Vec<_>>()
                 .join("\n");
         }
-        if content.trim().is_empty() {
+        if content.trim().is_empty()
+            && !(role == "assistant" && Self::readable_reasoning(&event).is_some())
+        {
             return;
         }
 
@@ -205,6 +207,73 @@ impl EventProjection {
             invocations,
             snippets: Vec::new(),
         });
+    }
+
+    fn readable_reasoning(event: &Value) -> Option<&str> {
+        (event.get("type").and_then(Value::as_str) == Some("assistant.message"))
+            .then(|| event.pointer("/data/reasoningText").and_then(Value::as_str))
+            .flatten()
+            .filter(|text| !text.trim().is_empty())
+    }
+
+    fn reasoning_call(event: &Value) -> Option<(Option<&str>, &str)> {
+        let call_id = event
+            .pointer("/data/apiCallId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())?;
+        let agent_id = match event.get("agentId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) if !id.trim().is_empty() => Some(id.as_str()),
+            // A malformed scope cannot establish that two records came from
+            // the root agent, even when their API call IDs happen to match.
+            Some(_) => return None,
+        };
+        Some((agent_id, call_id))
+    }
+
+    /// Native messages retain readable reasoning even without a separate
+    /// timeline event. Only identical text from the same agent and API call
+    /// proves a duplicate; compare after parsing to handle either event order.
+    fn finish_reasoning(&mut self) {
+        let include_reasoning: Vec<_> = {
+            let mut seen = self
+                .messages
+                .iter()
+                .filter(|message| {
+                    message.role == "assistant"
+                        && message.extra.get("type").and_then(Value::as_str)
+                            == Some("assistant.reasoning")
+                })
+                .filter_map(|message| {
+                    let (agent, call) = Self::reasoning_call(&message.extra)?;
+                    Some((agent, call, message.content.trim()))
+                })
+                .collect::<HashSet<_>>();
+            self.messages
+                .iter()
+                .map(|message| {
+                    let Some(reasoning) = Self::readable_reasoning(&message.extra)
+                        .filter(|_| message.role == "assistant")
+                    else {
+                        return false;
+                    };
+                    Self::reasoning_call(&message.extra)
+                        .is_none_or(|(agent, call)| seen.insert((agent, call, reasoning.trim())))
+                })
+                .collect()
+        };
+        for (message, include) in self.messages.iter_mut().zip(include_reasoning) {
+            if include && let Some(reasoning) = Self::readable_reasoning(&message.extra) {
+                message.content = if message.content.trim().is_empty() {
+                    format!("[Thinking] {reasoning}")
+                } else {
+                    format!("[Thinking] {reasoning}\n{}", message.content)
+                };
+            }
+        }
+        self.messages
+            .retain(|message| !message.content.trim().is_empty());
+        crate::types::reindex_messages(&mut self.messages);
     }
 
     fn observe_session(&mut self, event: &Value, event_type: &str) {
@@ -620,6 +689,7 @@ impl CopilotCliConnector {
                 projection.push(event);
             }
         }
+        projection.finish_reasoning();
         let EventProjection {
             messages,
             mut started_at,
@@ -704,6 +774,7 @@ impl CopilotCliConnector {
         for event in events {
             projection.push(event.clone());
         }
+        projection.finish_reasoning();
         let EventProjection {
             messages,
             mut started_at,

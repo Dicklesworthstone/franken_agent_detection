@@ -99,6 +99,13 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Copilot CLI: retain native readable reasoning.** Preserve `reasoningText`
+  in assistant messages, including reasoning-only and tool-request turns, in
+  both JSONL histories and JSON wrappers. Keep native reasoning events in their
+  original order and suppress fallback copies only with matching agent, API
+  call and readable text. Missing or malformed identities remain independent;
+  opaque fields and ephemeral events never become searchable reasoning.
+
 - **Continue: retain selected-source isolation for remote file events.**
   Validate the original provider identity and exact filename before reading a
   copied snapshot, reject malformed or symlinked selections, and keep an exact

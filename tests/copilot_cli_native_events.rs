@@ -550,7 +550,7 @@ fn vanished_source_emits_no_partial_history_or_completion() {
         completed += 1;
         Ok(())
     };
-    CopilotCliConnector::new()
+    let error = CopilotCliConnector::new()
         .scan_with_source_boundaries(
             &context(&source),
             &mut SourceScanHooks {
@@ -562,7 +562,11 @@ fn vanished_source_emits_no_partial_history_or_completion() {
                 Ok(())
             },
         )
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::NotFound
+    );
     assert_eq!(emitted, 0);
     assert_eq!(completed, 0);
 }
@@ -596,5 +600,332 @@ fn dotted_legacy_message_types_survive_without_a_chronicle_envelope() {
                 ("tool", "Legacy dotted output"),
             ]
         );
+    }
+}
+
+fn write_reasoning_sources(base: &Path, session: &str, events: &[Value]) -> [PathBuf; 2] {
+    let jsonl = write_events(base, session, events);
+    let snapshot = base
+        .join(".copilot/history-session-state")
+        .join(format!("{session}.json"));
+    fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+    fs::write(&snapshot, json!({"events": events}).to_string()).unwrap();
+    [jsonl, snapshot]
+}
+
+#[test]
+fn native_reasoning_text_keeps_thinking_only_turns_across_scan_apis() {
+    // The pinned native schema stores readable reasoningText separately from
+    // opaque reasoning/signatures, with apiCallId linking its timeline event.
+    let temp = tempfile::tempdir().unwrap();
+    let row = event(
+        "assistant.message",
+        "thinking-only",
+        json!({
+            "messageId": "message-1", "apiCallId": "call-1", "model": "gpt-5",
+            "content": "", "reasoningText": "Check the source before deciding.",
+            "reasoningOpaque": "opaque-must-not-be-searchable",
+            "encryptedContent": "encrypted-must-not-be-searchable",
+            "reasoningBlocks": {"provider": "openai", "blocks": [
+                {"type": "reasoning", "encrypted_content": "encrypted-block"}
+            ]}
+        }),
+    );
+    for source in write_reasoning_sources(temp.path(), "thinking", std::slice::from_ref(&row)) {
+        let connector = CopilotCliConnector::new();
+        let ctx = context(&source);
+        let collected = connector.scan(&ctx).unwrap();
+        assert_eq!(collected.len(), 1);
+        let conversation = &collected[0];
+        assert_eq!(conversation.messages.len(), 1);
+        let message = &conversation.messages[0];
+        assert_eq!(message.idx, 0);
+        assert_eq!(message.role, "assistant");
+        assert_eq!(
+            message.content,
+            "[Thinking] Check the source before deciding."
+        );
+        assert_eq!(message.extra, row);
+        assert!(message.invocations.is_empty());
+        let usage = extract_tokens_for_agent(
+            "copilot_cli",
+            &message.extra,
+            &message.content,
+            &message.role,
+        );
+        assert_eq!(usage.model_name.as_deref(), Some("gpt-5"));
+        assert_eq!(usage.tool_call_count, 0);
+
+        let mut emitted = Vec::new();
+        let mut completed = Vec::new();
+        let mut complete = |receipt: &franken_agent_detection::SourceCompletion| {
+            completed.push((
+                receipt.source.source_path.clone(),
+                receipt.conversations_emitted,
+            ));
+            Ok(())
+        };
+        connector
+            .scan_with_source_boundaries(
+                &ctx,
+                &mut SourceScanHooks {
+                    should_scan_source: None,
+                    on_source_complete: Some(&mut complete),
+                },
+                &mut |conversation| {
+                    emitted.push(conversation);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(completed, [(source, 1)]);
+        assert_eq!(
+            serde_json::to_value(emitted).unwrap(),
+            serde_json::to_value(collected).unwrap(),
+        );
+    }
+}
+
+#[test]
+fn native_reasoning_text_preserves_answers_and_tool_requests() {
+    let temp = tempfile::tempdir().unwrap();
+    let rows = [
+        event("user.message", "prompt", json!({"content": "Inspect it."})),
+        event(
+            "assistant.message",
+            "answer",
+            json!({
+                "messageId": "answer-1", "apiCallId": "answer-call",
+                "content": "The answer.", "reasoningText": "Consider the alternatives.",
+            }),
+        ),
+        event(
+            "assistant.message",
+            "tool-request",
+            json!({
+                "messageId": "tools-1", "apiCallId": "tool-call",
+                "content": "", "reasoningText": "Read the file to confirm.",
+                "toolRequests": [{"toolCallId": "read-1", "name": "read_file",
+                    "arguments": {"path": "src/lib.rs"}}],
+            }),
+        ),
+    ];
+    for source in write_reasoning_sources(temp.path(), "mixed-reasoning", &rows) {
+        let conversation = one(&source);
+        assert_eq!(conversation.title.as_deref(), Some("Inspect it."));
+        assert_eq!(conversation.messages.len(), 3);
+        assert_eq!(
+            conversation.messages[1].content,
+            "[Thinking] Consider the alternatives.\nThe answer."
+        );
+        let tool = &conversation.messages[2];
+        assert_eq!(
+            tool.content,
+            "[Thinking] Read the file to confirm.\n[Tool: read_file]"
+        );
+        assert_eq!(tool.invocations.len(), 1);
+        assert_eq!(tool.invocations[0].call_id.as_deref(), Some("read-1"));
+        assert_eq!(
+            tool.invocations[0].arguments,
+            Some(json!({"path": "src/lib.rs"}))
+        );
+        assert_eq!(
+            extract_tokens_for_agent("copilot_cli", &tool.extra, &tool.content, &tool.role)
+                .tool_call_count,
+            1
+        );
+    }
+}
+
+#[test]
+fn native_reasoning_event_owns_its_correlated_text_in_either_journal_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let reasoning = event(
+        "assistant.reasoning",
+        "timeline-reasoning",
+        json!({
+            "apiCallId": "call-1", "reasoningId": "reasoning-1", "content": "Read the evidence."
+        }),
+    );
+    for reverse in [false, true] {
+        for answer in ["", "Here is the answer."] {
+            let fallback = event(
+                "assistant.message",
+                "answer",
+                json!({
+                    "messageId": "answer-1", "apiCallId": "call-1",
+                    "content": answer, "reasoningText": "Read the evidence."
+                }),
+            );
+            let mut rows = vec![reasoning.clone(), fallback];
+            if reverse {
+                rows.reverse();
+            }
+            for source in write_reasoning_sources(temp.path(), "correlated", &rows) {
+                let conversation = one(&source);
+                let expected_ids = if answer.is_empty() {
+                    vec!["timeline-reasoning"]
+                } else if reverse {
+                    vec!["answer", "timeline-reasoning"]
+                } else {
+                    vec!["timeline-reasoning", "answer"]
+                };
+                assert_eq!(
+                    conversation
+                        .messages
+                        .iter()
+                        .map(|message| message.extra["id"].as_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    expected_ids
+                );
+                assert_eq!(
+                    conversation
+                        .messages
+                        .iter()
+                        .filter(|message| message.content.contains("Read the evidence."))
+                        .count(),
+                    1
+                );
+                for (idx, message) in conversation.messages.iter().enumerate() {
+                    assert_eq!(message.idx, i64::try_from(idx).unwrap());
+                    if message.extra["id"] == "timeline-reasoning" {
+                        assert_eq!(message.extra, reasoning);
+                        assert_eq!(message.content, "Read the evidence.");
+                    } else {
+                        assert_eq!(message.content, answer);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_reasoning_is_independent_without_matching_agent_call_and_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut rows = vec![event(
+        "assistant.reasoning",
+        "original",
+        json!({
+            "apiCallId": "call-1", "content": "Check again."
+        }),
+    )];
+    for (id, api_call, agent, text) in [
+        ("another-call", json!("call-2"), Value::Null, "Check again."),
+        (
+            "another-agent",
+            json!("call-1"),
+            json!("child-agent"),
+            "Check again.",
+        ),
+        ("unknown-call", Value::Null, Value::Null, "Check again."),
+        ("blank-call", json!("  "), Value::Null, "Check again."),
+        ("unknown-agent", json!("call-1"), json!(17), "Check again."),
+        ("blank-agent", json!("call-1"), json!("  "), "Check again."),
+        (
+            "other-reasoning",
+            json!("call-1"),
+            Value::Null,
+            "A different explanation.",
+        ),
+    ] {
+        let mut row = event(
+            "assistant.message",
+            id,
+            json!({
+                "messageId": id, "apiCallId": api_call, "content": "", "reasoningText": text
+            }),
+        );
+        row["agentId"] = agent;
+        rows.push(row);
+    }
+    for source in write_reasoning_sources(temp.path(), "separate-calls", &rows) {
+        let conversation = one(&source);
+        assert_eq!(conversation.messages.len(), rows.len());
+        for (message, original) in conversation.messages.iter().zip(&rows) {
+            assert_eq!(message.extra, *original);
+            assert!(!message.content.trim().is_empty());
+        }
+    }
+}
+
+#[test]
+fn repeated_native_response_chunks_keep_reasoning_once_without_losing_answers() {
+    let temp = tempfile::tempdir().unwrap();
+    let rows: Vec<_> = ["First answer.", "Second answer."]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, content)| {
+            event(
+                "assistant.message",
+                &format!("chunk-{idx}"),
+                json!({
+                    "messageId": format!("message-{idx}"), "apiCallId": "split-response",
+                    "chunkIndex": idx, "chunkCount": 2, "content": content,
+                    "reasoningText": "Consider both parts."
+                }),
+            )
+        })
+        .collect();
+    for source in write_reasoning_sources(temp.path(), "chunks", &rows) {
+        let conversation = one(&source);
+        assert_eq!(conversation.messages.len(), 2);
+        assert_eq!(
+            conversation.messages[0].content,
+            "[Thinking] Consider both parts.\nFirst answer."
+        );
+        assert_eq!(conversation.messages[1].content, "Second answer.");
+    }
+}
+
+#[test]
+fn opaque_transient_or_invalid_reasoning_never_becomes_searchable_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut rows = vec![event(
+        "user.message",
+        "prompt",
+        json!({"content": "Explain."}),
+    )];
+    for (idx, reasoning) in [
+        Value::Null,
+        json!(" \t"),
+        json!({"text": "not readable text"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rows.push(event(
+            "assistant.message",
+            &format!("opaque-{idx}"),
+            json!({
+                "messageId": format!("opaque-message-{idx}"), "content": "",
+                "reasoningText": reasoning, "reasoningOpaque": "opaque-data",
+                "encryptedContent": "encrypted-data",
+                "reasoningBlocks": {"provider": "anthropic", "blocks": [
+                    {"type": "redacted_thinking", "data": "opaque-block", "text": "not-readable"}
+                ]}
+            }),
+        ));
+    }
+    let mut transient = event(
+        "assistant.message",
+        "transient",
+        json!({
+            "messageId": "transient-message", "content": "", "reasoningText": "Transient preview."
+        }),
+    );
+    transient["ephemeral"] = json!(true);
+    rows.push(transient);
+    rows.push(event(
+        "assistant.usage",
+        "usage",
+        json!({
+            "reasoningText": "Usage metadata is not reasoning.", "outputTokens": 900
+        }),
+    ));
+    for source in write_reasoning_sources(temp.path(), "opaque", &rows) {
+        let conversation = one(&source);
+        assert_eq!(conversation.messages.len(), 1);
+        assert_eq!(conversation.messages[0].content, "Explain.");
     }
 }

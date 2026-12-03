@@ -261,6 +261,13 @@ notifications do not count again. Native deltas and ephemeral telemetry are
 excluded from the searchable timeline, while legacy top-level event aliases
 and explicit tool/system roles remain supported.
 
+Readable `assistant.message.data.reasoningText` remains searchable, including
+reasoning-only turns and replies containing tool requests. A native
+`assistant.reasoning` event keeps its position and identity; identical fallback
+text is omitted only when the agent and nonblank API call ID establish the
+same response. Different or unknown call/agent identities remain independent.
+Opaque and encrypted reasoning fields do not become searchable text.
+
 Native Copilot responses retain whole-turn output usage after append-log replay,
 once per assistant response. Valid `modelTotals` take precedence over saved
 `completionTokens`, including explicit zero totals. Per-model input, cache and
