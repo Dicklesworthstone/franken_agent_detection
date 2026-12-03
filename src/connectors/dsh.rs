@@ -6,9 +6,10 @@ mod records;
 use anyhow::Result;
 
 pub(crate) use discovery::detect_paths;
-use discovery::{Candidate, sources};
+use discovery::{Candidate, Source, sources};
 use records::Session;
 
+use super::source_read::{SourceFailures, SourceSnapshot};
 use super::{
     Connector, DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks, file_modified_since, franken_detection_for_connector,
@@ -26,9 +27,22 @@ impl DshConnector {
 }
 
 fn admitted(candidate: &Candidate) -> bool {
-    reader::header(&candidate.path)
-        .and_then(|header| candidate.check_header(&header))
-        .is_ok()
+    admit(candidate).is_ok()
+}
+
+fn admit(candidate: &Candidate) -> Result<()> {
+    reader::header(&candidate.path).and_then(|header| candidate.check_header(&header))
+}
+
+fn check_source(snapshot: &SourceSnapshot, source: &Source) -> Result<()> {
+    snapshot.check(&source.candidate.path)?;
+    if !source.candidate.still_current() {
+        return Err(std::io::Error::other(
+            "DeepSeek session generation changed during scanning; retry required",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 impl Connector for DshConnector {
@@ -45,11 +59,19 @@ impl Connector for DshConnector {
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
-        Ok(sources(ctx)?
-            .into_iter()
-            .filter(|s| admitted(&s.candidate))
-            .map(|s| s.file)
-            .collect())
+        let mut discovered = Vec::new();
+        let mut failures = SourceFailures::default();
+        for source in sources(ctx)? {
+            match admit(&source.candidate) {
+                Ok(()) => discovered.push(source.file),
+                Err(error) if reader::is_source_failure(&error) => {
+                    failures.record(&source.candidate.path, error);
+                }
+                Err(_) => {}
+            }
+        }
+        failures.finish("dsh")?;
+        Ok(discovered)
     }
 
     fn scan(&self, ctx: &ScanContext) -> Result<Vec<NormalizedConversation>> {
@@ -75,12 +97,24 @@ impl Connector for DshConnector {
         hooks: &mut SourceScanHooks<'_>,
         emit: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
+        let mut failures = SourceFailures::default();
         for source in sources(ctx)? {
+            let snapshot = SourceSnapshot::capture(&source.file);
             if !hooks.should_scan(&source.file) {
                 continue;
             }
             ctx.tick();
             let path = &source.candidate.path;
+            let snapshot = match snapshot.and_then(|snapshot| {
+                check_source(&snapshot, &source)?;
+                Ok(snapshot)
+            }) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    failures.record(path, error);
+                    continue;
+                }
+            };
             let mut session: Option<Session> = None;
             let read = reader::visit(path, |row| {
                 if let Some(session) = &mut session {
@@ -94,17 +128,24 @@ impl Connector for DshConnector {
             let status = match read {
                 Ok(status) => status,
                 Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "skipped incompatible or unreadable DeepSeek session");
+                    if reader::is_source_failure(&error) {
+                        failures.record(path, error);
+                    } else if let Err(changed) = check_source(&snapshot, &source) {
+                        failures.record(path, changed);
+                    } else {
+                        tracing::warn!(path = %path.display(), %error, "skipped incompatible DeepSeek session");
+                    }
                     continue;
                 }
             };
             if !status.complete {
                 tracing::warn!(path = %path.display(), "DeepSeek session has an incomplete trailing append");
             }
-            let Some(session) = session else { continue };
-            if source.file.fs_metadata_changed() || !source.candidate.still_current() {
+            if let Err(error) = check_source(&snapshot, &source) {
+                failures.record(path, error);
                 continue;
             }
+            let Some(session) = session else { continue };
             let conversation = session.finish();
             let count = usize::from(conversation.is_some());
             if let Some(mut conversation) = conversation {
@@ -112,10 +153,11 @@ impl Connector for DshConnector {
                 source.root.apply_workspace_rewrite(&mut conversation);
                 emit(conversation)?;
             }
-            if status.complete
-                && !source.file.fs_metadata_changed()
-                && source.candidate.still_current()
-            {
+            if let Err(error) = check_source(&snapshot, &source) {
+                failures.record(path, error);
+                continue;
+            }
+            if status.complete {
                 hooks.complete(&SourceCompletion {
                     source: source.file,
                     required_sidecars: Vec::new(),
@@ -123,6 +165,6 @@ impl Connector for DshConnector {
                 })?;
             }
         }
-        Ok(())
+        failures.finish("dsh")
     }
 }

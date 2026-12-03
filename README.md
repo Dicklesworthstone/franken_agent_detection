@@ -799,6 +799,11 @@ DeepSeek Harness selects the latest session generation and reads each complete a
 A torn final frame still yields the earlier conversation. The scanner withholds source
 completion so the next scan can pick up the finished append. A corrupt frame or
 an unsupported required record prevents that session from being emitted.
+Actual source I/O failures, premature filesystem EOF, and sources replaced or
+changed during scanning request a retry after healthy siblings have streamed.
+Consumer cancellation stops immediately. A static incomplete compressed append
+remains recoverable; decoder checksum failures keep the existing format-skip
+behavior.
 
 SQLite stores are read with [FrankenSQLite](https://crates.io/crates/fsqlite)
 opened read-only inside one read transaction, so a live WAL is seen as one

@@ -89,6 +89,13 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **DeepSeek Harness: report retryable source failures.** Preserve underlying
+  filesystem errors and report them after healthy siblings stream; detect
+  replacement or mutation before reading, delivery and completion. Stop
+  immediately on consumer cancellation. Distinguish actual filesystem failures
+  and premature EOF from corrupt frames and static incomplete appends, so only
+  genuine torn-frame recovery yields a committed prefix without a receipt.
+
 - **Pi durable: reconstruct and certify complete source bundles.** Discover
   active committed `pi.agent` documents, honor their exclusions before reading,
   and refresh history after document-only repairs or exact document/WAL events,
