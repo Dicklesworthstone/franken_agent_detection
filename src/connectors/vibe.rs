@@ -17,11 +17,12 @@ use walkdir::WalkDir;
 
 use std::collections::HashSet;
 
-use super::jsonl::JsonlLines;
+use super::jsonl::{JsonlLines, is_jsonl_read_limit_error};
 use super::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks,
 };
+use super::source_read::{SourceFailures, SourceSnapshot};
 use super::utils::{
     dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, unwrap_skill_invocations,
 };
@@ -338,24 +339,33 @@ impl VibeConnector {
         source: &mirror::SessionRoot,
         source_path: &Path,
         reader: impl std::io::BufRead,
-    ) -> Option<NormalizedConversation> {
+    ) -> Result<Option<NormalizedConversation>> {
+        Self::parse_session_lines(source, source_path, JsonlLines::new(reader))
+    }
+
+    fn parse_session_lines(
+        source: &mirror::SessionRoot,
+        source_path: &Path,
+        lines: impl IntoIterator<Item = std::io::Result<String>>,
+    ) -> Result<Option<NormalizedConversation>> {
         let external_id = source.external_id(source_path);
 
         let mut messages = Vec::new();
         let mut started_at: Option<i64> = None;
         let mut ended_at: Option<i64> = None;
 
-        for line_res in JsonlLines::new(reader) {
+        for line_res in lines {
             let line = match line_res {
                 Ok(line) => line,
-                Err(error) => {
+                Err(error) if is_jsonl_read_limit_error(&error) => {
                     tracing::debug!(
                         path = %source_path.display(),
                         error = %error,
-                        "vibe: discarding incomplete session after read error"
+                        "vibe: skipping session beyond the JSONL line limit"
                     );
-                    return None;
+                    return Ok(None);
                 }
+                Err(error) => return Err(error.into()),
             };
             if line.trim().is_empty() {
                 continue;
@@ -399,7 +409,7 @@ impl VibeConnector {
         }
 
         if messages.is_empty() {
-            return None;
+            return Ok(None);
         }
 
         let title = messages
@@ -425,7 +435,7 @@ impl VibeConnector {
             "source": "vibe",
         });
 
-        Some(NormalizedConversation {
+        Ok(Some(NormalizedConversation {
             agent_slug: "vibe".to_string(),
             external_id,
             title,
@@ -435,7 +445,7 @@ impl VibeConnector {
             ended_at,
             metadata,
             messages,
-        })
+        }))
     }
 }
 
@@ -485,6 +495,7 @@ impl Connector for VibeConnector {
         // Overlapping or symlink-aliased roots reach the same session file
         // twice; dedupe across ALL roots on the lossless path key.
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
+        let mut failures = SourceFailures::default();
 
         for source in roots {
             if path_is_excluded(&source.root.path, &excluded_paths) {
@@ -510,38 +521,63 @@ impl Connector for VibeConnector {
                     true,
                 )
                 .with_fs_metadata();
+                let snapshot = SourceSnapshot::capture(&discovered);
                 if !hooks.should_scan(&discovered) {
                     continue;
                 }
                 ctx.tick();
 
+                let snapshot = match snapshot.and_then(|snapshot| {
+                    snapshot.check(&file)?;
+                    Ok(snapshot)
+                }) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        failures.record(&file, error);
+                        continue;
+                    }
+                };
+
                 let file_handle = match fs::File::open(&file) {
                     Ok(f) => f,
-                    Err(e) => {
-                        tracing::debug!(
-                            path = %file.display(),
-                            error = %e,
-                            "vibe: skipping unreadable session"
-                        );
+                    Err(error) => {
+                        failures.record(&file, error.into());
                         continue;
                     }
                 };
                 let reader = std::io::BufReader::new(file_handle);
-                if let Some(mut conv) = Self::parse_session_reader(&source, &file, reader) {
-                    source.root.apply_workspace_rewrite(&mut conv);
-                    on_conversation(conv)?;
-                    if !discovered.fs_metadata_changed() {
-                        hooks.complete(&SourceCompletion {
-                            source: discovered,
-                            required_sidecars: Vec::new(),
-                            conversations_emitted: 1,
-                        })?;
+                let parsed = match Self::parse_session_reader(&source, &file, reader) {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        failures.record(&file, error);
+                        continue;
                     }
+                };
+                if let Err(error) = snapshot.check(&file) {
+                    failures.record(&file, error);
+                    continue;
+                }
+                if let Some(mut conv) = parsed {
+                    source.root.apply_workspace_rewrite(&mut conv);
+                    if let Err(error) = snapshot.check(&file) {
+                        failures.record(&file, error);
+                        continue;
+                    }
+                    on_conversation(conv)?;
+                    if let Err(error) = snapshot.check(&file) {
+                        failures.record(&file, error);
+                        continue;
+                    }
+                    hooks.complete(&SourceCompletion {
+                        source: discovered,
+                        required_sidecars: Vec::new(),
+                        conversations_emitted: 1,
+                    })?;
                 }
             }
         }
 
-        Ok(())
+        failures.finish("vibe")
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
@@ -739,6 +775,7 @@ mod tests {
         );
         let healthy =
             VibeConnector::parse_session_reader(&source, &file, std::io::Cursor::new(prefix))
+                .unwrap()
                 .expect("a clean EOF retains the complete record and ignores malformed JSON");
         assert_eq!(healthy.messages[0].content, "complete prefix");
 
@@ -748,7 +785,7 @@ mod tests {
             std::io::ErrorKind::Interrupted,
         ] {
             let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
-            let conversation = VibeConnector::parse_session_reader(
+            let error = VibeConnector::parse_session_reader(
                 &source,
                 &file,
                 FailingReader {
@@ -756,12 +793,27 @@ mod tests {
                     kind,
                     attempts: std::rc::Rc::clone(&attempts),
                 },
-            );
-            assert!(
-                conversation.is_none(),
-                "{kind:?} must discard accumulated messages"
-            );
+            )
+            .unwrap_err();
+            assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), kind);
+            assert_eq!(error.to_string(), "injected transcript read failure");
             assert_eq!(attempts.get(), 1, "the failed read must not be retried");
         }
+    }
+
+    #[test]
+    fn oversized_lines_remain_a_whole_source_admission_skip() {
+        let root = PathBuf::from(".vibe/logs/session");
+        let file = root.join("oversized/messages.jsonl");
+        let source = mirror::SessionRoot::native(ScanRoot::local(root));
+        let mut bytes = b"{\"role\":\"user\",\"content\":\"complete prefix\"}\n".to_vec();
+        bytes.extend_from_slice(&[b'x'; 256]);
+        bytes.push(b'\n');
+        let lines = JsonlLines::with_line_byte_limit(std::io::Cursor::new(bytes), 128);
+        assert!(
+            VibeConnector::parse_session_lines(&source, &file, lines)
+                .unwrap()
+                .is_none()
+        );
     }
 }

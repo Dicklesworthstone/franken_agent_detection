@@ -209,6 +209,34 @@ pub fn parse_jsonl_line(line: &str) -> impl Iterator<Item = Value> + use<> {
 /// Default maximum physical JSONL line, including its LF/CRLF terminator (100 MiB).
 pub const MAX_JSONL_LINE_BYTES: u64 = super::utils::MAX_SCAN_FILE_BYTES;
 
+#[derive(Debug)]
+struct JsonlReadLimitError {
+    scope: &'static str,
+    byte_limit: u64,
+}
+
+impl std::fmt::Display for JsonlReadLimitError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "JSONL {} exceeds the {} byte read limit",
+            self.scope, self.byte_limit
+        )
+    }
+}
+
+impl std::error::Error for JsonlReadLimitError {}
+
+/// Distinguish an admission limit from an underlying reader's `InvalidData`.
+/// Callers that historically skipped oversized sources can keep doing so
+/// without hiding a genuine filesystem failure with the same error kind.
+#[must_use]
+pub(crate) fn is_jsonl_read_limit_error(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<JsonlReadLimitError>())
+}
+
 /// Read UTF-8 lines, skipping corrupt records but stopping at reader failures.
 ///
 /// The default bounds each physical line, preserving large histories composed
@@ -300,10 +328,10 @@ impl<R: BufRead> JsonlLines<R> {
                 };
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!(
-                        "JSONL {scope} exceeds the {} byte read limit",
-                        self.byte_limit
-                    ),
+                    JsonlReadLimitError {
+                        scope,
+                        byte_limit: self.byte_limit,
+                    },
                 ));
             }
             bytes.extend_from_slice(&inspected[..consumed]);
@@ -368,6 +396,21 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+
+    #[test]
+    fn admission_limits_are_distinct_from_reader_invalid_data() {
+        for mut lines in [
+            JsonlLines::with_line_byte_limit(Cursor::new(b"12345\n"), 4),
+            JsonlLines::with_byte_limit(Cursor::new(b"12345\n"), 4),
+        ] {
+            let error = lines.next().unwrap().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert!(is_jsonl_read_limit_error(&error));
+            let reader_error = io::Error::new(ErrorKind::InvalidData, error.to_string());
+            assert!(!is_jsonl_read_limit_error(&reader_error));
+            assert!(lines.next().is_none());
+        }
+    }
 
     #[test]
     fn recovery_finds_record_start_before_the_parse_error_and_keeps_exact_bytes() {
