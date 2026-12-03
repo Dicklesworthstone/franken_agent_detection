@@ -424,6 +424,76 @@ fn goose_database_and_jsonl_directory_fallbacks_are_independent() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn native_data_and_config_locations_are_detected_without_provider_overrides() {
+    run_cases(
+        "goose",
+        &[
+            (
+                &[("XDG_DATA_HOME", "data")],
+                &["data/goose/sessions"],
+                &[],
+                &["data/goose/sessions"],
+            ),
+            (
+                &[("XDG_DATA_HOME", "missing")],
+                &["home/.local/share/goose/sessions"],
+                &[],
+                &["home/.local/share/goose/sessions"],
+            ),
+            (
+                &[("XDG_DATA_HOME", "data")],
+                &["data/goose/sessions", "home/.local/share/goose/sessions"],
+                &[],
+                &["data/goose/sessions", "home/.local/share/goose/sessions"],
+            ),
+        ],
+    );
+    for key in ["XDG_DATA_HOME", "XDG_CONFIG_HOME"] {
+        run_cases(
+            "opencode",
+            &[
+                (
+                    &[(key, "redirected")],
+                    &[],
+                    &["redirected/opencode/opencode.db"],
+                    &["redirected/opencode/opencode.db", "redirected/opencode"],
+                ),
+                (
+                    &[(key, "redirected")],
+                    &["redirected/opencode/storage"],
+                    &[],
+                    &["redirected/opencode"],
+                ),
+                (
+                    &[(key, "missing")],
+                    &["home/.local/share/opencode"],
+                    &[],
+                    &["home/.local/share/opencode"],
+                ),
+            ],
+        );
+    }
+    run_cases(
+        "opencode",
+        &[(
+            &[
+                ("XDG_DATA_HOME", "redirected"),
+                ("XDG_CONFIG_HOME", "redirected"),
+                ("OPENCODE_SQLITE_DB", "selected.db"),
+            ],
+            &[],
+            &["redirected/opencode/opencode.db", "selected.db"],
+            &[
+                "selected.db",
+                "redirected/opencode/opencode.db",
+                "redirected/opencode",
+            ],
+        )],
+    );
+}
+
 #[test]
 fn cursor_projects_replace_agent_history_and_preserve_composer_probes() {
     run_cases(

@@ -538,6 +538,22 @@ fn opencode_missing_or_blank_overrides_preserve_default_stores() {
     );
 }
 
+#[cfg(all(feature = "opencode", target_os = "linux"))]
+#[test]
+fn opencode_platform_stores_cross_the_detection_gate() {
+    for variable in ["XDG_DATA_HOME", "XDG_CONFIG_HOME"] {
+        let fixture = Fixture::new("opencode");
+        let platform = fixture.path("platform");
+        let db = fixture.store("platform/opencode", "platform-db");
+        write_opencode_legacy(&platform.join("opencode/storage"), "platform-json");
+        fixture.run(
+            &[(variable, platform.into())],
+            &["platform-db", "platform-json"],
+            Some(&db),
+        );
+    }
+}
+
 #[cfg(feature = "hermes")]
 #[test]
 fn hermes_configured_database_precedes_home_and_falls_back_when_missing() {
@@ -661,6 +677,36 @@ fn goose_explicit_database_survives_an_absent_path_root() {
         ],
         &["custom", "legacy"],
         None,
+    );
+}
+
+#[cfg(all(feature = "goose", target_os = "linux"))]
+#[test]
+fn goose_platform_store_crosses_the_detection_gate() {
+    let fixture = Fixture::new("goose");
+    let platform = fixture.path("platform");
+    fixture.store("platform/goose/sessions", "platform-db");
+    let sessions = platform.join("goose/sessions");
+    write_json(
+        &sessions.join("platform-json.jsonl"),
+        &json!({"role": "user", "content": "platform-json"}),
+    );
+    fixture.run(
+        &[("XDG_DATA_HOME", platform.clone().into())],
+        &["platform-db", "platform-json"],
+        Some(&sessions),
+    );
+    // A configured database and the independently resolved JSONL directory
+    // must still coexist when the latter lives outside the HOME fallbacks.
+    let selected = fixture.store("selected", "selected");
+    fixture.run_with_handoff(
+        &[
+            ("XDG_DATA_HOME", platform.into()),
+            ("GOOSE_SQLITE_DB", selected.into()),
+        ],
+        &["platform-json", "selected"],
+        None,
+        &["selected"],
     );
 }
 

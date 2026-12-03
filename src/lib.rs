@@ -1185,10 +1185,18 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
             out.extend(copilot_roots::native_history_roots());
         }
         "goose" => {
+            // The connector checks the platform data directory before the
+            // HOME fallbacks. On Linux this honors XDG_DATA_HOME; on macOS
+            // and Windows it reaches the native application-data store.
+            if let Some(data) = dirs::data_local_dir() {
+                out.push(data.join("goose/sessions"));
+            }
             maybe_push(&mut out, &[".local", "share", "goose", "sessions"]);
             maybe_push(&mut out, &[".config", "goose"]);
             maybe_push(&mut out, &[".goose", "sessions"]);
             maybe_push(&mut out, &[".goose"]);
+            let mut seen = HashSet::new();
+            out.retain(|path| seen.insert(path.clone()));
         }
         "grok" => {
             // xAI Grok CLI / Grok Build TUI keep their state under ~/.grok/.
@@ -1250,6 +1258,19 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
             maybe_push(&mut out, &[".local", "share", "opencode"]);
             maybe_push(&mut out, &[".config", "opencode", "opencode.db"]);
             maybe_push(&mut out, &[".config", "opencode"]);
+            // SQLite and legacy storage also use platform-native data and
+            // config directories. Omitting these would let direct scans find
+            // histories that a detection-gated host never attempts to read.
+            for root in [dirs::data_local_dir(), dirs::config_dir()]
+                .into_iter()
+                .flatten()
+            {
+                for candidate in [root.join("opencode/opencode.db"), root.join("opencode")] {
+                    if !out.contains(&candidate) {
+                        out.push(candidate);
+                    }
+                }
+            }
         }
         "openclaw" => {
             maybe_push(&mut out, &[".openclaw"]);
