@@ -247,15 +247,39 @@ impl PrimeAgentConnector {
             }
         } else {
             for scan_root in &ctx.scan_roots {
+                if scan_root.origin.is_remote() && scan_root.mirrored_source_path.is_some() {
+                    // Explicit transport identity owns the selection. Probing
+                    // the container as a local home would import unrelated
+                    // native-looking siblings and lose individually copied
+                    // transcripts.
+                    if let Some(file) =
+                        scan_root.mirrored_file_in_store(&[".prime", "agent", "sessions"])
+                        && file
+                            .path
+                            .extension()
+                            .and_then(|extension| extension.to_str())
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
+                    {
+                        roots.push(file);
+                    } else if let Some(path) =
+                        scan_root.mirrored_store(&[".prime", "agent", "sessions"])
+                    {
+                        roots.push(scan_root.with_path(path));
+                    }
+                    continue;
+                }
                 let mut expanded = Vec::new();
                 Self::append_explicit_roots(&mut expanded, &scan_root.path, &session_dirs);
-                if let Some(path) = scan_root.mirrored_store(&[".prime", "agent", "sessions"]) {
-                    expanded.push(path);
-                }
                 roots.extend(expanded.into_iter().map(|path| scan_root.with_path(path)));
             }
         }
-        roots.sort_by(|a, b| a.path.cmp(&b.path));
+        roots.sort_by(|a, b| {
+            b.path
+                .components()
+                .count()
+                .cmp(&a.path.components().count())
+                .then_with(|| a.path.cmp(&b.path))
+        });
         roots.dedup_by(|a, b| a.path == b.path);
         roots
     }

@@ -100,6 +100,13 @@ several conversations; if it changes during delivery, the connector stops
 emitting that file, withholds its completion receipt, and continues healthy
 sibling files before reporting the failure.
 
+Prime Agent remote mirrors accept exact copied session files, selected stores
+and project subtrees, and whole-home copies. The original remote selection
+controls admission: missing, malformed, foreign, excluded or symlinked
+selections stay empty instead of importing other histories from the transport
+container. Overlapping selections retain the most specific source's provenance
+and workspace mappings, consistently across discovery, streaming and receipts.
+
 Pi and OMP also ingest individually copied JSONL sessions and subagent files
 inside remote mirror containers. Selected OMP profile directories retain their
 profile names in both native and XDG layouts, including legacy direct histories.

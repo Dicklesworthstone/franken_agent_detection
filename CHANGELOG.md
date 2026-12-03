@@ -89,6 +89,13 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Prime Agent: ingest exactly the selected remote history.** Read individually
+  copied sessions, selected stores/project subtrees and whole-home copies.
+  Qualified remote identity prevents fallback into unrelated transport
+  histories, including missing, foreign, malformed and symlinked selections.
+  Preserve the most specific source's provenance and workspace mappings across
+  discovery, streaming and completion receipts.
+
 - **DeepSeek Harness: report retryable source failures.** Preserve underlying
   filesystem errors and report them after healthy siblings stream; detect
   replacement or mutation before reading, delivery and completion. Stop
