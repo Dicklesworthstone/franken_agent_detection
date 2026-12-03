@@ -77,7 +77,8 @@ chatgpt = ["connectors", "dep:aes-gcm", "dep:base64"]
 # Antigravity: optional titles/workspaces/parents from conversation_summaries.db.
 # JSONL transcripts and annotation titles remain available with `connectors`.
 antigravity-sqlite = ["connectors", "dep:frankensqlite", "dep:asupersync"]
-# Cursor: SQLite database access for state.vscdb
+# Cursor: optional Composer/legacy state.vscdb access.
+# Native Agent JSONL transcripts remain available with `connectors`.
 cursor = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
 # OpenCode: SQLite database access for v1.2+ opencode.db
 opencode = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]

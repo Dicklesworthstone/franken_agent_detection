@@ -1,13 +1,17 @@
 //! Cursor database roots, including transport containers with lost parent names.
 
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+#[cfg(any(feature = "cursor", test))]
+use std::path::PathBuf;
+use std::path::{Component, Path};
 
+#[cfg(any(feature = "cursor", test))]
 use super::ScanRoot;
 
 /// Enumerate only the documented workspace level; never walk project trees.
 /// Local callers retain their existing symlink behavior. Mirror callers apply
 /// the stricter transport-boundary check below before admitting each file.
+#[cfg(any(feature = "cursor", test))]
 pub(super) fn workspace_db_files(base: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let direct = base.join("state.vscdb");
@@ -31,6 +35,7 @@ pub(super) fn workspace_db_files(base: &Path) -> Vec<PathBuf> {
 /// `Some`, even when empty, means an explicitly identified Cursor transport
 /// container was handled. Do not fall back through a rejected symlink or let
 /// the container's unrelated children expand the requested provider scope.
+#[cfg(any(feature = "cursor", test))]
 pub(super) fn mirrored_db_files(root: &ScanRoot) -> Option<Vec<PathBuf>> {
     if !root.origin.is_remote() {
         return None;

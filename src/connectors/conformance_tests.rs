@@ -307,7 +307,6 @@ mod conformance {
             let _ = crate::CodebuffConnector::new();
             #[cfg(feature = "crush")]
             let _ = crate::CrushConnector::new();
-            #[cfg(feature = "cursor")]
             let _ = crate::CursorConnector::new();
             #[cfg(feature = "goose")]
             let _ = crate::GooseConnector::new();
@@ -1166,6 +1165,18 @@ mod conformance {
                     {
                         return None;
                     }
+                }
+                #[cfg(not(feature = "cursor"))]
+                "cursor" => {
+                    let transcript =
+                        base.join(".cursor/projects/project/agent-transcripts/c1.jsonl");
+                    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+                    fs::write(
+                        &transcript,
+                        serde_json::json!({"role": "user", "content": "Hello Cursor"}).to_string(),
+                    )
+                    .expect("write Cursor Agent transcript");
+                    transcript
                 }
                 #[cfg(feature = "cursor")]
                 "cursor" => {

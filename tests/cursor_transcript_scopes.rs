@@ -1,4 +1,4 @@
-#![cfg(feature = "cursor")]
+#![cfg(feature = "connectors")]
 
 //! Native Cursor JSONL layouts, including delegated histories and exact watches.
 //! The content shape extends the existing Cursor fixtures. Separate child
@@ -644,4 +644,57 @@ fn copied_subagent_symlinks_cannot_escape_the_selected_transport() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn base_connector_registry_ingests_native_cursor_transcripts() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp
+        .path()
+        .join(".cursor/projects/project/agent-transcripts/native.jsonl");
+    transcript(&path, "available with the base connectors feature");
+    let (_, factory) = franken_agent_detection::get_connector_factories()
+        .into_iter()
+        .find(|(slug, _)| *slug == "cursor")
+        .expect("Cursor JSONL is registered in the base connector build");
+    let conversations = factory().scan(&context(&path)).unwrap();
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].agent_slug, "cursor");
+    assert_eq!(
+        conversations[0].messages[0].content,
+        "available with the base connectors feature"
+    );
+    assert_eq!(conversations[0].messages[1].invocations[0].name, "Read");
+}
+
+#[cfg(not(feature = "cursor"))]
+#[test]
+fn base_connector_does_not_read_sqlite_or_broaden_database_watches() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp
+        .path()
+        .join(".config/Cursor/User/globalStorage/state.vscdb");
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    fs::write(
+        &database,
+        b"SQLite must not be opened without the cursor feature",
+    )
+    .unwrap();
+    let path = temp
+        .path()
+        .join(".cursor/projects/project/agent-transcripts/native.jsonl");
+    transcript(&path, "native JSONL still works alongside a database");
+    let connector = CursorConnector::new();
+    let all = context(temp.path());
+    assert_eq!(connector.scan(&all).unwrap().len(), 1);
+    assert_eq!(primary_paths(&all), BTreeSet::from([path]));
+    for selected in [database.clone(), database.with_file_name("state.vscdb-wal")] {
+        assert!(connector.scan(&context(&selected)).unwrap().is_empty());
+        assert!(
+            connector
+                .discover_source_files(&context(&selected))
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

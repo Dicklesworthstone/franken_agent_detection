@@ -1,5 +1,8 @@
 //! Connector for Cursor IDE chat history.
 //!
+//! Native Agent JSONL transcripts are available with `connectors`. The optional
+//! `cursor` feature additionally reads Composer and legacy SQLite histories.
+//!
 //! Cursor stores chat history in SQLite databases (state.vscdb) within:
 //! - macOS: ~/Library/Application Support/Cursor/User/globalStorage/
 //! - macOS workspaces: ~/Library/Application Support/Cursor/User/workspaceStorage/{id}/
@@ -28,35 +31,46 @@
 mod agent_transcripts;
 mod storage_roots;
 
-use std::collections::{HashMap, HashSet};
+#[cfg(feature = "cursor")]
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+#[cfg(feature = "cursor")]
+use anyhow::Context;
+use anyhow::Result;
+#[cfg(feature = "cursor")]
 use frankensqlite::compat::{OpenFlags, RowExt};
+#[cfg(feature = "cursor")]
 use frankensqlite::params;
 
 use super::jsonl::JsonlLines;
-use super::sqlite_source::{SqliteSource, database_for_wal, sidecar_path};
+use super::sqlite_source::database_for_wal;
+#[cfg(feature = "cursor")]
+use super::sqlite_source::{SqliteSource, sidecar_path};
+#[cfg(feature = "cursor")]
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
 use serde_json::{Map, Value};
-use walkdir::WalkDir;
 
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
+#[cfg(feature = "cursor")]
+use super::utils::unwrap_skill_invocations;
 use super::utils::{
     MAX_SCAN_FILE_BYTES, dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env,
-    path_is_excluded, read_capped, unwrap_skill_invocations,
+    path_is_excluded, read_capped,
 };
 use super::{
     Connector, extract_invocations_from_content_blocks, file_modified_since, flatten_content,
     franken_detection_for_connector, parse_timestamp,
 };
-use crate::types::{
-    DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
-    reindex_messages,
-};
+use crate::types::{DetectionResult, NormalizedConversation, NormalizedMessage, reindex_messages};
+
+#[cfg(feature = "cursor")]
+use crate::types::NormalizedInvocation;
 
 /// Cursor v0.40+ bubble type constants (numeric encoding)
+#[cfg(feature = "cursor")]
 mod bubble_type {
     /// User message type in new format
     pub const USER: i64 = 1;
@@ -66,6 +80,7 @@ mod bubble_type {
 
 /// Type alias for the bubble data lookup map.
 /// Keys are bubble IDs for O(1) lookup within a composer.
+#[cfg(feature = "cursor")]
 type BubbleDataMap = HashMap<String, Value>;
 
 pub struct CursorConnector;
@@ -85,6 +100,7 @@ impl CursorConnector {
     ///
     /// For prefix `abc:`, this returns `abc;`, so
     /// `key >= prefix AND key < upper` matches all keys that start with `prefix`.
+    #[cfg(feature = "cursor")]
     fn prefix_upper_bound(prefix: &str) -> String {
         let mut upper = prefix.to_string();
         if let Some(last) = upper.pop() {
@@ -147,6 +163,7 @@ impl CursorConnector {
         database_for_wal(path).filter(|db| db.file_name().is_some_and(|name| name == "state.vscdb"))
     }
 
+    #[cfg(feature = "cursor")]
     fn append_explicit_roots(roots: &mut Vec<PathBuf>, base: &Path) {
         if Self::looks_like_base(base) {
             roots.push(base.to_path_buf());
@@ -232,6 +249,7 @@ impl CursorConnector {
     }
 
     /// Find all state.vscdb files in Cursor storage
+    #[cfg(feature = "cursor")]
     fn find_db_files(base: &Path) -> Vec<PathBuf> {
         let mut dbs = Vec::new();
 
@@ -272,6 +290,7 @@ impl CursorConnector {
         dbs
     }
 
+    #[cfg(feature = "cursor")]
     fn root_specificity(root: &ScanRoot) -> (bool, usize) {
         let path = std::fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
         (
@@ -286,6 +305,7 @@ impl CursorConnector {
         )
     }
 
+    #[cfg(feature = "cursor")]
     fn database_sources(ctx: &ScanContext, excluded: &[PathBuf]) -> Vec<SqliteSource> {
         let roots = if ctx.use_default_detection() {
             if Self::looks_like_base(&ctx.data_dir)
@@ -431,10 +451,13 @@ impl CursorConnector {
 
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
-        let mut out = Self::database_sources(ctx, &excluded_paths)
-            .iter()
-            .flat_map(|source| source.files().cloned())
-            .collect();
+        let mut out = Vec::new();
+        #[cfg(feature = "cursor")]
+        out.extend(
+            Self::database_sources(ctx, &excluded_paths)
+                .iter()
+                .flat_map(|source| source.files().cloned()),
+        );
         Self::discover_agent_sources(ctx, &excluded_paths, &mut out);
         Ok(out)
     }
@@ -442,6 +465,7 @@ impl CursorConnector {
     /// Fast existence probe for detect(): return true on the first matching
     /// Cursor DB path instead of collecting all DB files.
     #[allow(dead_code)]
+    #[cfg(feature = "cursor")]
     fn has_any_db_file(base: &Path) -> bool {
         if base.is_file() && base.file_name().is_some_and(|n| n == "state.vscdb") {
             return true;
@@ -479,6 +503,7 @@ impl CursorConnector {
     /// Returns a map keyed by bubbleId for efficient O(1) lookup.
     /// This lazy-loads only the bubbles needed for one conversation,
     /// avoiding loading all bubbles into memory.
+    #[cfg(feature = "cursor")]
     fn fetch_bubble_data_for_composer(
         conn: &Connection,
         composer_id: &str,
@@ -504,6 +529,7 @@ impl CursorConnector {
 
     /// Extract workspace from bubble data.
     /// Cursor v0.40+ stores workspaceProjectDir in bubble entries.
+    #[cfg(feature = "cursor")]
     fn extract_workspace_from_bubbles(bubble_map: &BubbleDataMap) -> Option<PathBuf> {
         for bubble in bubble_map.values() {
             // Try workspaceProjectDir first (most common)
@@ -530,6 +556,7 @@ impl CursorConnector {
 
     /// Parse a workspace URI to extract the path.
     /// Handles file:// and vscode-remote:// URIs.
+    #[cfg(feature = "cursor")]
     fn parse_workspace_uri(uri: &str) -> Option<PathBuf> {
         if let Some(path) = uri.strip_prefix("file://") {
             // URL decode
@@ -583,6 +610,7 @@ impl CursorConnector {
     /// Test compatibility helper. Connector scans select by commit freshness
     /// and pass no activity-time cutoff to the streaming reader.
     #[cfg(test)]
+    #[cfg(feature = "cursor")]
     fn extract_from_db(
         db_path: &Path,
         since_ts: Option<i64>,
@@ -597,6 +625,7 @@ impl CursorConnector {
 
     /// Only keys are collected up front. Payloads and bubbles are read for one
     /// conversation at a time within the same database snapshot.
+    #[cfg(feature = "cursor")]
     fn stream_from_db(
         db_path: &Path,
         since_ts: Option<i64>,
@@ -693,6 +722,7 @@ impl CursorConnector {
     /// - v0.2x (conversationMap): `conversationMap` → `bubbles` structure
     /// - Simple: `text`/`richText` fields only
     #[cfg(test)]
+    #[cfg(feature = "cursor")]
     fn parse_composer_data(
         key: &str,
         value: &str,
@@ -706,6 +736,7 @@ impl CursorConnector {
             .flatten()
     }
 
+    #[cfg(feature = "cursor")]
     fn read_composer_data(
         key: &str,
         value: &str,
@@ -737,6 +768,7 @@ impl CursorConnector {
         ))
     }
 
+    #[cfg(feature = "cursor")]
     fn parse_composer_value(
         key: &str,
         val: &Value,
@@ -903,6 +935,7 @@ impl CursorConnector {
         })
     }
 
+    #[cfg(feature = "cursor")]
     fn extract_bubble_invocations(bubble: &Value) -> Vec<NormalizedInvocation> {
         let parse_json_or_clone = |v: &Value| -> Value {
             v.as_str()
@@ -1000,6 +1033,7 @@ impl CursorConnector {
     /// - Content: text > rawText > content > message
     /// - Role: numeric type (1=user, 2=assistant) or string type/role
     /// - Author: modelType (new) or model (legacy)
+    #[cfg(feature = "cursor")]
     fn parse_bubble(bubble: &Value, idx: usize) -> Option<NormalizedMessage> {
         let invocations = Self::extract_bubble_invocations(bubble);
 
@@ -1109,6 +1143,7 @@ impl CursorConnector {
     }
 
     /// Parse legacy aichat data
+    #[cfg(feature = "cursor")]
     fn parse_aichat_data(
         key: &str,
         value: &str,
@@ -1573,59 +1608,67 @@ impl CursorConnector {
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
-        let mut seen_db_session_ids = HashSet::new();
-        let mut first_error = None;
-        let mut failures = 0usize;
+        #[cfg(not(feature = "cursor"))]
+        {
+            Self::scan_agent_transcripts_with_callback(ctx, &excluded_paths, on_conversation)
+        }
+        #[cfg(feature = "cursor")]
+        {
+            let mut seen_db_session_ids = HashSet::new();
+            let mut first_error = None;
+            let mut failures = 0usize;
 
-        for source in Self::database_sources(ctx, &excluded_paths) {
-            let db = &source.database.source_path;
-            ctx.tick();
-            let mut callback_failed = false;
-            let result = Self::stream_from_db(
-                db,
-                // Database/WAL freshness selected this store. Provider
-                // activity timestamps cannot detect edits to old history.
-                None,
-                &excluded_paths,
-                ctx.progress_tick.as_deref(),
-                &mut |mut conversation| {
-                    if conversation.external_id.as_ref().is_some_and(|id| {
-                        !seen_db_session_ids
-                            .insert((source.root.origin.source_id.clone(), id.clone()))
-                    }) {
-                        return Ok(());
-                    }
-                    conversation.metadata["origin"] = serde_json::to_value(&source.root.origin)?;
-                    source.root.apply_workspace_rewrite(&mut conversation);
-                    let result = on_conversation(conversation);
-                    callback_failed = result.is_err();
-                    result
-                },
-            );
-            if callback_failed {
-                return result;
-            }
-            if let Err(error) = result {
-                failures += 1;
-                tracing::warn!(
-                    path = %db.display(),
-                    error = %format_args!("{error:#}"),
-                    "cursor: failed to read selected SQLite store"
+            for source in Self::database_sources(ctx, &excluded_paths) {
+                let db = &source.database.source_path;
+                ctx.tick();
+                let mut callback_failed = false;
+                let result = Self::stream_from_db(
+                    db,
+                    // Database/WAL freshness selected this store. Provider
+                    // activity timestamps cannot detect edits to old history.
+                    None,
+                    &excluded_paths,
+                    ctx.progress_tick.as_deref(),
+                    &mut |mut conversation| {
+                        if conversation.external_id.as_ref().is_some_and(|id| {
+                            !seen_db_session_ids
+                                .insert((source.root.origin.source_id.clone(), id.clone()))
+                        }) {
+                            return Ok(());
+                        }
+                        conversation.metadata["origin"] =
+                            serde_json::to_value(&source.root.origin)?;
+                        source.root.apply_workspace_rewrite(&mut conversation);
+                        let result = on_conversation(conversation);
+                        callback_failed = result.is_err();
+                        result
+                    },
                 );
-                if first_error.is_none() {
-                    first_error = Some(
-                        error.context(format!("failed to read Cursor store {}", db.display())),
+                if callback_failed {
+                    return result;
+                }
+                if let Err(error) = result {
+                    failures += 1;
+                    tracing::warn!(
+                        path = %db.display(),
+                        error = %format_args!("{error:#}"),
+                        "cursor: failed to read selected SQLite store"
                     );
+                    if first_error.is_none() {
+                        first_error = Some(
+                            error.context(format!("failed to read Cursor store {}", db.display())),
+                        );
+                    }
                 }
             }
-        }
 
-        Self::scan_agent_transcripts_with_callback(ctx, &excluded_paths, on_conversation)?;
-        first_error.map_or(Ok(()), |error| {
-            Err(error.context(format!(
-                "cursor: failed to read {failures} selected SQLite store(s)"
-            )))
-        })
+            Self::scan_agent_transcripts_with_callback(ctx, &excluded_paths, on_conversation)?;
+            first_error.map_or(Ok(()), |error| {
+                Err(error.context(format!(
+                    "cursor: failed to read {failures} selected SQLite store(s)"
+                )))
+            })
+        }
     }
 }
 
@@ -1660,7 +1703,7 @@ impl Connector for CursorConnector {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cursor"))]
 mod tests {
     use super::*;
     use crate::connectors::scan::ScanRoot;
@@ -3640,6 +3683,7 @@ mod agent_transcript_tests {
         assert_eq!(records[1]["content"], "second valid");
     }
 
+    #[cfg(feature = "cursor")]
     #[test]
     fn parse_bubble_extracts_tool_former_data_and_tool_calls() {
         let bubble = serde_json::json!({

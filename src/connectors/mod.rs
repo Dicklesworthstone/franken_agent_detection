@@ -20,7 +20,6 @@ pub(crate) mod copilot_vscode;
 pub mod craft_agent;
 #[cfg(feature = "crush")]
 pub mod crush;
-#[cfg(feature = "cursor")]
 pub mod cursor;
 pub mod devin;
 #[cfg(feature = "dsh")]
@@ -283,7 +282,7 @@ pub fn franken_detection_for_connector(connector_slug: &str) -> Option<Detection
 /// Get all available connector factories.
 ///
 /// Returns a vec of (slug, constructor) pairs for every connector compiled into
-/// this build. Feature-gated connectors (chatgpt, cursor) are conditionally
+/// this build. Feature-gated connectors (such as chatgpt and opencode) are conditionally
 /// included based on the enabled Cargo features.
 #[must_use]
 #[allow(clippy::type_complexity)]
@@ -291,6 +290,8 @@ pub fn franken_detection_for_connector(connector_slug: &str) -> Option<Detection
 pub fn get_connector_factories() -> Vec<(&'static str, fn() -> Box<dyn Connector + Send>)> {
     let mut v: Vec<(&'static str, fn() -> Box<dyn Connector + Send>)> = vec![
         ("codex", || Box::new(codex::CodexConnector::new())),
+        // Native Agent JSONL needs no SQLite; `cursor` adds Composer databases.
+        ("cursor", || Box::new(cursor::CursorConnector::new())),
         ("cline", || Box::new(cline::ClineConnector::new())),
         ("craft_agent", || {
             Box::new(craft_agent::CraftAgentConnector::new())
@@ -350,8 +351,6 @@ pub fn get_connector_factories() -> Vec<(&'static str, fn() -> Box<dyn Connector
     v.push(("zcode", || Box::new(zcode::ZCodeConnector::new())));
     #[cfg(feature = "chatgpt")]
     v.push(("chatgpt", || Box::new(chatgpt::ChatGptConnector::new())));
-    #[cfg(feature = "cursor")]
-    v.push(("cursor", || Box::new(cursor::CursorConnector::new())));
     #[cfg(feature = "goose")]
     v.push(("goose", || Box::new(goose::GooseConnector::new())));
     #[cfg(feature = "crush")]

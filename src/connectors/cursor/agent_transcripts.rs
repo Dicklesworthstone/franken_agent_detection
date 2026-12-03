@@ -6,7 +6,7 @@
 //! parent-scoped identity must remain distinct: https://forum.cursor.com/t/176569
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use walkdir::WalkDir;
 
@@ -260,6 +260,23 @@ pub(super) fn sources(ctx: &ScanContext, excluded: &[PathBuf]) -> Vec<Source> {
             let Some(layout) = layout(&logical) else {
                 continue;
             };
+            if scope
+                .logical_base
+                .as_ref()
+                .is_some_and(|base| base.is_relative())
+            {
+                // Mirror identities are relative to `.cursor/projects`: the
+                // project is exactly one level below that store. A contents
+                // copy must not discover another embedded home/store inside
+                // an unrelated transport sibling. An exact native watcher
+                // may instead carry its absolute physical identity above.
+                let mut project_parts = layout.project_dir.components();
+                if !matches!(project_parts.next(), Some(Component::Normal(_)))
+                    || project_parts.next().is_some()
+                {
+                    continue;
+                }
+            }
             if skip_subagents && layout.parent_session_id.is_some() {
                 continue;
             }

@@ -54,7 +54,7 @@ pub use connectors::codebuff::CodebuffConnector;
 pub use connectors::craft_agent::CraftAgentConnector;
 #[cfg(feature = "crush")]
 pub use connectors::crush::CrushConnector;
-#[cfg(feature = "cursor")]
+#[cfg(feature = "connectors")]
 pub use connectors::cursor::CursorConnector;
 #[cfg(feature = "dsh")]
 pub use connectors::dsh::DshConnector;
@@ -2767,7 +2767,6 @@ mod tests {
                 ("chatgpt", cfg!(feature = "chatgpt")),
                 ("codebuff", cfg!(feature = "codebuff")),
                 ("crush", cfg!(feature = "crush")),
-                ("cursor", cfg!(feature = "cursor")),
                 ("dsh", cfg!(feature = "dsh")),
                 ("goose", cfg!(feature = "goose")),
                 ("grok_bot", cfg!(feature = "grok-bot")),

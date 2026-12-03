@@ -379,7 +379,9 @@ whole source, and marked SQLite mirrors do not scan unrelated Agent transcripts.
 Composer IDs deduplicate within `origin.source_id`, so equal IDs from different
 hosts remain independent. SQLite conversation metadata includes its origin.
 
-Cursor Agent history also includes legacy flat JSONL files, current nested
+Cursor Agent history is available with the base `connectors` feature, without
+SQLite dependencies; the `cursor` feature adds Composer and legacy database
+histories. Agent history includes legacy flat JSONL files, current nested
 transcripts, and delegated histories under `<parent>/subagents/<child>.jsonl`.
 Child conversations use `<parent>/subagents/<child>` identities and retain the
 native child and parent IDs, so a divergent top-level copy or a same-named child
@@ -853,7 +855,8 @@ cannot be covered by an earlier database-only receipt.
 | `connectors` | Connector framework and every connector that needs no extra dependencies |
 | `chatgpt` | ChatGPT desktop (including encrypted v2/v3 conversations) and explicit JSON exports |
 | `antigravity-sqlite` | Optional Antigravity summary titles, workspaces, and parent identities |
-| `cursor`, `opencode`, `goose`, `hermes`, `crush`, `devin`, `shelley` | SQLite-backed stores for those agents |
+| `cursor` | Cursor Composer/legacy SQLite history; native Agent JSONL is available with `connectors` |
+| `opencode`, `goose`, `hermes`, `crush`, `devin`, `shelley` | SQLite-backed stores for those agents |
 | `zcode` | Schema-aware ZCode CLI / Desktop SQLite transcripts |
 | `t3code` | T3 Code SQLite thread history across provider handoffs and V1/V2 migrations |
 | `openclaw-sqlite` | OpenClaw 2 per-agent SQLite transcripts (zstd events included) |
