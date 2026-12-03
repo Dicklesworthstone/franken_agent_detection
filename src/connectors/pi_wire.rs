@@ -27,6 +27,7 @@
 //!   `provider` + `modelId`); either spelling updates the tracked model.
 
 pub(crate) mod mirror;
+mod session_state;
 
 use super::jsonl::{JsonlLines, parse_jsonl_line};
 use super::utils::{
@@ -397,10 +398,17 @@ impl WireTree {
         // last tree entry in the file — walked to its root.
         let mut on_active_branch = vec![false; n];
         let mut path = Vec::new();
+        // pi_agent_rust persists an empty leafId when navigation resets to the
+        // root. The archive still exists, but no entry is in the active path.
+        let explicit_root = header_leaf == Some("");
         let explicit_leaf = header_leaf
             .filter(|_| integrity == TreeIntegrity::Ok)
             .and_then(|leaf| by_id.get(leaf).copied());
-        let leaf = explicit_leaf.or_else(|| entries.iter().rposition(is_node));
+        let leaf = if explicit_root {
+            None
+        } else {
+            explicit_leaf.or_else(|| entries.iter().rposition(is_node))
+        };
         let mut cursor = leaf;
         while let Some(idx) = cursor {
             if on_active_branch[idx] {
@@ -514,7 +522,7 @@ impl WireTree {
             branch_leaf_count,
             active_branch_len: path.len(),
             active_leaf: leaf,
-            leaf_from_header: explicit_leaf.is_some(),
+            leaf_from_header: explicit_root || explicit_leaf.is_some(),
             integrity,
         }
     }
@@ -983,7 +991,11 @@ pub(crate) fn try_parse_session_records<S: AsRef<str>>(
                     // Fork/clone ancestry. Keep the parent's file name (pi file
                     // names embed the session UUID) rather than its absolute path.
                     // pi_agent_rust names the active leaf explicitly.
-                    header_leaf = val.get("leafId").and_then(Value::as_str).map(String::from);
+                    header_leaf = val
+                        .get("leafId")
+                        .and_then(Value::as_str)
+                        .filter(|leaf| agent_slug == "pi_agent" || !leaf.is_empty())
+                        .map(String::from);
                     parent_session = val
                         .get("parentSession")
                         .or_else(|| val.get("branchedFrom"))
@@ -1187,6 +1199,8 @@ pub(crate) fn try_parse_session_records<S: AsRef<str>>(
         .and_then(|leaf| tree.model_state.get(leaf).cloned())
         .unwrap_or((provider, model_id));
 
+    let (session_cwd, workspace_binding) =
+        session_state::workspace(session_cwd, &entries, agent_slug);
     let mut metadata = serde_json::json!({
         "source": agent_slug,
         "session_id": session_id,
@@ -1199,11 +1213,16 @@ pub(crate) fn try_parse_session_records<S: AsRef<str>>(
             "branch_leaf_count": tree.branch_leaf_count,
             "off_branch_message_count": off_branch_message_count,
             "active_leaf_id": tree.active_leaf.and_then(|leaf| entries[leaf].id.clone()),
-            "active_leaf_source": if tree.leaf_from_header { "header_leaf_id" } else { "last_entry" },
+            "active_leaf_source": if tree.leaf_from_header {
+                if tree.active_leaf.is_some() { "header_leaf_id" } else { "header_root" }
+            } else { "last_entry" },
             "active_context": "compaction_and_context_edit_aware",
         },
     });
     if let Some(meta) = metadata.as_object_mut() {
+        if let Some(binding) = workspace_binding {
+            meta.insert("workspace_binding".into(), binding);
+        }
         if let Some(version) = session_version {
             meta.insert("session_version".into(), version);
         }

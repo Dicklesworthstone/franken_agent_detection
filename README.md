@@ -1057,6 +1057,16 @@ searchable), and each message records whether it is on the active branch and
 in the active model context, with summaries, injected context and shell runs
 labeled by kind.
 
+For `pi_agent_rust`, an explicitly empty saved `leafId` selects the root: archived
+messages remain searchable but none belongs to the active context. Session-wide
+`pi.session.workdir.v1` records resolve a reattached workspace independently of
+the active branch, preserving the immutable header directory as provenance.
+The latest reserved workdir record wins; invalid or unknown versions retain
+history with an unassigned workspace instead of reviving a stale binding.
+Remote workspace mappings apply after the saved binding is resolved, including
+archives originating on another operating system. OMP's existing semantics
+remain unchanged.
+
 ZCode reads the schema verified for CLI 0.17.1 / Desktop 3.18.2 in
 [CASS #573](https://github.com/Dicklesworthstone/coding_agent_session_search/issues/573).
 It retains visible text, reasoning, tool calls/results and attachment metadata,
