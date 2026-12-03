@@ -7,6 +7,25 @@
 //! Known timestamps and turn IDs must also be compatible. Ambiguous records
 //! are retained rather than borrowing a match from another turn.
 
+use serde_json::Value;
+
+/// Text equality cannot prove that two prompts with attachments are copies.
+/// Inspect the source blocks before normalization or compact metadata removes
+/// media/unknown parts; even a literal "[Image]" is ordinary text, not an image
+/// identity. String content remains supported for legacy Responses records.
+pub(super) fn text_only_content(content: &Value) -> bool {
+    content.is_string()
+        || content.as_array().is_some_and(|parts| {
+            parts.iter().all(|part| {
+                part.is_string()
+                    || (matches!(
+                        part.get("type").and_then(Value::as_str),
+                        Some("text" | "input_text" | "output_text" | "Text")
+                    ) && part.get("text").is_some_and(Value::is_string))
+            })
+        })
+}
+
 /// The existing dual-stream fixture has one-second timestamp precision.
 /// Keep that compatibility without matching identical prompts minutes apart.
 const MAX_PAIR_TIMESTAMP_DELTA_MS: u64 = 1_000;

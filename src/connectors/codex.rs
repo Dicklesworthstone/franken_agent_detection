@@ -1015,7 +1015,11 @@ fn scan_codex_with_hooks(
                                         }
 
                                         update_time_bounds(&mut started_at, &mut ended_at, created);
-                                        if role == "user" {
+                                        if role == "user"
+                                            && payload
+                                                .get("content")
+                                                .is_some_and(user_prompts::text_only_content)
+                                        {
                                             user_prompts.observe(
                                                 user_prompts::Stream::Response,
                                                 line_idx,
@@ -1055,6 +1059,22 @@ fn scan_codex_with_hooks(
 
                                 match event_type {
                                     Some("item_completed") => {
+                                        // Only native UserMessage text can be
+                                        // an event-side prompt copy. Media and
+                                        // unknown parts are not identified by
+                                        // their rendered text, and user-shell
+                                        // commands are distinct user activity.
+                                        let pairable_prompt = payload
+                                            .get("item")
+                                            .is_some_and(|item| {
+                                                item.get("type").and_then(Value::as_str)
+                                                    == Some("UserMessage")
+                                                    && item
+                                                        .get("content")
+                                                        .is_some_and(
+                                                            user_prompts::text_only_content,
+                                                        )
+                                            });
                                         for message in completed_items::parse(
                                             &val,
                                             created,
@@ -1062,14 +1082,16 @@ fn scan_codex_with_hooks(
                                         ) {
                                             if message.role == "user" {
                                                 usage_window.reset(messages.len());
-                                                user_prompts.observe(
-                                                    user_prompts::Stream::Event,
-                                                    line_idx,
-                                                    messages.len(),
-                                                    &message.content,
-                                                    created,
-                                                    identity.turn_id.as_deref(),
-                                                );
+                                                if pairable_prompt {
+                                                    user_prompts.observe(
+                                                        user_prompts::Stream::Event,
+                                                        line_idx,
+                                                        messages.len(),
+                                                        &message.content,
+                                                        created,
+                                                        identity.turn_id.as_deref(),
+                                                    );
+                                                }
                                             }
                                             update_time_bounds(
                                                 &mut started_at,

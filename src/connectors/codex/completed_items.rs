@@ -257,8 +257,8 @@ impl Identity {
     }
 }
 
-/// Extract only text-bearing native blocks; encrypted contents, image/audio
-/// data, and unsupported future variants are not searchable text.
+/// Extract native text and explicit resource references without serializing
+/// image/audio data, encrypted contents, or unsupported future variants.
 fn text_blocks(value: &Value) -> String {
     if let Some(text) = value.as_str() {
         return text.to_owned();
@@ -269,18 +269,102 @@ fn text_blocks(value: &Value) -> String {
         .flatten()
         .filter_map(|part| {
             if let Some(text) = part.as_str() {
-                return Some(text);
+                return Some(text.to_owned());
             }
-            matches!(
-                label(part, "type"),
-                Some("Text" | "text" | "input_text" | "output_text" | "inputText")
-            )
-            .then(|| part.get("text").and_then(Value::as_str))
-            .flatten()
+            match label(part, "type") {
+                Some("Text" | "text" | "input_text" | "output_text" | "inputText") => {
+                    part.get("text").and_then(Value::as_str).map(str::to_owned)
+                }
+                Some("resource") => part
+                    .pointer("/resource/text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                Some("resource_link") => Some(reference("Resource", label(part, "uri"))),
+                Some("skill") => label(part, "name").map(|name| reference("Skill", Some(name))),
+                Some("mention") => label(part, "name").map(|name| reference("Mention", Some(name))),
+                _ => None,
+            }
         })
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn reference(kind: &str, value: Option<&str>) -> String {
+    // Resource URIs can themselves be data URLs. Keep the reference visible
+    // without placing an encoded body into searchable content.
+    value
+        .filter(|value| !value.trim_start().starts_with("data:"))
+        .map_or_else(|| format!("[{kind}]"), |value| format!("[{kind}: {value}]"))
+}
+
+/// Preserve media-only turns while keeping existing mixed text/media previews
+/// unchanged. Paths and URLs are descriptions only; no attachment is opened.
+fn content_blocks(value: &Value) -> String {
+    let text = text_blocks(value);
+    if !text.trim().is_empty() {
+        return text;
+    }
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| match label(part, "type") {
+            Some("image" | "input_image" | "inputImage") => Some("[Image]".to_owned()),
+            Some("audio" | "input_audio" | "inputAudio") => Some("[Audio]".to_owned()),
+            Some("local_image") => Some(reference("Image", label(part, "path"))),
+            Some("local_audio") => Some(reference("Audio", label(part, "path"))),
+            Some("resource") => Some(reference("Resource", label(&part["resource"], "uri"))),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn mcp_output(result: &Value) -> String {
+    let text = text_blocks(&result["content"]);
+    if !text.trim().is_empty() {
+        return text;
+    }
+    if let Some(structured) = result.get("structuredContent").filter(|value| !value.is_null()) {
+        let text = structured
+            .as_str()
+            .map_or_else(|| structured.to_string(), str::to_owned);
+        if !text.trim().is_empty() {
+            return text;
+        }
+    }
+    content_blocks(&result["content"])
+}
+
+fn tool_outcome(item: &Value, text: &str) -> String {
+    let error = item
+        .get("error")
+        .and_then(|error| error.as_str().or_else(|| label(error, "message")))
+        .unwrap_or_default();
+    let text = merged_text(text, error);
+    if !text.trim().is_empty() {
+        return text;
+    }
+    let status = label(item, "status");
+    let exit_code = item.get("exit_code").and_then(Value::as_i64);
+    let outcome = match status {
+        Some("in_progress" | "inProgress") => return String::new(),
+        Some("declined") => "declined",
+        Some("failed") => "failed",
+        _ if item.get("success").and_then(Value::as_bool) == Some(false)
+            || item.pointer("/result/isError").and_then(Value::as_bool) == Some(true)
+            || exit_code.is_some_and(|code| code != 0) =>
+        {
+            "failed"
+        }
+        Some("completed") => "completed",
+        _ => return String::new(),
+    };
+    exit_code.map_or_else(
+        || format!("[Tool execution {outcome}]"),
+        |code| format!("[Tool execution {outcome} (exit code {code})]"),
+    )
 }
 
 fn metadata(record: &Value, compact: bool) -> Value {
@@ -417,7 +501,7 @@ pub(super) fn parse(record: &Value, created: Option<i64>, compact: bool) -> Vec<
         messages: Vec::new(),
     };
     match label(item, "type") {
-        Some("UserMessage") => out.message("user", None, text_blocks(&item["content"])),
+        Some("UserMessage") => out.message("user", None, content_blocks(&item["content"])),
         Some("AgentMessage") => out.message("assistant", None, text_blocks(&item["content"])),
         Some("Plan") => out.message(
             "assistant",
@@ -448,7 +532,7 @@ pub(super) fn parse(record: &Value, created: Option<i64>, compact: bool) -> Vec<
             out.message(
                 "tool",
                 label(item, "name").map(str::to_owned),
-                text_blocks(&item["output"]),
+                content_blocks(&item["output"]),
             );
         }
         Some("CommandExecution") => {
@@ -475,9 +559,7 @@ pub(super) fn parse(record: &Value, created: Option<i64>, compact: bool) -> Vec<
             }
             out.result(
                 name,
-                label(item, "aggregated_output")
-                    .unwrap_or_default()
-                    .to_owned(),
+                tool_outcome(item, label(item, "aggregated_output").unwrap_or_default()),
             );
         }
         Some("DynamicToolCall" | "McpToolCall") => {
@@ -491,15 +573,11 @@ pub(super) fn parse(record: &Value, created: Option<i64>, compact: bool) -> Vec<
             };
             out.call(&name, item["arguments"].clone(), "");
             let content = if label(item, "type") == Some("McpToolCall") {
-                text_blocks(&item["result"]["content"])
+                mcp_output(&item["result"])
             } else {
-                text_blocks(&item["content_items"])
+                content_blocks(&item["content_items"])
             };
-            let error = item
-                .get("error")
-                .and_then(|error| error.as_str().or_else(|| label(error, "message")))
-                .unwrap_or_default();
-            out.result(&name, merged_text(&content, error));
+            out.result(&name, tool_outcome(item, &content));
         }
         Some("FileChange") => {
             let changes = item["changes"]
@@ -520,9 +598,12 @@ pub(super) fn parse(record: &Value, created: Option<i64>, compact: bool) -> Vec<
             out.call("apply_patch", item["changes"].clone(), &changes);
             out.result(
                 "apply_patch",
-                merged_text(
-                    label(item, "stdout").unwrap_or_default(),
-                    label(item, "stderr").unwrap_or_default(),
+                tool_outcome(
+                    item,
+                    &merged_text(
+                        label(item, "stdout").unwrap_or_default(),
+                        label(item, "stderr").unwrap_or_default(),
+                    ),
                 ),
             );
         }
