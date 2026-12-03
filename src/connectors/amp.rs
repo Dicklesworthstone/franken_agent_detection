@@ -8,6 +8,7 @@ use super::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks,
 };
+use super::source_read::{SourceFailures, SourceSnapshot};
 use super::token_extraction::extract_amp_tokens;
 use super::utils::{dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, read_capped};
 use super::{
@@ -326,7 +327,11 @@ impl AmpConnector {
             if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
-            for entry in WalkDir::new(&root.path).into_iter().flatten() {
+            for entry in WalkDir::new(&root.path)
+                .sort_by_file_name()
+                .into_iter()
+                .flatten()
+            {
                 if !entry.file_type().is_file() {
                     continue;
                 }
@@ -393,13 +398,18 @@ impl Connector for AmpConnector {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut seen_ids = std::collections::HashSet::<PathBuf>::new();
         let roots = Self::source_roots(ctx);
+        let mut failures = SourceFailures::default();
 
         for root in roots {
             if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
 
-            for entry in WalkDir::new(&root.path).into_iter().flatten() {
+            for entry in WalkDir::new(&root.path)
+                .sort_by_file_name()
+                .into_iter()
+                .flatten()
+            {
                 if !entry.file_type().is_file() {
                     continue;
                 }
@@ -424,26 +434,56 @@ impl Connector for AmpConnector {
                     true,
                 )
                 .with_fs_metadata();
+                let snapshot = SourceSnapshot::capture(&discovered);
                 if !hooks.should_scan(&discovered) {
                     continue;
                 }
                 ctx.tick();
+                let snapshot = match snapshot.and_then(|snapshot| {
+                    snapshot.check(path)?;
+                    Ok(snapshot)
+                }) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        failures.record(path, error);
+                        continue;
+                    }
+                };
                 // NOTE: We intentionally skip the file_modified_since() check for Amp.
                 // Amp does not update file mtime when new messages are added to a thread,
                 // so mtime-based incremental indexing would miss new messages.
                 // This means Amp files are always re-read, but correctness is preserved.
                 // Amp never bumps mtimes, so oversized threads are re-read
                 // on EVERY scan — enforce the project's 100MB cap here.
-                let text = match read_capped(path) {
-                    Ok(Some(text)) => text,
-                    Ok(None) => {
+                let read = match read_capped(path) {
+                    Ok(text) => text,
+                    // Preserve tolerant encoding skips without suppressing
+                    // an actual InvalidData failure from the file reader.
+                    Err(error)
+                        if error
+                            .get_ref()
+                            .is_some_and(|inner| inner.is::<std::str::Utf8Error>()) =>
+                    {
+                        None
+                    }
+                    Err(error) => {
+                        failures.record(path, error.into());
+                        continue;
+                    }
+                };
+                if let Err(error) = snapshot.check(path) {
+                    failures.record(path, error);
+                    continue;
+                }
+                let text = match read {
+                    Some(text) => text,
+                    None => {
                         tracing::warn!(
                             path = %path.display(),
-                            "amp: thread exceeds the scan size cap; skipping"
+                            "amp: thread has unsupported encoding or exceeds the scan size cap; skipping"
                         );
                         continue;
                     }
-                    Err(_) => continue,
                 };
                 let val: Value = match serde_json::from_str(&text) {
                     Ok(v) => v,
@@ -534,6 +574,10 @@ impl Connector for AmpConnector {
                         messages,
                     };
                     root.apply_workspace_rewrite(&mut conv);
+                    if let Err(error) = snapshot.check(path) {
+                        failures.record(path, error);
+                        continue;
+                    }
                     on_conversation(conv)?;
                     tracing::info!(
                         target: "connector::amp",
@@ -542,7 +586,9 @@ impl Connector for AmpConnector {
                         since_ts = ctx.since_ts,
                         "amp_scan"
                     );
-                    if !discovered.fs_metadata_changed() {
+                    if let Err(error) = snapshot.check(path) {
+                        failures.record(path, error);
+                    } else {
                         hooks.complete(&SourceCompletion {
                             source: discovered,
                             required_sidecars: Vec::new(),
@@ -553,7 +599,7 @@ impl Connector for AmpConnector {
             }
         }
 
-        Ok(())
+        failures.finish("amp")
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {

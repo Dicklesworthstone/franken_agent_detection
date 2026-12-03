@@ -17,6 +17,7 @@ use super::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks,
 };
+use super::source_read::{SourceFailures, SourceSnapshot};
 use super::utils::{
     excluded_scan_paths_from_env, path_is_excluded, read_capped, unwrap_skill_invocations,
 };
@@ -232,22 +233,39 @@ impl AiderConnector {
         }
     }
 
-    #[allow(clippy::unused_self)]
+    #[cfg(test)]
     fn parse_chat_history(&self, path: &Path) -> Result<NormalizedConversation> {
+        self.read_chat_history(path)?.ok_or_else(|| {
+            anyhow::anyhow!("history has an unsupported encoding or exceeds the scan size cap")
+        })
+    }
+
+    #[allow(clippy::unused_self)]
+    fn read_chat_history(&self, path: &Path) -> Result<Option<NormalizedConversation>> {
         // History files accumulate for years; enforce the project's 100MB
         // scan cap. The BOM strip keeps the first prompt from being
         // misread into the system preamble (U+FEFF is not whitespace).
-        let content = match read_capped(path) {
-            Ok(Some(content)) => content.trim_start_matches('\u{feff}').to_string(),
+        let text = match read_capped(path) {
+            Ok(Some(text)) => text,
             Ok(None) => {
                 tracing::warn!(
                     path = %path.display(),
                     "aider: history exceeds the scan size cap; skipping"
                 );
-                return Err(anyhow::anyhow!("history exceeds scan size cap"));
+                return Ok(None);
             }
-            Err(e) => return Err(e.into()),
+            // `read_capped` identifies decoding errors explicitly. A real
+            // reader InvalidData error still needs to be reported for retry.
+            Err(error)
+                if error
+                    .get_ref()
+                    .is_some_and(|inner| inner.is::<std::str::Utf8Error>()) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
         };
+        let content = text.trim_start_matches('\u{feff}');
         let mut messages = Vec::new();
         let mut current_role = "system";
         let mut current_content = String::new();
@@ -335,7 +353,7 @@ impl AiderConnector {
             .and_then(|n| n.to_str())
             .unwrap_or("unknown");
 
-        Ok(NormalizedConversation {
+        Ok(Some(NormalizedConversation {
             agent_slug: "aider".to_string(),
             external_id: Some(path.to_string_lossy().to_string()),
             title: Some(format!("Aider Chat: {title_dir}")),
@@ -345,7 +363,7 @@ impl AiderConnector {
             ended_at: Some(ts),
             metadata,
             messages,
-        })
+        }))
     }
 
     fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
@@ -476,33 +494,49 @@ impl Connector for AiderConnector {
         hooks: &mut SourceScanHooks<'_>,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
+        let mut failures = SourceFailures::default();
         for discovered in Self::discover_sources(ctx)? {
+            let snapshot = SourceSnapshot::capture(&discovered);
             if !hooks.should_scan(&discovered) {
                 continue;
             }
             ctx.tick();
-            match self.parse_chat_history(&discovered.source_path) {
-                Ok(mut conv) => {
-                    ctx.apply_workspace_rewrite_for_path(&discovered.scan_root, &mut conv);
-                    on_conversation(conv)?;
-                    if !discovered.fs_metadata_changed() {
-                        hooks.complete(&SourceCompletion {
-                            source: discovered,
-                            required_sidecars: Vec::new(),
-                            conversations_emitted: 1,
-                        })?;
-                    }
+            let snapshot = match snapshot.and_then(|snapshot| {
+                snapshot.check(&discovered.source_path)?;
+                Ok(snapshot)
+            }) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    failures.record(&discovered.source_path, error);
+                    continue;
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        "failed to parse aider history {}: {}",
-                        discovered.source_path.display(),
-                        e
-                    );
+            };
+            let parsed = match self.read_chat_history(&discovered.source_path) {
+                Ok(conversation) => conversation,
+                Err(error) => {
+                    failures.record(&discovered.source_path, error);
+                    continue;
+                }
+            };
+            if let Err(error) = snapshot.check(&discovered.source_path) {
+                failures.record(&discovered.source_path, error);
+                continue;
+            }
+            if let Some(mut conv) = parsed {
+                ctx.apply_workspace_rewrite_for_path(&discovered.scan_root, &mut conv);
+                on_conversation(conv)?;
+                if let Err(error) = snapshot.check(&discovered.source_path) {
+                    failures.record(&discovered.source_path, error);
+                } else {
+                    hooks.complete(&SourceCompletion {
+                        source: discovered,
+                        required_sidecars: Vec::new(),
+                        conversations_emitted: 1,
+                    })?;
                 }
             }
         }
-        Ok(())
+        failures.finish("aider")
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
