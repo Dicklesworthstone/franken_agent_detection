@@ -89,6 +89,14 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **OpenHands: reconstruct selected remote conversation fragments.** Support
+  copied stores, conversations, event directories, exact events and whole-home
+  layouts without probing unrelated transport histories. Keep event-only
+  imports separate from unselected container metadata, preserve remote IDs and
+  the most specific provenance, and union overlapping fragments in numeric
+  timeline order. Canonical directory aliases remain one reconstruction, while
+  separately identified exact conversations stay distinct.
+
 - **Goose: preserve native tool cycles, reasoning and recorded usage.** Read
   current and legacy native tool-response envelopes, text resources and errors;
   retain call identity while keeping results separate from invocations. Preserve

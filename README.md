@@ -685,6 +685,16 @@ conversations continue streaming before the scan reports the original error.
 Callback errors stop immediately. Excluding an event or reconstruction metadata
 skips the entire conversation in both discovery and scanning.
 
+Qualified OpenHands mirrors resolve copied application stores, conversation
+subtrees, event directories, exact event fragments and whole homes. Each remote
+selection admits only its own event files and metadata; event-only copies
+cannot borrow a neighboring `base_state.json`. Multiple selected fragments
+reconstruct one conversation in numeric event order, preserving the original
+remote conversation identity and the most specific source's provenance and
+workspace rewrite. Physical directory aliases and overlapping selections do
+not duplicate messages. Missing, foreign, malformed or symlinked selections
+do not import unrelated histories from their transport directory.
+
 Grok accepts exact `updates.jsonl`, `chat_history.jsonl`, and `summary.json`
 events for one session, and group `.cwd` events for that group's immediate
 sessions. Deletion events refresh the surviving history. Discovery and parsing

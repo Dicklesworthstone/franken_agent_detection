@@ -52,6 +52,8 @@ use crate::types::{
     DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
 };
 
+mod mirror;
+
 /// Connector for the `OpenHands` coding agent.
 pub struct OpenHandsConnector;
 
@@ -62,9 +64,102 @@ struct ConversationSelection {
     root: ScanRoot,
     directory: PathBuf,
     removed_source_event: bool,
+    original_id: Option<String>,
+    inputs: Vec<ConversationInput>,
+}
+
+/// Each supplied scope contributes only its own event fragments and metadata.
+/// A copied events directory or exact event cannot borrow base_state.json from
+/// its transport container. Overlapping selections read each fragment once.
+#[derive(PartialEq, Eq)]
+struct ConversationInput {
+    events: PathBuf,
+    exact_event: Option<PathBuf>,
+    base_state: Option<PathBuf>,
+    mirror_boundary: Option<PathBuf>,
+}
+
+impl ConversationInput {
+    fn admits(&self, path: &Path) -> std::io::Result<bool> {
+        self.mirror_boundary
+            .as_ref()
+            .map_or(Ok(true), |boundary| mirror::path_without_links(boundary, path))
+    }
+
+    fn base_state(&self) -> Option<&Path> {
+        self.base_state
+            .as_deref()
+            .filter(|path| path.is_file() && self.admits(path).unwrap_or(false))
+    }
+
+    fn metadata_modified_since(&self, since_ts: Option<i64>) -> bool {
+        (self.exact_event.is_none() && file_modified_since(&self.events, since_ts))
+            || self.base_state.as_ref().is_some_and(|path| {
+                // The conversation directory observes metadata creation and
+                // removal, but is outside an event-only copy's selected scope.
+                path.parent()
+                    .is_some_and(|parent| file_modified_since(parent, since_ts))
+                    || self
+                        .base_state()
+                        .is_some_and(|path| file_modified_since(path, since_ts))
+            })
+    }
 }
 
 impl ConversationSelection {
+    fn native(root: ScanRoot, directory: PathBuf) -> Self {
+        let removed_source_event = !root.path.exists()
+            && OpenHandsConnector::targeted_conversation_dir(&root.path).is_some();
+        Self {
+            root,
+            inputs: vec![ConversationInput {
+                events: directory.join("events"),
+                exact_event: None,
+                base_state: Some(directory.join("base_state.json")),
+                mirror_boundary: None,
+            }],
+            directory,
+            removed_source_event,
+            original_id: None,
+        }
+    }
+
+    fn identity(&self) -> (PathBuf, Option<String>) {
+        let fragment_id = self
+            .inputs
+            .iter()
+            .all(|input| input.exact_event.is_some())
+            .then(|| self.original_id.clone())
+            .flatten();
+        let events = &self.inputs[0].events;
+        (
+            fs::canonicalize(events).unwrap_or_else(|_| events.clone()),
+            fragment_id,
+        )
+    }
+
+    fn merge(&mut self, candidate: Self) {
+        self.removed_source_event |= candidate.removed_source_event;
+        // Canonical directory aliases share one reconstruction. Exact event
+        // selections can still supply the most specific owner and rewrites.
+        if Self::root_priority(&candidate.root, &candidate.directory)
+            > Self::root_priority(&self.root, &self.directory)
+        {
+            self.root = candidate.root;
+            self.directory = candidate.directory;
+            self.original_id = candidate.original_id;
+        }
+        for input in candidate.inputs {
+            if !self.inputs.contains(&input) {
+                self.inputs.push(input);
+            }
+        }
+    }
+
+    fn base_state(&self) -> Option<&Path> {
+        self.inputs.iter().find_map(ConversationInput::base_state)
+    }
+
     fn root_priority(root: &ScanRoot, directory: &Path) -> (usize, usize) {
         (
             root.path
@@ -79,30 +174,59 @@ impl ConversationSelection {
         since_ts: Option<i64>,
         excluded_paths: &[PathBuf],
     ) -> Result<Option<Vec<PathBuf>>> {
-        let base_state = self.directory.join("base_state.json");
-        let events = self.directory.join("events");
-        if path_is_excluded(&base_state, excluded_paths)
-            || path_is_excluded(&events, excluded_paths)
-        {
-            return Ok(None);
+        let mut event_files = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for input in &self.inputs {
+            if path_is_excluded(&input.events, excluded_paths)
+                || input
+                    .base_state
+                    .as_ref()
+                    .is_some_and(|path| path_is_excluded(path, excluded_paths))
+            {
+                return Ok(None);
+            }
+            if input.exact_event.is_none() && !input.admits(&input.events)? {
+                return Ok(None);
+            }
+            let files = if let Some(file) = &input.exact_event {
+                vec![file.clone()]
+            } else {
+                OpenHandsConnector::event_files_in(&input.events).with_context(|| {
+                    format!("list OpenHands events {}", input.events.display())
+                })?
+            };
+            // Canonicalize the directory once. Resolving only a symlinked
+            // leaf would miss ordinary files reached through ancestor aliases.
+            let canonical_events =
+                fs::canonicalize(&input.events).unwrap_or_else(|_| input.events.clone());
+            for file in files {
+                if path_is_excluded(&file, excluded_paths) || !input.admits(&file)? {
+                    return Ok(None);
+                }
+                let identity = file.strip_prefix(&input.events).map_or_else(
+                    |_| dedupe_path_key(&file),
+                    |relative| canonical_events.join(relative),
+                );
+                if seen.insert(identity) {
+                    event_files.push(file);
+                }
+            }
         }
-        let event_files = OpenHandsConnector::event_files(&self.directory)
-            .with_context(|| format!("list OpenHands events {}", events.display()))?;
-        // Every event belongs to the same reconstruction. Discovery must not
-        // advertise a partial set which scanning intentionally refuses to read.
-        if event_files.is_empty()
-            || event_files
-                .iter()
-                .any(|path| path_is_excluded(path, excluded_paths))
-        {
+        OpenHandsConnector::sort_event_files(&mut event_files);
+        // Every selected fragment belongs to the same reconstruction.
+        // Discovery must not advertise a set that scanning refuses to read.
+        if event_files.is_empty() {
             return Ok(None);
         }
         if !self.removed_source_event
-            && !OpenHandsConnector::conversation_modified_since(
-                &self.directory,
-                &event_files,
-                since_ts,
-            )
+            && since_ts.is_some()
+            && !self
+                .inputs
+                .iter()
+                .any(|input| input.metadata_modified_since(since_ts))
+            && !event_files
+                .iter()
+                .any(|path| file_modified_since(path, since_ts))
         {
             return Ok(None);
         }
@@ -141,12 +265,8 @@ impl OpenHandsConnector {
 
     fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let mut roots = if ctx.use_default_detection() {
-            // Mirror the explicit-root acceptance: a default-detection
-            // data_dir that itself looks like OpenHands storage (a base
-            // with a conversations/ tree, or the conversations/ dir itself)
-            // scopes the scan to it, so fixture/mirror scans stay hermetic;
-            // otherwise probe the system root. CASS_OPENHANDS_DATA_ROOT
-            // keeps precedence.
+            // Preserve explicit local contexts and the native override's
+            // precedence. Qualified remote containers are resolved below.
             let d = &ctx.data_dir;
             let env_override = env_path_nonempty("CASS_OPENHANDS_DATA_ROOT").is_some();
             let looks_like_base = d.join("conversations").is_dir()
@@ -158,22 +278,17 @@ impl OpenHandsConnector {
                 vec![ScanRoot::local(Self::conversations_root())]
             }
         } else {
-            let mut explicit = Vec::new();
-            for root in &ctx.scan_roots {
-                if let Some(mirrored) = root
-                    .mirrored_store(&[".openhands", "conversations"])
-                    .or_else(|| root.mirrored_store(&[".openhands-state", "conversations"]))
-                {
-                    explicit.push(root.with_path(mirrored));
-                } else {
-                    explicit.push(root.clone());
-                }
-            }
-            explicit
+            ctx.scan_roots.clone()
         };
 
-        roots.sort_by(|a, b| a.path.cmp(&b.path));
-        roots.dedup_by(|a, b| a.path == b.path);
+        roots.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then_with(|| a.mirrored_source_path.cmp(&b.mirrored_source_path))
+        });
+        roots.dedup_by(|a, b| {
+            a.path == b.path && a.mirrored_source_path == b.mirrored_source_path
+        });
         roots
     }
 
@@ -240,27 +355,30 @@ impl OpenHandsConnector {
         out
     }
 
-    /// Event files for a conversation, in timeline (lexical filename) order.
+    /// Event files for a conversation, in numeric event order.
+    #[cfg(test)]
     fn event_files(conversation_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
-        let events_dir = conversation_dir.join("events");
+        Self::event_files_in(&conversation_dir.join("events"))
+    }
+
+    fn event_files_in(events_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         let mut files = Vec::new();
-        for entry in fs::read_dir(&events_dir)? {
+        for entry in fs::read_dir(events_dir)? {
             let path = entry?.path();
             if Self::is_event_path(&path) && fs::metadata(&path)?.is_file() {
                 files.push(path);
             }
         }
-        // Sort by the numeric event ordinal, NOT lexically. OpenHands names
-        // events `event-NNNNN-uuid.json`; a plain string sort only matches
-        // timeline order while the zero-padding width is fixed, so once a
-        // session passes 99,999 events `event-100000-` sorts before
-        // `event-99999-`, reordering messages and — because ObservationEvents
-        // fold onto their ActionEvent by processing order — orphaning tool
-        // results. Parse the ordinal and sort on (ordinal, filename); files
-        // whose ordinal can't be parsed sort last, then lexically.
-        let event_ordinal = |p: &Path| -> u64 {
-            p.file_name()
-                .and_then(|n| n.to_str())
+        Self::sort_event_files(&mut files);
+        Ok(files)
+    }
+
+    fn sort_event_files(files: &mut [PathBuf]) {
+        // Numeric ordinals preserve timeline order past 99,999 events, also
+        // when several exact mirror selections contribute separate fragments.
+        let event_ordinal = |path: &Path| -> u64 {
+            path.file_name()
+                .and_then(|name| name.to_str())
                 .and_then(|name| name.strip_prefix("event-"))
                 .and_then(|rest| rest.split('-').next())
                 .and_then(|digits| digits.parse::<u64>().ok())
@@ -269,80 +387,59 @@ impl OpenHandsConnector {
         files.sort_by(|a, b| {
             event_ordinal(a)
                 .cmp(&event_ordinal(b))
+                .then_with(|| a.file_name().cmp(&b.file_name()))
                 .then_with(|| a.cmp(b))
         });
-        Ok(files)
-    }
-
-    /// File changes and directory membership changes both refresh a session.
-    /// An absent optional base state alone must not defeat incremental scans.
-    fn conversation_modified_since(
-        conversation_dir: &Path,
-        event_files: &[PathBuf],
-        since_ts: Option<i64>,
-    ) -> bool {
-        if since_ts.is_none() {
-            return true;
-        }
-        let base_state = conversation_dir.join("base_state.json");
-        if file_modified_since(conversation_dir, since_ts)
-            || file_modified_since(&conversation_dir.join("events"), since_ts)
-            || (base_state.exists() && file_modified_since(&base_state, since_ts))
-        {
-            return true;
-        }
-        event_files
-            .iter()
-            .any(|path| file_modified_since(path, since_ts))
     }
 
     fn conversation_sources(
         ctx: &ScanContext,
         excluded_paths: &[PathBuf],
     ) -> Vec<ConversationSelection> {
-        let mut selected: BTreeMap<PathBuf, ConversationSelection> = BTreeMap::new();
+        let mut selected: BTreeMap<(PathBuf, Option<String>), ConversationSelection> =
+            BTreeMap::new();
         for root in Self::source_roots(ctx) {
             if path_is_excluded(&root.path, excluded_paths) {
                 continue;
             }
-            let identity_base =
-                Self::targeted_conversation_dir(&root.path).unwrap_or_else(|| root.path.clone());
-            // Resolve each small root set once, rather than canonicalizing
-            // every event. This also unifies ancestor-directory aliases.
-            let canonical_base =
-                fs::canonicalize(&identity_base).unwrap_or_else(|_| identity_base.clone());
-            let removed_source_event =
-                !root.path.exists() && Self::targeted_conversation_dir(&root.path).is_some();
-            for directory in Self::conversation_dirs(&root.path) {
-                if path_is_excluded(&directory, excluded_paths) {
+            let candidates = mirror::selections(&root).unwrap_or_else(|| {
+                Self::conversation_dirs(&root.path)
+                    .into_iter()
+                    .map(|directory| ConversationSelection::native(root.clone(), directory))
+                    .collect()
+            });
+            for mut candidate in candidates {
+                if path_is_excluded(&candidate.directory, excluded_paths)
+                    || path_is_excluded(&candidate.root.path, excluded_paths)
+                {
                     continue;
                 }
-                let key = directory.strip_prefix(&identity_base).map_or_else(
-                    |_| dedupe_path_key(&directory),
-                    |relative| canonical_base.join(relative),
-                );
+                let mut key = candidate.identity();
+                let directory_key = (key.0.clone(), None);
+                if key.1.is_some() && selected.contains_key(&directory_key) {
+                    // A complete selected directory already owns this exact
+                    // fragment. Merge it without dropping the other events.
+                    key = directory_key;
+                } else if key.1.is_none() {
+                    // Full directory scopes coalesce physical aliases and any
+                    // previously selected fragments of that same directory.
+                    let fragments: Vec<_> = selected
+                        .keys()
+                        .filter(|(directory, id)| directory == &key.0 && id.is_some())
+                        .cloned()
+                        .collect();
+                    for fragment in fragments {
+                        if let Some(previous) = selected.remove(&fragment) {
+                            candidate.merge(previous);
+                        }
+                    }
+                }
                 match selected.entry(key) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(ConversationSelection {
-                            root: root.clone(),
-                            directory,
-                            removed_source_event,
-                        });
+                        entry.insert(candidate);
                     }
                     std::collections::btree_map::Entry::Occupied(mut entry) => {
-                        let previous = entry.get_mut();
-                        previous.removed_source_event |= removed_source_event;
-                        // Select ownership before freshness, so a broad stale
-                        // root cannot consume a more specific watcher event.
-                        if ConversationSelection::root_priority(&root, &directory)
-                            > ConversationSelection::root_priority(
-                                &previous.root,
-                                &previous.directory,
-                            )
-                        {
-                            previous.root = root.clone();
-                            previous.directory = directory;
-                        }
+                        entry.get_mut().merge(candidate);
                     }
                 }
             }
@@ -371,18 +468,17 @@ impl OpenHandsConnector {
         Ok(serde_json::from_str(content.trim_start_matches('\u{feff}')).ok())
     }
 
-    fn read_base_state(conversation_dir: &Path) -> Option<Value> {
-        Self::read_json_file(&conversation_dir.join("base_state.json"))
-            .ok()
-            .flatten()
-    }
-
-    fn conversation_id(conversation_dir: &Path, base_state: Option<&Value>) -> Option<String> {
+    fn conversation_id(
+        conversation_dir: &Path,
+        base_state: Option<&Value>,
+        original_id: Option<&str>,
+    ) -> Option<String> {
         base_state
             .and_then(|v| v.get("id"))
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .map(String::from)
+            .or_else(|| original_id.map(str::to_owned))
             .or_else(|| {
                 conversation_dir
                     .file_name()
@@ -545,12 +641,17 @@ fn attach_observation_to_action(
 
 #[allow(clippy::too_many_lines)]
 fn parse_conversation(
-    conversation_dir: &Path,
+    selected: &ConversationSelection,
     event_files: &[PathBuf],
-    scan_root: &ScanRoot,
 ) -> Result<Option<NormalizedConversation>> {
-    let base_state = OpenHandsConnector::read_base_state(conversation_dir);
-    let external_id = OpenHandsConnector::conversation_id(conversation_dir, base_state.as_ref());
+    let base_state = selected
+        .base_state()
+        .and_then(|path| OpenHandsConnector::read_json_file(path).ok().flatten());
+    let external_id = OpenHandsConnector::conversation_id(
+        &selected.directory,
+        base_state.as_ref(),
+        selected.original_id.as_deref(),
+    );
 
     let mut messages: Vec<NormalizedMessage> = Vec::new();
     let mut started_at = None;
@@ -565,7 +666,7 @@ fn parse_conversation(
     let source_path = event_files
         .first()
         .cloned()
-        .unwrap_or_else(|| conversation_dir.to_path_buf());
+        .unwrap_or_else(|| selected.directory.clone());
 
     for event_path in event_files {
         let Some(event) = OpenHandsConnector::read_json_file(event_path)? else {
@@ -789,7 +890,7 @@ fn parse_conversation(
         metadata,
         messages,
     };
-    scan_root.apply_workspace_rewrite(&mut conv);
+    selected.root.apply_workspace_rewrite(&mut conv);
     Ok(Some(conv))
 }
 
@@ -808,7 +909,7 @@ fn scan_openhands_with_callback(
                     return Ok(None);
                 };
                 ctx.tick();
-                parse_conversation(&selected.directory, &event_files, &selected.root)
+                parse_conversation(&selected, &event_files)
             });
         match parsed {
             Ok(Some(conversation)) => {
@@ -858,13 +959,14 @@ fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         };
         let root = &selected.root;
         // The base_state.json is a metadata sidecar (model, tools, skills).
-        let base_state_path = selected.directory.join("base_state.json");
-        if base_state_path.is_file() && seen.insert(dedupe_path_key(&base_state_path)) {
+        if let Some(base_state_path) = selected.base_state()
+            && seen.insert(dedupe_path_key(base_state_path))
+        {
             out.push(
                 DiscoveredSourceFile::new(
                     "openhands",
                     root,
-                    base_state_path,
+                    base_state_path.to_path_buf(),
                     DiscoveredSourceRole::MetadataSidecar,
                     false,
                 )
