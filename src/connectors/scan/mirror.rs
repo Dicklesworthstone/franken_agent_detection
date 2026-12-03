@@ -165,9 +165,7 @@ fn supports_home_mirror(store: &[&str]) -> bool {
                     "Claude",
                     "claude-code-sessions" | "local-agent-mode-sessions",
                 ]
-                | [".dsh", "sessions"]
-                | [".continue", "sessions"]
-                | [".clawdbot", "sessions"]
+                | [".dsh" | ".continue" | ".clawdbot", "sessions"]
                 | [".vibe", "logs", "session"]
                 | [".kiro", "sessions", "cli"]
                 | [".local", "share", "muse", "sessions"]

@@ -1,0 +1,330 @@
+//! Readable Claude content must survive both native envelopes and JSON snapshots.
+#![cfg(feature = "connectors")]
+
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+
+use franken_agent_detection::{
+    ClaudeCodeConnector, Connector, NormalizedConversation, ScanContext, ScanRoot,
+    SourceCompletion, SourceScanHooks, TokenDataSource, extract_tokens_for_agent,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const MODEL: &str = "claude-sonnet-4-5";
+const COMPACT_BYTES: u64 = 32 * 1024 * 1024;
+
+fn fixture(records: &[Value], jsonl: bool, compact: bool) -> (TempDir, ScanContext) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(if jsonl {
+        "session.jsonl"
+    } else {
+        "session.json"
+    });
+    let content = if jsonl {
+        let mut content = records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        content.push('\n');
+        content
+    } else {
+        json!({"messages": records}).to_string()
+    };
+    fs::write(&path, content).unwrap();
+    if compact {
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        let written = file.metadata().unwrap().len();
+        std::io::copy(
+            &mut std::io::repeat(b' ').take(COMPACT_BYTES - written),
+            &mut file,
+        )
+        .unwrap();
+        file.flush().unwrap();
+    }
+    let ctx = ScanContext::with_roots(dir.path().join("state"), vec![ScanRoot::local(path)], None);
+    (dir, ctx)
+}
+
+fn one_conversation(ctx: &ScanContext) -> NormalizedConversation {
+    let mut conversations = ClaudeCodeConnector::new().scan(ctx).unwrap();
+    assert_eq!(conversations.len(), 1);
+    conversations.remove(0)
+}
+
+fn usage() -> Value {
+    json!({"input_tokens": 100, "output_tokens": 50,
+        "cache_read_input_tokens": 20, "cache_creation_input_tokens": 5,
+        "service_tier": "standard"})
+}
+
+fn reply(content: Value) -> Value {
+    json!({"type": "assistant", "requestId": "req-1", "timestamp": 1_730_000_000_000_i64,
+        "message": {"id": "reply-1", "role": "assistant", "model": MODEL,
+            "usage": usage(), "content": content}})
+}
+
+#[test]
+fn thinking_only_reply_keeps_readable_text_identity_and_usage_across_compaction() {
+    // Anthropic's typed block exposes readable `thinking` separately from
+    // opaque signatures: https://platform.claude.com/docs/en/build-with-claude/thinking
+    let raw = reply(
+        json!([{"type": "thinking", "thinking": "Check the boundary before reading.",
+        "signature": "opaque-signature-must-not-be-indexed"}]),
+    );
+    for compact in [false, true] {
+        let (_dir, ctx) = fixture(std::slice::from_ref(&raw), true, compact);
+        let conversation = one_conversation(&ctx);
+        assert_eq!(conversation.messages.len(), 1);
+        let message = &conversation.messages[0];
+        assert_eq!(message.role, "assistant");
+        assert_eq!(message.idx, 0);
+        assert_eq!(message.author.as_deref(), Some(MODEL));
+        assert_eq!(message.created_at, Some(1_730_000_000_000));
+        assert_eq!(
+            message.content,
+            "[Thinking] Check the boundary before reading."
+        );
+        assert!(message.invocations.is_empty());
+        let extra = &message.extra;
+        if compact {
+            assert_eq!(extra["cass"]["message_id"], "reply-1");
+            assert_eq!(extra["cass"]["request_id"], "req-1");
+            assert!(!extra.to_string().contains("signature"));
+            assert!(!extra.to_string().contains("Check the boundary"));
+        } else {
+            assert_eq!(extra, &raw);
+        }
+        let tokens = extract_tokens_for_agent(
+            &conversation.agent_slug,
+            extra,
+            &message.content,
+            &message.role,
+        );
+        assert_eq!(tokens.data_source, TokenDataSource::Api);
+        assert_eq!(tokens.model_name.as_deref(), Some(MODEL));
+        assert_eq!(tokens.total_tokens(), Some(175));
+    }
+}
+
+#[test]
+fn mixed_readable_blocks_keep_order_and_opaque_blocks_stay_out_of_search() {
+    let raw = reply(json!([
+        {"type": "text", "text": "First."},
+        {"type": "thinking", "thinking": "Inspect the source.", "signature": "secret-one"},
+        {"type": "tool_use", "name": "Read", "id": "call-1", "input": {"file_path": "/project/src/lib.rs"}},
+        {"type": "thinking", "thinking": "The boundary is correct.", "signature": "secret-two"},
+        {"type": "redacted_thinking", "data": "opaque-data", "thinking": "do not decode", "text": "not plain text"},
+        {"type": "image", "text": "not a transcript", "source": {"data": "binary-data"}},
+        {"type": "text", "text": "Done."}
+    ]));
+    let omitted = reply(json!([
+        {"type": "thinking", "thinking": " ", "signature": "signature-only"},
+        {"type": "redacted_thinking", "data": "redacted-only"}
+    ]));
+    let (_dir, ctx) = fixture(&[raw, omitted], true, false);
+    let conversation = one_conversation(&ctx);
+    assert_eq!(conversation.messages.len(), 1);
+    let message = &conversation.messages[0];
+    assert_eq!(
+        message.content,
+        concat!(
+            "First.\n[Thinking] Inspect the source.\n",
+            "[Tool: Read - /project/src/lib.rs]\n[Thinking] The boundary is correct.\nDone."
+        )
+    );
+    assert_eq!(message.invocations.len(), 1);
+    assert_eq!(message.invocations[0].call_id.as_deref(), Some("call-1"));
+    assert_eq!(
+        message.invocations[0].arguments,
+        Some(json!({"file_path": "/project/src/lib.rs"}))
+    );
+}
+
+#[test]
+fn json_snapshots_keep_tool_results_and_reply_metadata_across_compaction() {
+    let rows = [
+        json!({"role": "user", "content": "Read both files."}),
+        json!({"role": "assistant", "id": "reply-1", "requestId": "req-1", "model": MODEL,
+        "timestamp": 1_730_000_000_000_i64, "usage": usage(), "content": [
+            {"type": "thinking", "thinking": "Compare both contents.", "signature": "opaque"},
+            {"type": "tool_use", "name": "Read", "id": "call-1", "input": {"file_path": "/project/one"}},
+            {"type": "tool_use", "name": "Read", "id": "call-2", "input": {"file_path": "/project/two"}}
+        ]}),
+        json!({"role": "user", "timestamp": 1_730_000_001_000_i64, "content": [
+            {"type": "tool_result", "tool_use_id": "call-1", "is_error": false, "content": [
+                {"type": "text", "text": "first file"},
+                {"type": "image", "source": {"type": "base64", "data": "opaque-image"}}
+            ]},
+            {"type": "tool_result", "tool_use_id": "call-2", "is_error": true, "content": "file missing"}
+        ]}),
+    ];
+    for compact in [false, true] {
+        let (_dir, ctx) = fixture(&rows, false, compact);
+        let conversation = one_conversation(&ctx);
+        assert_eq!(conversation.messages.len(), 4);
+        assert_eq!(conversation.title.as_deref(), Some("Read both files."));
+        let assistant = &conversation.messages[1];
+        assert_eq!(assistant.role, "assistant");
+        assert_eq!(assistant.author.as_deref(), Some(MODEL));
+        assert_eq!(assistant.invocations.len(), 2);
+        assert!(
+            assistant
+                .content
+                .starts_with("[Thinking] Compare both contents.")
+        );
+        let tokens = extract_tokens_for_agent(
+            &conversation.agent_slug,
+            &assistant.extra,
+            &assistant.content,
+            &assistant.role,
+        );
+        assert_eq!(tokens.data_source, TokenDataSource::Api);
+        assert_eq!(tokens.model_name.as_deref(), Some(MODEL));
+        assert_eq!(tokens.provider.as_deref(), Some("anthropic"));
+        assert_eq!(tokens.service_tier.as_deref(), Some("standard"));
+        assert_eq!(tokens.tool_call_count, 2);
+        assert_eq!(tokens.total_tokens(), Some(175));
+        if compact {
+            assert_eq!(assistant.extra["cass"]["message_id"], "reply-1");
+            assert_eq!(assistant.extra["cass"]["request_id"], "req-1");
+            assert!(assistant.extra.to_string().len() < 512);
+        } else {
+            assert_eq!(assistant.extra, rows[1]);
+        }
+        for (index, text, id, is_error) in [
+            (2, "first file", "call-1", false),
+            (3, "file missing", "call-2", true),
+        ] {
+            let tool = &conversation.messages[index];
+            assert_eq!(tool.idx, i64::try_from(index).unwrap());
+            assert_eq!(tool.role, "tool");
+            assert_eq!(tool.content, text);
+            assert_eq!(tool.created_at, Some(1_730_000_001_000));
+            assert_eq!(tool.extra["tool_use_id"], id);
+            assert_eq!(tool.extra["is_error"], is_error);
+            assert_eq!(tool.extra["source"], "tool_result");
+            assert!(tool.invocations.is_empty());
+            let tokens = extract_tokens_for_agent(
+                &conversation.agent_slug,
+                &tool.extra,
+                &tool.content,
+                &tool.role,
+            );
+            assert_eq!(tokens.tool_call_count, 0);
+            assert_eq!(tokens.data_source, TokenDataSource::Estimated);
+        }
+    }
+}
+
+#[test]
+fn source_boundaries_deliver_a_readable_thinking_only_session() {
+    let raw = reply(
+        json!([{"type": "thinking", "thinking": "A complete saved step.", "signature": "opaque"}]),
+    );
+    let (_dir, ctx) = fixture(&[raw], true, false);
+    let connector = ClaudeCodeConnector::new();
+    let discovered = connector.discover_source_files(&ctx).unwrap();
+    assert_eq!(discovered.len(), 1);
+    let mut emitted = Vec::new();
+    let mut completed = Vec::new();
+    let mut on_complete = |completion: &SourceCompletion| {
+        completed.push((
+            completion.source.source_path.clone(),
+            completion.conversations_emitted,
+        ));
+        Ok(())
+    };
+    connector
+        .scan_with_source_boundaries(
+            &ctx,
+            &mut SourceScanHooks {
+                should_scan_source: None,
+                on_source_complete: Some(&mut on_complete),
+            },
+            &mut |conversation| {
+                emitted.push(conversation);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(emitted.len(), 1);
+    assert_eq!(
+        emitted[0].messages[0].content,
+        "[Thinking] A complete saved step."
+    );
+    assert_eq!(completed, [(discovered[0].source_path.clone(), 1)]);
+}
+
+#[test]
+fn flat_snapshot_message_metadata_cannot_hide_content_or_usage() {
+    let rows: Vec<_> = [Value::Null, json!("legacy metadata"), json!([])]
+        .into_iter()
+        .enumerate()
+        .map(|(index, metadata)| {
+            json!({"role": "assistant", "id": format!("reply-{index}"),
+                "model": MODEL, "usage": usage(), "content": "Preserved flat reply.",
+                "message": metadata})
+        })
+        .collect();
+    for compact in [false, true] {
+        let (_dir, ctx) = fixture(&rows, false, compact);
+        let conversation = one_conversation(&ctx);
+        assert_eq!(conversation.messages.len(), rows.len());
+        for (index, message) in conversation.messages.iter().enumerate() {
+            assert_eq!(message.role, "assistant");
+            assert_eq!(message.content, "Preserved flat reply.");
+            assert_eq!(message.author.as_deref(), Some(MODEL));
+            let tokens = extract_tokens_for_agent(
+                &conversation.agent_slug,
+                &message.extra,
+                &message.content,
+                &message.role,
+            );
+            assert_eq!(tokens.data_source, TokenDataSource::Api);
+            assert_eq!(tokens.model_name.as_deref(), Some(MODEL));
+            assert_eq!(tokens.total_tokens(), Some(175));
+            if compact {
+                assert_eq!(
+                    message.extra["cass"]["message_id"],
+                    format!("reply-{index}")
+                );
+            } else {
+                assert_eq!(message.extra, rows[index]);
+            }
+        }
+    }
+}
+
+#[test]
+fn outer_envelope_model_fallback_agrees_before_and_after_compaction() {
+    let mut raw = reply(json!([{"type": "text", "text": "A wrapped reply."}]));
+    raw["message"].as_object_mut().unwrap().remove("model");
+    raw["model"] = json!(MODEL);
+    for jsonl in [false, true] {
+        for compact in [false, true] {
+            let (_dir, ctx) = fixture(std::slice::from_ref(&raw), jsonl, compact);
+            let conversation = one_conversation(&ctx);
+            assert_eq!(conversation.messages.len(), 1);
+            let message = &conversation.messages[0];
+            assert_eq!(message.role, "assistant");
+            assert_eq!(message.content, "A wrapped reply.");
+            let tokens = extract_tokens_for_agent(
+                &conversation.agent_slug,
+                &message.extra,
+                &message.content,
+                &message.role,
+            );
+            assert_eq!(tokens.data_source, TokenDataSource::Api);
+            assert_eq!(tokens.model_name.as_deref(), Some(MODEL));
+            assert_eq!(tokens.provider.as_deref(), Some("anthropic"));
+            assert_eq!(tokens.total_tokens(), Some(175));
+            if compact {
+                assert_eq!(message.extra["cass"]["model"], MODEL);
+            } else {
+                assert_eq!(message.extra, raw);
+            }
+        }
+    }
+}

@@ -696,7 +696,7 @@ pub fn flatten_content(val: &serde_json::Value) -> String {
 }
 
 /// Extract text content from a single content block item.
-fn extract_content_part(item: &serde_json::Value) -> Option<String> {
+pub(super) fn extract_content_part(item: &serde_json::Value) -> Option<String> {
     if let Some(text) = item.as_str() {
         return Some(text.to_string());
     }

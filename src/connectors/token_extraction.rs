@@ -568,13 +568,18 @@ pub fn normalize_model(raw: &str) -> ModelInfo {
 /// Extract token usage from a Claude Code message's raw data.
 #[must_use]
 pub fn extract_claude_code_tokens(extra: &Value) -> ExtractedTokenUsage {
+    let message = extra
+        .get("message")
+        .filter(|message| message.is_object())
+        .unwrap_or(extra);
     let model_name = extra
         .pointer("/cass/model")
         .and_then(|v| v.as_str())
         .map(String::from)
         .or_else(|| {
-            extra
-                .pointer("/message/model")
+            message
+                .get("model")
+                .or_else(|| extra.get("model"))
                 .and_then(|v| v.as_str())
                 .map(String::from)
         });
@@ -584,7 +589,7 @@ pub fn extract_claude_code_tokens(extra: &Value) -> ExtractedTokenUsage {
         .map(|name| normalize_model(name).provider);
 
     let compact_usage = extra.pointer("/cass/token_usage");
-    let usage_block = compact_usage.or_else(|| extra.pointer("/message/usage"));
+    let usage_block = compact_usage.or_else(|| message.get("usage"));
     let input_tokens = usage_block
         .and_then(|u| u.get("input_tokens"))
         .and_then(Value::as_i64);
@@ -623,8 +628,8 @@ pub fn extract_claude_code_tokens(extra: &Value) -> ExtractedTokenUsage {
         .and_then(|count| u32::try_from(count).ok());
     let (has_tool_calls, tool_call_count) = compact_tool_call_count.map_or_else(
         || {
-            extra
-                .pointer("/message/content")
+            message
+                .get("content")
                 .and_then(|v| v.as_array())
                 .map_or((false, 0), |content_arr| {
                     let count = content_arr

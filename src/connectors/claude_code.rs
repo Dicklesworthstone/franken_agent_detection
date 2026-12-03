@@ -13,7 +13,8 @@ use super::scan::{
     SourceScanHooks,
 };
 use super::utils::{
-    dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded,
+    dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, extract_content_part,
+    path_is_excluded,
 };
 use super::{
     Connector, extract_invocations_from_content_blocks, file_modified_since, flatten_content,
@@ -333,9 +334,13 @@ impl ClaudeCodeConnector {
 
     fn compact_message_extra(raw: &Value) -> Value {
         let mut cass = serde_json::Map::new();
+        let message = raw
+            .get("message")
+            .filter(|message| message.is_object())
+            .unwrap_or(raw);
 
-        if let Some(model) = raw
-            .pointer("/message/model")
+        if let Some(model) = message
+            .get("model")
             .or_else(|| raw.get("model"))
             .and_then(|v| v.as_str())
             .filter(|value| !value.trim().is_empty())
@@ -346,13 +351,16 @@ impl ClaudeCodeConnector {
         // One reply can span multiple JSONL content-block records, each repeating
         // its full usage. Keep only the identity strings hosts need to dedupe
         // by (message_id, request_id), without retaining the message body.
-        for (key, pointer) in [("message_id", "/message/id"), ("request_id", "/requestId")] {
-            if let Some(value) = raw.pointer(pointer).and_then(Value::as_str) {
+        for (key, value) in [
+            ("message_id", message.get("id")),
+            ("request_id", raw.get("requestId")),
+        ] {
+            if let Some(value) = value.and_then(Value::as_str) {
                 cass.insert(key.to_string(), Value::String(value.to_string()));
             }
         }
 
-        let usage = raw.pointer("/message/usage");
+        let usage = message.get("usage");
         let mut token_usage = serde_json::Map::new();
         if let Some(input_tokens) = usage
             .and_then(|value| value.get("input_tokens"))
@@ -399,8 +407,8 @@ impl ClaudeCodeConnector {
             cass.insert("token_usage".to_string(), Value::Object(token_usage));
         }
 
-        let tool_call_count = raw
-            .pointer("/message/content")
+        let tool_call_count = message
+            .get("content")
             .and_then(|value| value.as_array())
             .map_or(0, |items| {
                 items
@@ -524,6 +532,91 @@ impl ClaudeCodeConnector {
             invocations: Vec::new(),
             snippets: Vec::new(),
         })
+    }
+}
+
+/// Claude exposes readable thinking separately from opaque signatures and
+/// redacted blocks. Preserve it in physical content order without changing
+/// generic content projection for the other providers.
+fn flatten_claude_content(value: &Value) -> String {
+    let Some(blocks) = value.as_array() else {
+        return flatten_content(value);
+    };
+    let mut content = String::new();
+    for block in blocks {
+        let text = if block.get("type").and_then(Value::as_str) == Some("thinking") {
+            block
+                .get("thinking")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| format!("[Thinking] {text}"))
+        } else {
+            extract_content_part(block)
+        };
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
+            if !content.is_empty() {
+                content.push('\n');
+            }
+            content.push_str(&text);
+        }
+    }
+    content
+}
+
+/// Tool results ride inside user content arrays in both JSONL envelopes and
+/// JSON snapshots. Emit their readable output as separate tool messages; no
+/// assistant usage or invocation is copied onto a result.
+fn push_tool_results(
+    content: Option<&Value>,
+    created: Option<i64>,
+    messages: &mut Vec<NormalizedMessage>,
+) {
+    let Some(blocks) = content.and_then(Value::as_array) else {
+        return;
+    };
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+            continue;
+        }
+        let result_text = match block.get("content") {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .filter(|part| {
+                    matches!(
+                        part.get("type").and_then(Value::as_str),
+                        None | Some("text")
+                    )
+                })
+                .filter_map(extract_content_part)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => continue,
+        };
+        if result_text.trim().is_empty() {
+            continue;
+        }
+        let mut extra = Map::new();
+        extra.insert(
+            "source".to_string(),
+            Value::String("tool_result".to_string()),
+        );
+        if let Some(id) = block.get("tool_use_id").and_then(Value::as_str) {
+            extra.insert("tool_use_id".to_string(), Value::String(id.to_string()));
+        }
+        if let Some(is_error) = block.get("is_error").and_then(Value::as_bool) {
+            extra.insert("is_error".to_string(), Value::from(is_error));
+        }
+        messages.push(NormalizedMessage {
+            idx: 0,
+            role: "tool".to_string(),
+            author: None,
+            created_at: created,
+            content: result_text,
+            extra: Value::Object(extra),
+            invocations: Vec::new(),
+            snippets: Vec::new(),
+        });
     }
 }
 
@@ -809,60 +902,9 @@ fn scan_claude_with_readers<R: BufRead>(
                         .get("message")
                         .and_then(|m| m.get("content"))
                         .or_else(|| val.get("content"));
-                    let content_str = content_val.map(flatten_content).unwrap_or_default();
+                    let content_str = content_val.map(flatten_claude_content).unwrap_or_default();
 
-                    // Tool results ride in user entries as
-                    // content:[{type:"tool_result", tool_use_id, content}].
-                    // flatten_content ignores those blocks, so without this
-                    // pass every result entry is dropped wholesale
-                    // (~30-40% of real entries per transcript), leaving
-                    // invocations with call_ids but no outputs anywhere.
-                    if let Some(blocks) = content_val.and_then(Value::as_array) {
-                        for block in blocks {
-                            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
-                                continue;
-                            }
-                            let result_text = match block.get("content") {
-                                Some(Value::String(s)) => s.clone(),
-                                Some(Value::Array(parts)) => parts
-                                    .iter()
-                                    .filter_map(|part| part.get("text").and_then(Value::as_str))
-                                    .collect::<Vec<_>>()
-                                    .join("\n"),
-                                _ => continue,
-                            };
-                            if result_text.trim().is_empty() {
-                                continue;
-                            }
-                            let mut tool_extra = Map::new();
-                            tool_extra.insert(
-                                "source".to_string(),
-                                Value::String("tool_result".to_string()),
-                            );
-                            if let Some(id) = block.get("tool_use_id").and_then(Value::as_str) {
-                                tool_extra.insert(
-                                    "tool_use_id".to_string(),
-                                    Value::String(id.to_string()),
-                                );
-                            }
-                            // Failed tool calls are common and downstream
-                            // analytics split on them; pass the flag through
-                            // when Claude recorded one.
-                            if let Some(is_error) = block.get("is_error").and_then(Value::as_bool) {
-                                tool_extra.insert("is_error".to_string(), Value::from(is_error));
-                            }
-                            messages.push(NormalizedMessage {
-                                idx: 0,
-                                role: "tool".to_string(),
-                                author: None,
-                                created_at: created,
-                                content: result_text,
-                                extra: Value::Object(tool_extra),
-                                invocations: Vec::new(),
-                                snippets: Vec::new(),
-                            });
-                        }
-                    }
+                    push_tool_results(content_val, created, &mut messages);
 
                     if content_str.trim().is_empty() {
                         continue;
@@ -945,8 +987,13 @@ fn scan_claude_with_readers<R: BufRead>(
 
                 if let Some(arr) = val.get("messages").and_then(|m| m.as_array()) {
                     for item in arr {
-                        let role = item
+                        let message = item
+                            .get("message")
+                            .filter(|message| message.is_object())
+                            .unwrap_or(item);
+                        let role = message
                             .get("role")
+                            .or_else(|| item.get("role"))
                             .or_else(|| item.get("type"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("agent");
@@ -967,8 +1014,14 @@ fn scan_claude_with_readers<R: BufRead>(
                             (None, None) => None,
                         };
 
-                        let content_val = item.get("content").or_else(|| item.get("text"));
-                        let content_str = content_val.map(flatten_content).unwrap_or_default();
+                        let content_val = message
+                            .get("content")
+                            .or_else(|| message.get("text"))
+                            .or_else(|| item.get("content"))
+                            .or_else(|| item.get("text"));
+                        push_tool_results(content_val, created, &mut messages);
+                        let content_str =
+                            content_val.map(flatten_claude_content).unwrap_or_default();
 
                         if content_str.trim().is_empty() {
                             continue;
@@ -981,7 +1034,11 @@ fn scan_claude_with_readers<R: BufRead>(
                         messages.push(NormalizedMessage {
                             idx: 0,
                             role: role.to_string(),
-                            author: None,
+                            author: message
+                                .get("model")
+                                .or_else(|| item.get("model"))
+                                .and_then(Value::as_str)
+                                .map(String::from),
                             created_at: created,
                             content: content_str,
                             extra: if compact_message_extra {
