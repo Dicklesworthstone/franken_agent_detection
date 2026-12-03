@@ -8,11 +8,13 @@ use serde_json::Value;
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
 use super::utils::{excluded_scan_paths_from_env, path_is_excluded, read_capped};
 use super::{
-    Connector, extract_invocations_from_content_blocks, file_modified_since, flatten_content,
+    Connector, extract_invocations_from_content_blocks, file_modified_since,
     franken_detection_for_connector, parse_timestamp, unwrap_skill_invocations,
     utils::dedupe_path_key,
 };
 use crate::types::{DetectionResult, NormalizedConversation, NormalizedMessage};
+
+mod native_messages;
 
 pub struct ClineConnector;
 impl Default for ClineConnector {
@@ -1282,13 +1284,11 @@ fn parse_legacy_session(
             // Filtering messages would cause older messages to be lost when
             // the file is re-indexed after new messages are added.
 
-            let role = normalized_role(item);
-
-            let content_val = item
-                .get("content")
-                .or_else(|| item.get("text"))
-                .or_else(|| item.get("message"));
-            let content = content_val.map(flatten_content).unwrap_or_default();
+            let native_messages::Projection {
+                role,
+                content,
+                invocations,
+            } = native_messages::project(item, normalized_role(item));
 
             let attached_usage = legacy_usage.remove(&index);
             let has_attached_usage = attached_usage
@@ -1308,9 +1308,12 @@ fn parse_legacy_session(
                 extra["cass"]["token_usage"] = usage;
             }
 
-            let mut invocations =
-                content_val.map_or_else(Vec::new, extract_invocations_from_content_blocks);
-            unwrap_skill_invocations(&mut invocations);
+            if !invocations.is_empty() {
+                if !extra.get("cass").is_some_and(Value::is_object) {
+                    extra["cass"] = serde_json::json!({});
+                }
+                extra["cass"]["tool_call_count"] = Value::from(invocations.len());
+            }
 
             messages.push(NormalizedMessage {
                 idx: i64::try_from(messages.len()).unwrap_or(i64::MAX), // preserve original order for stable sorting
