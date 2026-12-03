@@ -39,7 +39,11 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use walkdir::WalkDir;
 
+mod history;
+mod sdk_events;
+
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
+use super::source_read::SourceSnapshot;
 use super::utils::{
     dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded,
     read_capped, unwrap_skill_invocations,
@@ -58,8 +62,8 @@ mod mirror;
 pub struct OpenHandsConnector;
 
 /// A selected conversation keeps its owner and watcher change evidence together.
-/// Event membership is enumerated once, immediately before that conversation is
-/// read, so a disappearing required event cannot turn into a successful prefix.
+/// The admitted event membership is captured immediately before reading and
+/// checked throughout reconstruction, so a lost fragment cannot become a prefix.
 struct ConversationSelection {
     root: ScanRoot,
     directory: PathBuf,
@@ -81,15 +85,37 @@ struct ConversationInput {
 
 impl ConversationInput {
     fn admits(&self, path: &Path) -> std::io::Result<bool> {
-        self.mirror_boundary
-            .as_ref()
-            .map_or(Ok(true), |boundary| mirror::path_without_links(boundary, path))
+        self.mirror_boundary.as_ref().map_or(Ok(true), |boundary| {
+            mirror::path_without_links(boundary, path)
+        })
     }
 
-    fn base_state(&self) -> Option<&Path> {
-        self.base_state
-            .as_deref()
-            .filter(|path| path.is_file() && self.admits(path).unwrap_or(false))
+    fn base_state(&self) -> Result<Option<&Path>> {
+        let Some(path) = self.base_state.as_deref() else {
+            return Ok(None);
+        };
+        // Exact/event-only copies have no metadata candidate. Complete copies
+        // reject links before inspecting a target outside their boundary.
+        match self.admits(path) {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect OpenHands source {}", path.display()));
+            }
+        }
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(path)),
+            Ok(_) => Err(std::io::Error::other(
+                "OpenHands metadata source is not a regular file; retry required",
+            ))
+            .with_context(|| format!("inspect OpenHands source {}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => {
+                Err(error).with_context(|| format!("inspect OpenHands source {}", path.display()))
+            }
+        }
     }
 
     fn metadata_modified_since(&self, since_ts: Option<i64>) -> bool {
@@ -99,9 +125,9 @@ impl ConversationInput {
                 // removal, but is outside an event-only copy's selected scope.
                 path.parent()
                     .is_some_and(|parent| file_modified_since(parent, since_ts))
-                    || self
-                        .base_state()
-                        .is_some_and(|path| file_modified_since(path, since_ts))
+                    || self.base_state().map_or(true, |state| {
+                        state.is_some_and(|path| file_modified_since(path, since_ts))
+                    })
             })
     }
 }
@@ -156,8 +182,13 @@ impl ConversationSelection {
         }
     }
 
-    fn base_state(&self) -> Option<&Path> {
-        self.inputs.iter().find_map(ConversationInput::base_state)
+    fn base_state(&self) -> Result<Option<&Path>> {
+        for input in &self.inputs {
+            if let Some(path) = input.base_state()? {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
     }
 
     fn root_priority(root: &ScanRoot, directory: &Path) -> (usize, usize) {
@@ -185,22 +216,29 @@ impl ConversationSelection {
             {
                 return Ok(None);
             }
-            if input.exact_event.is_none() && !input.admits(&input.events)? {
+            if input.exact_event.is_none()
+                && !input.admits(&input.events).with_context(|| {
+                    format!("inspect OpenHands events {}", input.events.display())
+                })?
+            {
                 return Ok(None);
             }
             let files = if let Some(file) = &input.exact_event {
                 vec![file.clone()]
             } else {
-                OpenHandsConnector::event_files_in(&input.events).with_context(|| {
-                    format!("list OpenHands events {}", input.events.display())
-                })?
+                OpenHandsConnector::event_files_in(&input.events)
+                    .with_context(|| format!("list OpenHands events {}", input.events.display()))?
             };
             // Canonicalize the directory once. Resolving only a symlinked
             // leaf would miss ordinary files reached through ancestor aliases.
             let canonical_events =
                 fs::canonicalize(&input.events).unwrap_or_else(|_| input.events.clone());
             for file in files {
-                if path_is_excluded(&file, excluded_paths) || !input.admits(&file)? {
+                if path_is_excluded(&file, excluded_paths)
+                    || !input
+                        .admits(&file)
+                        .with_context(|| format!("inspect OpenHands source {}", file.display()))?
+                {
                     return Ok(None);
                 }
                 let identity = file.strip_prefix(&input.events).map_or_else(
@@ -286,9 +324,7 @@ impl OpenHandsConnector {
                 .cmp(&b.path)
                 .then_with(|| a.mirrored_source_path.cmp(&b.mirrored_source_path))
         });
-        roots.dedup_by(|a, b| {
-            a.path == b.path && a.mirrored_source_path == b.mirrored_source_path
-        });
+        roots.dedup_by(|a, b| a.path == b.path && a.mirrored_source_path == b.mirrored_source_path);
         roots
     }
 
@@ -639,14 +675,111 @@ fn attach_observation_to_action(
     true
 }
 
+/// Guard both reconstruction passes and callback delivery as one source bundle.
+/// A new event or head update changes the branch even when old files are intact.
+struct ConversationSnapshot {
+    events: Vec<PathBuf>,
+    files: Vec<(PathBuf, SourceSnapshot)>,
+    base_state: Option<PathBuf>,
+}
+
+impl ConversationSnapshot {
+    fn capture(selected: &ConversationSelection, events: &[PathBuf]) -> Result<Self> {
+        let mut files = Vec::with_capacity(events.len() + 1);
+        for path in events {
+            let source = DiscoveredSourceFile::new(
+                "openhands",
+                &selected.root,
+                path.clone(),
+                DiscoveredSourceRole::PrimarySessionLog,
+                true,
+            )
+            .with_fs_metadata();
+            files.push((
+                path.clone(),
+                SourceSnapshot::capture(&source)
+                    .with_context(|| format!("snapshot OpenHands source {}", path.display()))?,
+            ));
+        }
+        // Freeze only the metadata path admitted by the contributing inputs.
+        // A flat exact/event-directory copy cannot acquire container metadata.
+        let base_state = selected.base_state()?.map(Path::to_path_buf);
+        if let Some(state) = &base_state {
+            let source = DiscoveredSourceFile::new(
+                "openhands",
+                &selected.root,
+                state.clone(),
+                DiscoveredSourceRole::MetadataSidecar,
+                false,
+            )
+            .with_fs_metadata();
+            let snapshot = SourceSnapshot::capture(&source)
+                .with_context(|| format!("snapshot OpenHands source {}", state.display()))?;
+            files.push((state.clone(), snapshot));
+        }
+        Ok(Self {
+            events: events.to_vec(),
+            files,
+            base_state,
+        })
+    }
+
+    fn check(&self, selected: &ConversationSelection, excluded_paths: &[PathBuf]) -> Result<()> {
+        for (path, snapshot) in &self.files {
+            snapshot
+                .check(path)
+                .with_context(|| format!("check OpenHands source {}", path.display()))?;
+        }
+        // Re-enumerate the admitted selection, not its logical conversation
+        // directory: merged exact copies monitor only their selected fragments,
+        // while a directory copy must detect newly added event files. Repeating
+        // admission also catches a source becoming an unapproved mirror link.
+        if selected
+            .selected_event_files(None, excluded_paths)?
+            .as_deref()
+            != Some(self.events.as_slice())
+            || selected.base_state()? != self.base_state.as_deref()
+        {
+            return Err(Self::changed());
+        }
+        Ok(())
+    }
+
+    fn changed() -> anyhow::Error {
+        std::io::Error::other(
+            "OpenHands conversation changed during reconstruction; retry required",
+        )
+        .into()
+    }
+}
+
+fn event_identity(event: &Value) -> serde_json::Map<String, Value> {
+    let mut extra = serde_json::Map::new();
+    for (field, key) in [("id", "event_id"), ("parent_id", "parent_id")] {
+        if let Some(value) = event.get(field) {
+            extra.insert(key.to_string(), value.clone());
+        }
+    }
+    extra
+}
+
+// The prefix retains an action's thought when its final answer is replaced.
+struct EditableMessage {
+    index: usize,
+    prefix: String,
+}
+
 #[allow(clippy::too_many_lines)]
 fn parse_conversation(
     selected: &ConversationSelection,
     event_files: &[PathBuf],
+    base_state_path: Option<&Path>,
 ) -> Result<Option<NormalizedConversation>> {
-    let base_state = selected
-        .base_state()
-        .and_then(|path| OpenHandsConnector::read_json_file(path).ok().flatten());
+    let base_state = base_state_path
+        .map(OpenHandsConnector::read_json_file)
+        .transpose()?
+        .flatten();
+    let history = history::select(event_files, base_state.as_ref())?;
     let external_id = OpenHandsConnector::conversation_id(
         &selected.directory,
         base_state.as_ref(),
@@ -660,6 +793,7 @@ fn parse_conversation(
     let mut workspace: Option<PathBuf> = None;
     // call_id -> index of the action message carrying its invocation.
     let mut action_index_by_call_id: HashMap<String, usize> = HashMap::new();
+    let mut editable_messages: HashMap<String, EditableMessage> = HashMap::new();
 
     // The first event file is the conversation's stable representative source
     // path, matching the file-oriented `discover_source_files` contract.
@@ -668,7 +802,8 @@ fn parse_conversation(
         .cloned()
         .unwrap_or_else(|| selected.directory.clone());
 
-    for event_path in event_files {
+    for &event_index in &history.event_indices {
+        let event_path = &event_files[event_index];
         let Some(event) = OpenHandsConnector::read_json_file(event_path)? else {
             continue;
         };
@@ -702,11 +837,7 @@ fn parse_conversation(
                     .pointer("/llm_message/content")
                     .map(flatten_content)
                     .unwrap_or_default();
-                if content.trim().is_empty() {
-                    continue;
-                }
-
-                let mut extra = serde_json::Map::new();
+                let mut extra = event_identity(&event);
                 if let Some(skills) = event
                     .get("activated_skills")
                     .and_then(Value::as_array)
@@ -724,6 +855,20 @@ fn parse_conversation(
                     extra.insert("model".to_string(), Value::String(model.clone()));
                 }
 
+                if source == "agent"
+                    && role == "assistant"
+                    && let Some(id) = event.get("id").and_then(Value::as_str)
+                {
+                    editable_messages.insert(
+                        id.to_string(),
+                        EditableMessage {
+                            index: messages.len(),
+                            prefix: String::new(),
+                        },
+                    );
+                }
+                // Retain a blank authored slot until edits are applied. Empty
+                // messages are removed only after the active branch is read.
                 update_time_bounds(&mut started_at, &mut ended_at, created);
                 messages.push(NormalizedMessage {
                     idx: 0,
@@ -735,6 +880,27 @@ fn parse_conversation(
                     invocations: Vec::new(),
                     snippets: Vec::new(),
                 });
+                let injected = event
+                    .get("extended_content")
+                    .map(flatten_content)
+                    .unwrap_or_default();
+                if !injected.trim().is_empty() {
+                    let mut extra = event_identity(&event);
+                    extra.insert(
+                        "cass".to_string(),
+                        serde_json::json!({"is_injected_context": true}),
+                    );
+                    messages.push(NormalizedMessage {
+                        idx: 0,
+                        role: "system".to_string(),
+                        author: Some("environment".to_string()),
+                        created_at: created,
+                        content: injected,
+                        extra: Value::Object(extra),
+                        invocations: Vec::new(),
+                        snippets: Vec::new(),
+                    });
+                }
             }
             "ActionEvent" => {
                 let tool_name = event
@@ -759,7 +925,22 @@ fn parse_conversation(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let content = if !thought.trim().is_empty() {
+                let final_text = event
+                    .pointer("/action/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let prefix = if thought.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("{thought}\n\n")
+                };
+                let content = if !final_text.trim().is_empty() {
+                    if thought.trim() == final_text.trim() {
+                        final_text.to_string()
+                    } else {
+                        format!("{prefix}{final_text}")
+                    }
+                } else if !thought.trim().is_empty() {
                     thought
                 } else if !summary.trim().is_empty() {
                     format!("[Tool: {tool_name} - {summary}]")
@@ -769,11 +950,29 @@ fn parse_conversation(
 
                 update_time_bounds(&mut started_at, &mut ended_at, created);
                 let message_index = messages.len();
+                if (tool_name == "finish"
+                    || event.pointer("/action/kind").and_then(Value::as_str)
+                        == Some("FinishAction"))
+                    && event
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("agent")
+                        == "agent"
+                    && let Some(id) = event.get("id").and_then(Value::as_str)
+                {
+                    editable_messages.insert(
+                        id.to_string(),
+                        EditableMessage {
+                            index: message_index,
+                            prefix,
+                        },
+                    );
+                }
                 if let Some(id) = &call_id {
                     action_index_by_call_id.insert(id.clone(), message_index);
                 }
                 let author = OpenHandsConnector::model_from_base_state(base_state.as_ref());
-                let mut action_extra = serde_json::Map::new();
+                let mut action_extra = event_identity(&event);
                 if let Some(ref model) = author {
                     action_extra.insert("model".to_string(), Value::String(model.clone()));
                 }
@@ -836,7 +1035,7 @@ fn parse_conversation(
                     continue;
                 }
 
-                let mut extra = serde_json::Map::new();
+                let mut extra = event_identity(&event);
                 if !tool_call_id.is_empty() {
                     extra.insert(
                         "tool_call_id".to_string(),
@@ -859,10 +1058,44 @@ fn parse_conversation(
                     snippets: Vec::new(),
                 });
             }
+            "ACPToolCallEvent" if history.acp_terminal_indices.contains(&event_index) => {
+                let projected = sdk_events::acp_messages(
+                    &event,
+                    created,
+                    OpenHandsConnector::model_from_base_state(base_state.as_ref()),
+                );
+                if !projected.is_empty() {
+                    update_time_bounds(&mut started_at, &mut ended_at, created);
+                    messages.extend(projected);
+                }
+            }
+            "MessageEditEvent" if event.get("source").and_then(Value::as_str) == Some("agent") => {
+                if let (Some(target), Some(text)) = (
+                    event
+                        .get("target_event_id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| editable_messages.get(id)),
+                    event.get("text").and_then(Value::as_str),
+                ) {
+                    let message = &mut messages[target.index];
+                    message.content = format!("{}{text}", target.prefix);
+                    if !message.extra.get("cass").is_some_and(Value::is_object) {
+                        message.extra["cass"] = serde_json::json!({});
+                    }
+                    message.extra["cass"]["edited"] = Value::Bool(true);
+                    if let Some(id) = event.get("id") {
+                        message.extra["cass"]["edit_event_id"] = id.clone();
+                    }
+                    message.extra["cass"]["edited_at"] = serde_json::json!(created);
+                    update_time_bounds(&mut started_at, &mut ended_at, created);
+                }
+            }
             _ => {}
         }
     }
 
+    messages
+        .retain(|message| !message.content.trim().is_empty() || !message.invocations.is_empty());
     if messages.is_empty() {
         return Ok(None);
     }
@@ -876,8 +1109,12 @@ fn parse_conversation(
         .and_then(|m| m.content.lines().next())
         .map(|line| line.chars().take(100).collect::<String>());
 
-    let metadata =
+    let mut metadata =
         OpenHandsConnector::conversation_metadata(base_state.as_ref(), &configured_tools);
+    metadata["cass"] = serde_json::json!({
+        "active_leaf_event_id": history.active_leaf_id,
+        "archived_event_count": history.archived_event_count,
+    });
 
     let mut conv = NormalizedConversation {
         agent_slug: "openhands".to_string(),
@@ -908,11 +1145,17 @@ fn scan_openhands_with_callback(
                 let Some(event_files) = event_files else {
                     return Ok(None);
                 };
+                let snapshot = ConversationSnapshot::capture(&selected, &event_files);
                 ctx.tick();
-                parse_conversation(&selected, &event_files)
+                let snapshot = snapshot?;
+                snapshot.check(&selected, &excluded_paths)?;
+                let conversation =
+                    parse_conversation(&selected, &event_files, snapshot.base_state.as_deref())?;
+                snapshot.check(&selected, &excluded_paths)?;
+                Ok(conversation.map(|conversation| (conversation, snapshot)))
             });
-        match parsed {
-            Ok(Some(conversation)) => {
+        let result = match parsed {
+            Ok(Some((conversation, snapshot))) => {
                 // A callback error takes precedence over a deferred source
                 // error and stops traversal immediately.
                 on_conversation(conversation).with_context(|| {
@@ -921,18 +1164,20 @@ fn scan_openhands_with_callback(
                         selected.directory.display()
                     )
                 })?;
+                snapshot.check(&selected, &excluded_paths)
             }
-            Ok(None) => {}
-            Err(error) => {
-                read_failure_count = read_failure_count.saturating_add(1);
-                tracing::warn!(
-                    conversation = %selected.directory.display(),
-                    error = %error,
-                    "openhands: skipping unreadable selected conversation"
-                );
-                if first_read_error.is_none() {
-                    first_read_error = Some(error);
-                }
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            read_failure_count = read_failure_count.saturating_add(1);
+            tracing::warn!(
+                conversation = %selected.directory.display(),
+                error = %error,
+                "openhands: skipping unreadable selected conversation"
+            );
+            if first_read_error.is_none() {
+                first_read_error = Some(error);
             }
         }
     }
@@ -959,7 +1204,7 @@ fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         };
         let root = &selected.root;
         // The base_state.json is a metadata sidecar (model, tools, skills).
-        if let Some(base_state_path) = selected.base_state()
+        if let Some(base_state_path) = selected.base_state()?
             && seen.insert(dedupe_path_key(base_state_path))
         {
             out.push(

@@ -447,7 +447,7 @@ fn cancellation_takes_precedence_over_deferred_event_read_failure() {
 }
 
 #[test]
-fn event_membership_is_selected_once_and_late_events_are_read_on_the_next_scan() {
+fn event_membership_changes_require_retry_and_late_events_are_read_on_the_next_scan() {
     let fixture = Fixture::new();
     let directory = fixture.session("selected", true);
     let new_event = directory.join("events/event-00002-late.json");
@@ -455,7 +455,8 @@ fn event_membership_is_selected_once_and_late_events_are_read_on_the_next_scan()
         put_event(&new_event, "user", "created after source selection");
     }));
     let connector = OpenHandsConnector::new();
-    assert_eq!(connector.scan(&ctx).unwrap()[0].messages.len(), 2);
+    let error = connector.scan(&ctx).unwrap_err();
+    assert!(format!("{error:#}").contains("retry required"));
     assert_eq!(connector.scan(&fixture.all()).unwrap()[0].messages.len(), 3);
 }
 

@@ -695,6 +695,24 @@ workspace rewrite. Physical directory aliases and overlapping selections do
 not duplicate messages. Missing, foreign, malformed or symlinked selections
 do not import unrelated histories from their transport directory.
 
+OpenHands reconstruction follows the saved `leaf_event_id`, parent links, and
+deliberately empty heads. Rewinds and alternate roots no longer merge abandoned
+branches into the visible conversation. Damaged native event files retain their
+filename-derived ancestry; duplicate IDs or cyclic active ancestry request a
+retry. Metadata reports the active leaf and the count of readable archived
+events. The selected event files and optional state file are checked before and
+after reconstruction and delivery, so a changed head or newly appended event
+cannot silently certify an inconsistent conversation.
+
+SDK `MessageEditEvent` records replace the targeted agent answer on the active
+branch. Final `FinishAction.message` text survives alongside its reasoning and
+tool invocation. Injected `extended_content` remains visible as system context,
+separate from authored user text. ACP tool events keep the last streamed update
+per call within each message-delimited segment, with one invocation and a
+separate tool result. Structured arguments, status, errors, diffs, terminal
+references, and explicit empty/false/zero outputs are retained; encoded media is
+represented by a readable placeholder in transcript content.
+
 Grok accepts exact `updates.jsonl`, `chat_history.jsonl`, and `summary.json`
 events for one session, and group `.cwd` events for that group's immediate
 sessions. Deletion events refresh the surviving history. Discovery and parsing
