@@ -10,8 +10,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use franken_agent_detection::connectors::sqlite_sync::{Connection, ConnectionExt};
 use franken_agent_detection::{
-    Connector, DiscoveredSourceRole, GooseConnector, Origin, ScanContext, ScanRoot,
-    SourceScanHooks,
+    Connector, DiscoveredSourceRole, GooseConnector, Origin, ScanContext, ScanRoot, SourceScanHooks,
 };
 use frankensqlite::compat::RowExt;
 use frankensqlite::params;
@@ -232,7 +231,10 @@ fn native_session_metadata_and_messages_share_one_snapshot_during_delivery() {
         .unwrap();
     assert_eq!(conversations.len(), 2);
     assert!(conversations.iter().all(|conversation| {
-        conversation.title.as_deref().is_some_and(|title| title.ends_with(" title"))
+        conversation
+            .title
+            .as_deref()
+            .is_some_and(|title| title.ends_with(" title"))
             && conversation.messages.len() == 2
             && conversation.messages[1].content == "original answer"
     }));
@@ -255,12 +257,8 @@ fn exact_database_wal_and_jsonl_events_keep_scope_and_first_root_provenance() {
     let connector = GooseConnector::new();
 
     for selected_path in [selected.clone(), sidecar(&selected, "-wal")] {
-        let first = ScanRoot::remote(
-            selected_path.clone(),
-            Origin::remote("goose-host"),
-            None,
-        )
-        .with_rewrite("/remote", "/local");
+        let first = ScanRoot::remote(selected_path.clone(), Origin::remote("goose-host"), None)
+            .with_rewrite("/remote", "/local");
         let expected_origin = first.origin.clone();
         let ctx = ScanContext::with_roots(
             unrelated.clone(),
@@ -297,8 +295,14 @@ fn exact_database_wal_and_jsonl_events_keep_scope_and_first_root_provenance() {
     let conversations = connector.scan(&ctx).unwrap();
     assert_eq!(conversations.len(), 1);
     assert_eq!(conversations[0].external_id.as_deref(), Some("legacy"));
-    assert_eq!(conversations[0].messages[0].content, "selected legacy history");
-    assert_eq!(conversations[0].metadata["origin"]["source_id"], "legacy-host");
+    assert_eq!(
+        conversations[0].messages[0].content,
+        "selected legacy history"
+    );
+    assert_eq!(
+        conversations[0].metadata["origin"]["source_id"],
+        "legacy-host"
+    );
 }
 
 #[test]
@@ -373,7 +377,10 @@ fn missing_exact_histories_never_fall_back_to_live_native_or_legacy_stores() {
     let temp = tempfile::tempdir().unwrap();
     let live_root = temp.path().join("live");
     let (database, _writer) = database(&live_root.join("data/sessions"));
-    legacy(&database.parent().unwrap().join("live.jsonl"), "live history");
+    legacy(
+        &database.parent().unwrap().join("live.jsonl"),
+        "live history",
+    );
     let output = Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
         .arg("goose_scope_child")
@@ -424,7 +431,9 @@ fn native_read_errors_follow_healthy_delivery_but_callback_errors_stop_immediate
     let (healthy, _writer) = database(&temp.path().join("healthy"));
     let foreign = temp.path().join("foreign.db");
     let foreign_writer = Connection::open(foreign.to_str().unwrap()).unwrap();
-    foreign_writer.execute("CREATE TABLE unrelated (value TEXT)").unwrap();
+    foreign_writer
+        .execute("CREATE TABLE unrelated (value TEXT)")
+        .unwrap();
     drop(foreign_writer);
     let jsonl = temp.path().join("healthy-legacy.jsonl");
     legacy(&jsonl, "healthy legacy history");
@@ -448,7 +457,11 @@ fn native_read_errors_follow_healthy_delivery_but_callback_errors_stop_immediate
         })
         .unwrap_err();
     assert_eq!(conversations.len(), 3);
-    assert!(conversations.iter().any(|conversation| conversation.source_path == jsonl));
+    assert!(
+        conversations
+            .iter()
+            .any(|conversation| conversation.source_path == jsonl)
+    );
     let error_text = format!("{error:#}");
     assert!(error_text.contains("failed to read 2 selected source(s)"));
     assert!(error_text.contains(corrupt_first.to_str().unwrap()));
@@ -480,7 +493,10 @@ fn a_store_disappearing_after_selection_is_reported_after_healthy_history() {
     legacy(&jsonl, "history after a disappearing database");
     let ctx = ScanContext::with_roots(
         PathBuf::new(),
-        vec![ScanRoot::local(database.clone()), ScanRoot::local(jsonl.clone())],
+        vec![
+            ScanRoot::local(database.clone()),
+            ScanRoot::local(jsonl.clone()),
+        ],
         None,
     )
     .with_progress_tick(Arc::new(move || {
@@ -510,7 +526,11 @@ fn native_ownership_does_not_cross_profiles_or_host_origins() {
     age_database(&native);
     let separate_profile = profile_b.join("active.jsonl");
     let unrelated_corrupt = temp.path().join("unrelated-corrupt.db");
-    fs::write(&unrelated_corrupt, b"unchanged unrelated database is not read").unwrap();
+    fs::write(
+        &unrelated_corrupt,
+        b"unchanged unrelated database is not read",
+    )
+    .unwrap();
     modified(&unrelated_corrupt, OLD);
     legacy(&separate_profile, "independent profile history");
     modified(&separate_profile, NEW);
@@ -526,12 +546,19 @@ fn native_ownership_does_not_cross_profiles_or_host_origins() {
         Some(SINCE),
     );
     let sources = connector.discover_source_files(&ctx).unwrap();
-    assert_eq!(sources.len(), 1, "unrelated old databases are not ownership sources");
+    assert_eq!(
+        sources.len(),
+        1,
+        "unrelated old databases are not ownership sources"
+    );
     assert_eq!(sources[0].source_path, separate_profile);
     let conversations = connector.scan(&ctx).unwrap();
     assert_eq!(conversations.len(), 1);
     assert_eq!(conversations[0].source_path, separate_profile);
-    assert_eq!(conversations[0].messages[0].content, "independent profile history");
+    assert_eq!(
+        conversations[0].messages[0].content,
+        "independent profile history"
+    );
     assert_eq!(conversations[0].metadata["origin"]["source_id"], "local");
 
     // A shared physical parent is still not migration evidence across origins.
@@ -547,13 +574,23 @@ fn native_ownership_does_not_cross_profiles_or_host_origins() {
         Some(SINCE),
     );
     let sources = connector.discover_source_files(&ctx).unwrap();
-    assert_eq!(sources.len(), 1, "another host does not establish migration ownership");
+    assert_eq!(
+        sources.len(),
+        1,
+        "another host does not establish migration ownership"
+    );
     assert_eq!(sources[0].source_path, same_directory);
     let conversations = connector.scan(&ctx).unwrap();
     assert_eq!(conversations.len(), 1);
     assert_eq!(conversations[0].source_path, same_directory);
-    assert_eq!(conversations[0].messages[0].content, "independent host history");
-    assert_eq!(conversations[0].metadata["origin"]["source_id"], "legacy-host");
+    assert_eq!(
+        conversations[0].messages[0].content,
+        "independent host history"
+    );
+    assert_eq!(
+        conversations[0].metadata["origin"]["source_id"],
+        "legacy-host"
+    );
 }
 
 #[test]
@@ -566,7 +603,10 @@ fn legacy_native_ids_are_independent_across_profiles_and_explicit_origins() {
     let connector = GooseConnector::new();
     let ctx = ScanContext::with_roots(
         PathBuf::new(),
-        vec![ScanRoot::local(first.clone()), ScanRoot::local(second.clone())],
+        vec![
+            ScanRoot::local(first.clone()),
+            ScanRoot::local(second.clone()),
+        ],
         None,
     );
     let conversations = connector.scan(&ctx).unwrap();
@@ -581,11 +621,7 @@ fn legacy_native_ids_are_independent_across_profiles_and_explicit_origins() {
     // Canonical file dedup must not erase an explicitly different origin.
     let root_a = ScanRoot::remote(first.clone(), Origin::remote("host-a"), None);
     let root_b = ScanRoot::remote(first, Origin::remote("host-b"), None);
-    let ctx = ScanContext::with_roots(
-        PathBuf::new(),
-        vec![root_a.clone(), root_b, root_a],
-        None,
-    );
+    let ctx = ScanContext::with_roots(PathBuf::new(), vec![root_a.clone(), root_b, root_a], None);
     let sources = connector.discover_source_files(&ctx).unwrap();
     assert_eq!(sources.len(), 2);
     assert_eq!(sources[0].origin.source_id, "host-a");
@@ -604,11 +640,7 @@ fn native_origin_dedupe_preserves_each_hosts_workspace_mapping() {
         .with_rewrite("/remote", "/host-a");
     let host_b = ScanRoot::remote(database, Origin::remote("host-b"), None)
         .with_rewrite("/remote", "/host-b");
-    let ctx = ScanContext::with_roots(
-        PathBuf::new(),
-        vec![host_a.clone(), host_b, host_a],
-        None,
-    );
+    let ctx = ScanContext::with_roots(PathBuf::new(), vec![host_a.clone(), host_b, host_a], None);
     let conversations = GooseConnector::new().scan(&ctx).unwrap();
     assert_eq!(conversations.len(), 4);
     for (origin, workspace) in [("host-a", "/host-a/work"), ("host-b", "/host-b/work")] {

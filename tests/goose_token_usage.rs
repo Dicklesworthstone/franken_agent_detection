@@ -22,8 +22,10 @@ fn reply(usage: Value) -> Value {
 
 #[test]
 fn native_cache_inclusive_input_becomes_disjoint_buckets() {
-    let raw = reply(json!({"inputTokens":500,"outputTokens":40,"totalTokens":540,
-        "cacheReadTokens":300,"cacheWriteTokens":50}));
+    let raw = reply(
+        json!({"inputTokens":500,"outputTokens":40,"totalTokens":540,
+        "cacheReadTokens":300,"cacheWriteTokens":50}),
+    );
     let usage = extract_tokens_for_agent("goose", &raw, "reply", "assistant");
     assert_eq!(usage.input_tokens, Some(150));
     assert_eq!(usage.output_tokens, Some(40));
@@ -38,13 +40,26 @@ fn native_cache_inclusive_input_becomes_disjoint_buckets() {
 
 #[test]
 fn zero_and_partial_recorded_usage_are_not_replaced_with_estimates() {
-    for value in [json!({"inputTokens":0,"outputTokens":0}), json!({"outputTokens":0})] {
-        let usage = extract_tokens_for_agent("goose", &reply(value), "long enough to estimate", "assistant");
+    for value in [
+        json!({"inputTokens":0,"outputTokens":0}),
+        json!({"outputTokens":0}),
+    ] {
+        let usage = extract_tokens_for_agent(
+            "goose",
+            &reply(value),
+            "long enough to estimate",
+            "assistant",
+        );
         assert_eq!(usage.output_tokens, Some(0));
         assert_eq!(usage.total_tokens(), Some(0));
         assert_eq!(usage.data_source, TokenDataSource::Api);
     }
-    let usage = extract_tokens_for_agent("goose", &reply(json!({"cacheReadTokens":7})), "", "assistant");
+    let usage = extract_tokens_for_agent(
+        "goose",
+        &reply(json!({"cacheReadTokens":7})),
+        "",
+        "assistant",
+    );
     assert_eq!(usage.input_tokens, None);
     assert_eq!(usage.cache_read_tokens, Some(7));
     assert_eq!(usage.data_source, TokenDataSource::Api);
@@ -52,17 +67,27 @@ fn zero_and_partial_recorded_usage_are_not_replaced_with_estimates() {
 
 #[test]
 fn impossible_cache_breakdowns_do_not_inflate_recorded_input() {
-    for (input, read, write) in [(20,40,1), (i64::MAX,i64::MAX,i64::MAX)] {
-        let usage = extract_tokens_for_agent("goose", &reply(json!({
-            "inputTokens":input,"cacheReadTokens":read,"cacheWriteTokens":write,
-        })), "reply", "assistant");
+    for (input, read, write) in [(20, 40, 1), (i64::MAX, i64::MAX, i64::MAX)] {
+        let usage = extract_tokens_for_agent(
+            "goose",
+            &reply(json!({
+                "inputTokens":input,"cacheReadTokens":read,"cacheWriteTokens":write,
+            })),
+            "reply",
+            "assistant",
+        );
         assert_eq!(usage.input_tokens, Some(input));
         assert_eq!(usage.total_tokens(), Some(input));
         assert_eq!(usage.cache_read_tokens, None);
         assert_eq!(usage.cache_creation_tokens, None);
     }
-    let usage = extract_tokens_for_agent("goose", &reply(json!({"inputTokens":20,
-        "outputTokens":-1,"cacheReadTokens":"17","cacheWriteTokens":-3})), "reply", "assistant");
+    let usage = extract_tokens_for_agent(
+        "goose",
+        &reply(json!({"inputTokens":20,
+        "outputTokens":-1,"cacheReadTokens":"17","cacheWriteTokens":-3})),
+        "reply",
+        "assistant",
+    );
     assert_eq!(usage.input_tokens, Some(20));
     assert_eq!(usage.output_tokens, None);
     assert_eq!(usage.total_tokens(), Some(20));
@@ -74,11 +99,17 @@ fn inference_fallback_and_legacy_model_metadata_remain_available() {
     raw["metadata"]["inference"]["resolvedModel"] = json!(" ");
     let usage = extract_tokens_for_agent("goose", &raw, "", "assistant");
     assert_eq!(usage.model_name.as_deref(), Some("claude-sonnet-latest"));
-    raw["metadata"]["inference"] = json!({"resolvedModel":"", "requestedModel":null, "provider":""});
+    raw["metadata"]["inference"] =
+        json!({"resolvedModel":"", "requestedModel":null, "provider":""});
     let usage = extract_tokens_for_agent("goose", &raw, "", "assistant");
     assert_eq!(usage.model_name.as_deref(), Some("old-session-model"));
     assert_eq!(usage.provider.as_deref(), Some("old-session-provider"));
-    let legacy = extract_tokens_for_agent("goose", &json!({"modelConfig":{"modelName":"gpt-4o"}}), "reply", "assistant");
+    let legacy = extract_tokens_for_agent(
+        "goose",
+        &json!({"modelConfig":{"modelName":"gpt-4o"}}),
+        "reply",
+        "assistant",
+    );
     assert_eq!(legacy.model_name.as_deref(), Some("gpt-4o"));
     assert_eq!(legacy.provider.as_deref(), Some("openai"));
     assert_eq!(legacy.data_source, TokenDataSource::Estimated);
@@ -106,7 +137,10 @@ fn native_requests_are_counted_once_and_results_are_not_invocations() {
     let usage = extract_tokens_for_agent("goose", &raw, "request", "assistant");
     assert_eq!(usage.tool_call_count, 1);
     raw["cass"] = json!({"tool_call_count":0});
-    assert_eq!(extract_tokens_for_agent("goose", &raw, "request", "assistant").tool_call_count, 0);
+    assert_eq!(
+        extract_tokens_for_agent("goose", &raw, "request", "assistant").tool_call_count,
+        0
+    );
 }
 
 #[test]

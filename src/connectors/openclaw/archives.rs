@@ -57,13 +57,11 @@ impl<'a> TranscriptName<'a> {
                 return None;
             }
             let (timestamp, generation) = parse_archive_suffix(suffix)?;
-            let archived_at_ms = chrono::NaiveDateTime::parse_from_str(
-                timestamp,
-                "%Y-%m-%dT%H-%M-%S%.fZ",
-            )
-            .ok()?
-            .and_utc()
-            .timestamp_millis();
+            let archived_at_ms =
+                chrono::NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%dT%H-%M-%S%.fZ")
+                    .ok()?
+                    .and_utc()
+                    .timestamp_millis();
             return Some(Self {
                 session_id,
                 identity: normalized,
@@ -111,15 +109,16 @@ fn parse_archive_suffix(suffix: &str) -> Option<(&str, Option<&str>)> {
     let end = suffix.find('Z')? + 1;
     let timestamp = &suffix[..end];
     if !matches!(timestamp.len(), 20 | 24)
-        || !timestamp.bytes().enumerate().all(|(index, byte)| {
-            match index {
+        || !timestamp
+            .bytes()
+            .enumerate()
+            .all(|(index, byte)| match index {
                 4 | 7 | 13 | 16 => byte == b'-',
                 10 => byte == b'T',
                 19 if timestamp.len() == 24 => byte == b'.',
                 last if last == timestamp.len() - 1 => byte == b'Z',
                 _ => byte.is_ascii_digit(),
-            }
-        })
+            })
     {
         return None;
     }

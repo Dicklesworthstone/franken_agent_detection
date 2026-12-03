@@ -592,6 +592,16 @@ headers and legacy messages without IDs remain supported. Replay keeps one
 payload per surviving ID, and the existing 32 MiB metadata compaction
 threshold is unchanged.
 
+Gemini delegated histories under `chats/<parent-session>/<agent>.jsonl` are
+also imported, including when only a child transcript is selected. Parent and
+raw agent IDs remain separate metadata and form a stable combined identity.
+The native header must agree with the filename, and replay cannot switch the
+owning session or project. Subagent workspace directories, thought summaries,
+tools and usage use the same replay and extraction paths as main histories.
+Exact file selections, remote provenance, workspace rewrites, exclusions and
+source completion checks remain scoped to the selected transcript;
+`CASS_SKIP_SUBAGENTS` excludes native child files before they are read.
+
 Gemini messages also retain stored thought summaries and tool activity when
 ordinary text is empty. Each native message remains one normalized message;
 tool names, call IDs and arguments are exposed through `invocations`.

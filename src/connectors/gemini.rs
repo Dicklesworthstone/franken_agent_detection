@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
@@ -24,6 +24,8 @@ use super::{
 use crate::types::{
     DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
 };
+
+mod subagents;
 
 /// Final JSONL history in insertion order, with one retained value per native ID.
 /// Replacing a streamed message drops its previous payload immediately. The
@@ -321,13 +323,21 @@ impl GeminiConnector {
 
     fn is_session_file(path: &Path) -> bool {
         crate::is_gemini_session_file(path)
+            && (crate::gemini_subagent_path_identity(path).is_none()
+                || subagents::path_without_links(path))
     }
 
     /// Find all legacy JSON and current event-sourced JSONL session files.
-    /// Structure: `~/.gemini/tmp/<project>/chats/session-*.{json,jsonl}`.
+    /// Main: `~/.gemini/tmp/<project>/chats/session-*.{json,jsonl}`.
+    /// Delegated: `~/.gemini/tmp/<project>/chats/<parent>/<agent>.jsonl`.
     fn session_files(root: &Path) -> Vec<PathBuf> {
+        let skip_subagents = subagents::skip_subagents();
+        let admitted = |path: &Path| {
+            Self::is_session_file(path)
+                && !(skip_subagents && crate::gemini_subagent_path_identity(path).is_some())
+        };
         if root.is_file() {
-            return if Self::is_session_file(root) {
+            return if admitted(root) {
                 vec![root.to_path_buf()]
             } else {
                 Vec::new()
@@ -340,7 +350,7 @@ impl GeminiConnector {
                 continue;
             }
             let path = entry.path();
-            if Self::is_session_file(path) {
+            if admitted(path) {
                 files.push(path.to_path_buf());
             }
         }
@@ -356,6 +366,18 @@ impl GeminiConnector {
     fn looks_like_root(path: &Path) -> bool {
         Self::is_session_file(path)
             || path.join("chats").exists()
+            || (path.file_name().is_some_and(|name| name == "chats")
+                && fs::read_dir(path).is_ok_and(|mut parents| {
+                    parents.any(|parent| {
+                        parent.is_ok_and(|parent| {
+                            fs::read_dir(parent.path()).is_ok_and(|mut children| {
+                                children.any(|child| {
+                                    child.is_ok_and(|child| Self::is_session_file(&child.path()))
+                                })
+                            })
+                        })
+                    })
+                }))
             || fs::read_dir(path)
                 .is_ok_and(|mut d| d.any(|e| e.is_ok_and(|e| Self::is_session_file(&e.path()))))
             || fs::read_dir(path)
@@ -403,7 +425,16 @@ impl GeminiConnector {
             explicit
         };
 
-        roots.sort_by(|a, b| a.path.cmp(&b.path));
+        // Exact watcher selections own provenance when an enclosing root is
+        // also present. Physical-source dedup below keeps both scan routes in
+        // agreement, including roots reached through directory aliases.
+        roots.sort_by(|a, b| {
+            b.path
+                .components()
+                .count()
+                .cmp(&a.path.components().count())
+                .then_with(|| a.path.cmp(&b.path))
+        });
         roots.dedup_by(|a, b| a.path == b.path);
         roots
     }
@@ -411,6 +442,7 @@ impl GeminiConnector {
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut out = Vec::new();
+        let mut seen = HashSet::new();
         for root in Self::source_roots(ctx) {
             if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
                 continue;
@@ -418,6 +450,7 @@ impl GeminiConnector {
             for file in Self::session_files(&root.path) {
                 if path_is_excluded(&file, &excluded_paths)
                     || !file_modified_since(&file, ctx.since_ts)
+                    || !seen.insert(fs::canonicalize(&file).unwrap_or_else(|_| file.clone()))
                 {
                     continue;
                 }
@@ -530,6 +563,8 @@ impl GeminiConnector {
     ) -> io::Result<Value> {
         let mut session = Map::new();
         let mut messages = ReplayedMessages::default();
+        let subagent = crate::gemini_subagent_path_identity(file).is_some();
+        let mut subagent_identity: Option<subagents::Identity> = None;
 
         for (line_index, line_result) in JsonlLines::with_byte_limit(reader, byte_limit).enumerate()
         {
@@ -549,6 +584,9 @@ impl GeminiConnector {
                         %error,
                         "gemini: skipping malformed JSONL line"
                     );
+                    if subagent && subagent_identity.is_none() {
+                        return Ok(Value::Null);
+                    }
                     continue;
                 }
             };
@@ -558,8 +596,19 @@ impl GeminiConnector {
                     line = line_number,
                     "gemini: skipping non-object JSONL line"
                 );
+                if subagent && subagent_identity.is_none() {
+                    return Ok(Value::Null);
+                }
                 continue;
             };
+
+            if subagent && subagent_identity.is_none() {
+                subagent_identity = subagents::Identity::from_header(file, &object);
+                if subagent_identity.is_none() {
+                    tracing::debug!(path = %file.display(), "gemini: unsupported subagent header");
+                    return Ok(Value::Null);
+                }
+            }
 
             // Event precedence follows Gemini's loader. A native message ID
             // identifies a whole replacement, not an additional content block.
@@ -575,6 +624,13 @@ impl GeminiConnector {
                 messages.upsert(Value::Object(object));
             } else if object.get("$set").is_some_and(Value::is_object) {
                 if let Some(Value::Object(fields)) = object.remove("$set") {
+                    if subagent_identity
+                        .as_ref()
+                        .is_some_and(|identity| !identity.accepts_update(&fields))
+                    {
+                        tracing::warn!(path = %file.display(), "gemini: mixed subagent identities");
+                        return Ok(Value::Null);
+                    }
                     Self::apply_session_fields(
                         &mut session,
                         &mut messages,
@@ -586,8 +642,21 @@ impl GeminiConnector {
                 }
             } else if (object.get("sessionId").and_then(Value::as_str).is_some()
                 && object.get("projectHash").and_then(Value::as_str).is_some())
-                || object.get("kind").and_then(Value::as_str) == Some("main")
+                || matches!(
+                    object.get("kind").and_then(Value::as_str),
+                    Some("main" | "subagent")
+                )
             {
+                // Check exactly the fields that the replay will apply. A
+                // malformed `id`, `$patch` or `$rewindTo` does not make this
+                // a message/control record and must not bypass identity.
+                if subagent_identity
+                    .as_ref()
+                    .is_some_and(|identity| !identity.accepts_update(&object))
+                {
+                    tracing::warn!(path = %file.display(), "gemini: mixed subagent identities");
+                    return Ok(Value::Null);
+                }
                 Self::apply_session_fields(
                     &mut session,
                     &mut messages,
@@ -811,6 +880,7 @@ fn scan_gemini_with_hooks(
     let excluded_paths = excluded_scan_paths_from_env()?;
     let roots: Vec<ScanRoot> = GeminiConnector::source_roots(ctx);
     let mut failures = SourceFailures::default();
+    let mut seen = HashSet::new();
 
     for root in roots {
         if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
@@ -821,7 +891,9 @@ fn scan_gemini_with_hooks(
 
         for file in files {
             // Skip files excluded or not modified since last scan (incremental indexing)
-            if path_is_excluded(&file, &excluded_paths) || !file_modified_since(&file, ctx.since_ts)
+            if path_is_excluded(&file, &excluded_paths)
+                || !file_modified_since(&file, ctx.since_ts)
+                || !seen.insert(fs::canonicalize(&file).unwrap_or_else(|_| file.clone()))
             {
                 continue;
             }
@@ -874,6 +946,15 @@ fn scan_gemini_with_hooks(
                 continue;
             }
             let Some(mut val) = parsed else { continue };
+            let subagent_parent =
+                crate::gemini_subagent_path_identity(&file).map(|(parent, _)| parent);
+            // Legacy main-shaped exports can also carry a delegated kind.
+            // Keep their existing identity while honoring the same opt-out.
+            if val.get("kind").and_then(Value::as_str) == Some("subagent")
+                && subagents::skip_subagents()
+            {
+                continue;
+            }
 
             // Extract session metadata
             let session_id = val
@@ -888,6 +969,15 @@ fn scan_gemini_with_hooks(
             // Parse session-level timestamps
             let start_time = val.get("startTime").and_then(parse_timestamp);
             let last_updated = val.get("lastUpdated").and_then(parse_timestamp);
+            let directories: Vec<String> = val
+                .get("directories")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|directory| !directory.trim().is_empty())
+                .map(str::to_owned)
+                .collect();
 
             // Parse messages array
             let Some(messages_value) = val
@@ -981,13 +1071,21 @@ fn scan_gemini_with_hooks(
 
             // Try to extract actual workspace from message content first
             // Gemini stores by hash, but messages often contain the real project path
-            let workspace = extract_workspace_from_content(&messages).or_else(|| {
-                // Fallback to parent directory structure
-                // Structure: ~/.gemini/tmp/<hash>/chats/session-*.json
-                file.parent() // chats/
-                    .and_then(|p| p.parent()) // <hash>/
-                    .map(std::path::Path::to_path_buf)
-            });
+            let workspace = subagent_parent
+                .and_then(|_| directories.first().map(PathBuf::from))
+                .or_else(|| extract_workspace_from_content(&messages))
+                .or_else(|| {
+                    // Fallback to parent directory structure
+                    // Structure: ~/.gemini/tmp/<hash>/chats/session-*.json
+                    let session_directory = if subagent_parent.is_some() {
+                        file.parent().and_then(Path::parent)
+                    } else {
+                        file.parent()
+                    };
+                    session_directory // chats/
+                        .and_then(|p| p.parent()) // <hash>/
+                        .map(std::path::Path::to_path_buf)
+                });
 
             let mut conv = NormalizedConversation {
                 agent_slug: "gemini".into(),
@@ -1004,6 +1102,23 @@ fn scan_gemini_with_hooks(
                 }),
                 messages,
             };
+            if let Some(parent) = subagent_parent {
+                let agent = conv
+                    .external_id
+                    .as_deref()
+                    .expect("validated subagent session ID");
+                conv.metadata["kind"] = "subagent".into();
+                conv.metadata["format"] = "subagent-jsonl".into();
+                conv.metadata["parent_session_id"] = parent.into();
+                conv.metadata["agent_id"] = agent.into();
+                conv.external_id = Some(format!(
+                    "subagent:{}",
+                    serde_json::to_string(&(parent, agent))?
+                ));
+            }
+            if !directories.is_empty() {
+                conv.metadata["directories"] = serde_json::to_value(directories)?;
+            }
             root.apply_workspace_rewrite(&mut conv);
             if let Err(error) = snapshot.check(&file) {
                 failures.record(&file, error);

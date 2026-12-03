@@ -817,20 +817,45 @@ fn env_override_roots(slug: &str) -> Option<Vec<PathBuf>> {
 
 /// Path admission shared by Gemini detection and session scanning.
 fn is_gemini_session_file(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with("session-"))
-        && path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("jsonl")
-            })
-        && path
-            .parent()
-            .and_then(Path::file_name)
+    gemini_subagent_path_identity(path).is_some()
+        || (path
+            .file_name()
             .and_then(|name| name.to_str())
-            == Some("chats")
+            .is_some_and(|name| name.starts_with("session-"))
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("jsonl")
+                })
+            && path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                == Some("chats"))
+}
+
+/// Native delegated histories live one level below `chats`, under the full
+/// sanitized parent ID. Their filenames contain the full sanitized agent ID.
+/// Schema validation belongs to the connector; detection only admits this
+/// producer-owned shape, never a parentless arbitrary JSONL file.
+fn gemini_subagent_path_identity(path: &Path) -> Option<(&str, &str)> {
+    if !path.extension()?.to_str()?.eq_ignore_ascii_case("jsonl") {
+        return None;
+    }
+    let parent = path.parent()?;
+    if parent.parent()?.file_name()? != "chats" {
+        return None;
+    }
+    let parent_id = parent.file_name()?.to_str()?;
+    let agent_id = path.file_stem()?.to_str()?;
+    let safe_component = |value: &str| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    };
+    (safe_component(parent_id) && safe_component(agent_id)).then_some((parent_id, agent_id))
 }
 
 /// Claude Code detection roots when `CLAUDE_CONFIG_DIR` is set (cass #448).

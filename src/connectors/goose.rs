@@ -33,9 +33,7 @@ use super::token_extraction::extract_tokens_for_agent;
 use serde::Deserialize;
 use walkdir::WalkDir;
 
-use super::scan::{
-    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot,
-};
+use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
 use super::utils::{
     MAX_SCAN_FILE_BYTES, dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env,
     path_is_excluded, unwrap_skill_invocations,
@@ -288,8 +286,7 @@ impl GooseConnector {
         // An unchanged native store still owns its migrated sessions. Read its
         // session IDs only when a selected legacy transcript shares that origin
         // and physical store; unrelated profiles must not reopen one another.
-        let transcript_scopes: HashSet<_> =
-            transcripts.iter().map(Self::source_scope).collect();
+        let transcript_scopes: HashSet<_> = transcripts.iter().map(Self::source_scope).collect();
         databases.retain(|source| {
             source.modified_since(ctx)
                 || transcript_scopes.contains(&Self::source_scope(&source.database))
@@ -306,10 +303,7 @@ impl GooseConnector {
             .collect())
     }
 
-    fn discover_sqlite_sources(
-        ctx: &ScanContext,
-        excluded_paths: &[PathBuf],
-    ) -> Vec<SqliteSource> {
+    fn discover_sqlite_sources(ctx: &ScanContext, excluded_paths: &[PathBuf]) -> Vec<SqliteSource> {
         let mut candidates: Vec<(ScanRoot, PathBuf)> = Vec::new();
         if ctx.use_default_detection() {
             // Mirrors scan(): a sessions.db under data_dir scopes discovery
@@ -444,10 +438,8 @@ impl GooseConnector {
             jsonl_files.sort();
 
             for jsonl_file in jsonl_files {
-                if !seen_files.insert((
-                    root.origin.source_id.clone(),
-                    dedupe_path_key(&jsonl_file),
-                )) {
+                if !seen_files.insert((root.origin.source_id.clone(), dedupe_path_key(&jsonl_file)))
+                {
                     continue;
                 }
                 if !file_modified_since(&jsonl_file, ctx.since_ts) {
@@ -474,16 +466,27 @@ impl GooseConnector {
                 "sessions",
                 "PRAGMA table_info(sessions)",
                 &[
-                    "id", "description", "working_dir", "created_at", "updated_at",
-                    "provider_name", "model_config_json", "session_type",
+                    "id",
+                    "description",
+                    "working_dir",
+                    "created_at",
+                    "updated_at",
+                    "provider_name",
+                    "model_config_json",
+                    "session_type",
                 ],
             ),
             (
                 "messages",
                 "PRAGMA table_info(messages)",
                 &[
-                    "session_id", "role", "content_json", "created_timestamp",
-                    "tokens", "metadata_json", "message_id",
+                    "session_id",
+                    "role",
+                    "content_json",
+                    "created_timestamp",
+                    "tokens",
+                    "metadata_json",
+                    "message_id",
                 ],
             ),
         ];
@@ -493,7 +496,10 @@ impl GooseConnector {
             })
             .context("failed to inspect Goose SQLite schema")?;
         for &(table, pragma, required_columns) in TABLES {
-            if !tables.iter().any(|(name, kind)| name.eq_ignore_ascii_case(table) && kind == "table") {
+            if !tables
+                .iter()
+                .any(|(name, kind)| name.eq_ignore_ascii_case(table) && kind == "table")
+            {
                 tracing::debug!(table, "goose sqlite: unsupported table schema");
                 return Ok(false);
             }
@@ -501,7 +507,9 @@ impl GooseConnector {
                 .query_map_collect(pragma, &[], |row| row.get_typed(1))
                 .with_context(|| format!("failed to inspect Goose {table} columns"))?;
             if required_columns.iter().any(|required| {
-                !columns.iter().any(|column| column.eq_ignore_ascii_case(required))
+                !columns
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case(required))
             }) {
                 tracing::debug!(table, "goose sqlite: unsupported column schema");
                 return Ok(false);
@@ -575,11 +583,8 @@ impl GooseConnector {
 
             owned_ids.extend(sessions.iter().map(|session| session.id.clone()));
             let mut seen_in_store = HashSet::new();
-            let message_columns: Vec<String> = conn.query_map_collect(
-                "PRAGMA table_info(messages)",
-                &[],
-                |row| row.get_typed(1),
-            )?;
+            let message_columns: Vec<String> =
+                conn.query_map_collect("PRAGMA table_info(messages)", &[], |row| row.get_typed(1))?;
             let has_message_sequence = message_columns
                 .iter()
                 .any(|column| column.eq_ignore_ascii_case("id"));
@@ -681,10 +686,8 @@ impl GooseConnector {
             "SELECT message_id, role, content_json, created_timestamp, tokens, metadata_json \
              FROM messages WHERE session_id = ? ORDER BY created_timestamp ASC"
         };
-        let rows: Vec<GooseSqliteMessage> = conn.query_map_collect(
-            query,
-            params![session_id],
-            |row| {
+        let rows: Vec<GooseSqliteMessage> =
+            conn.query_map_collect(query, params![session_id], |row| {
                 Ok(GooseSqliteMessage {
                     message_id: row.get_typed(0)?,
                     role: row.get_typed(1)?,
@@ -693,8 +696,7 @@ impl GooseConnector {
                     tokens: row.get_typed(4)?,
                     metadata_json: row.get_typed(5)?,
                 })
-            },
-        )?;
+            })?;
 
         let mut messages = Vec::new();
 
@@ -711,8 +713,7 @@ impl GooseConnector {
                 .and_then(normalize_goose_ts_value);
 
             // Parse content_json to extract text and tool invocations
-            let content =
-                parse_goose_content_json(row.content_json.as_deref().unwrap_or("[]"));
+            let content = parse_goose_content_json(row.content_json.as_deref().unwrap_or("[]"));
             let role = content.normalized_role(&raw_role).to_string();
 
             // Extract model and provider info from metadata_json or session defaults
@@ -944,7 +945,10 @@ impl Connector for GooseConnector {
                         }) {
                             root.apply_workspace_rewrite(&mut conversation);
                         } else {
-                            ctx.apply_workspace_rewrite_for_path(&source.scan_root, &mut conversation);
+                            ctx.apply_workspace_rewrite_for_path(
+                                &source.scan_root,
+                                &mut conversation,
+                            );
                         }
                         owned_sessions.insert(identity);
                         on_conversation(conversation)?;
@@ -1202,9 +1206,9 @@ fn parse_goose_content(value: &serde_json::Value) -> GooseContent {
                         let Some(value) = result.get("value") else {
                             continue;
                         };
-                        let blocks = value.as_array().or_else(|| {
-                            value.get("content").and_then(serde_json::Value::as_array)
-                        });
+                        let blocks = value
+                            .as_array()
+                            .or_else(|| value.get("content").and_then(serde_json::Value::as_array));
                         let Some(blocks) = blocks else {
                             continue;
                         };
@@ -1642,7 +1646,9 @@ mod tests {
     #[test]
     fn parse_content_json_text_block() {
         let json = r#"[{"type": "text", "text": "Hello, world!"}]"#;
-        let GooseContent { text, invocations, .. } = parse_goose_content_json(json);
+        let GooseContent {
+            text, invocations, ..
+        } = parse_goose_content_json(json);
         assert_eq!(text, "Hello, world!");
         assert!(invocations.is_empty());
     }
@@ -1663,7 +1669,9 @@ mod tests {
             }
         ]);
         let json_str = serde_json::to_string(&json).unwrap();
-        let GooseContent { text, invocations, .. } = parse_goose_content_json(&json_str);
+        let GooseContent {
+            text, invocations, ..
+        } = parse_goose_content_json(&json_str);
         assert_eq!(text, "Let me read that file.");
         assert_eq!(invocations.len(), 1);
         assert_eq!(invocations[0].name, "read_file");
@@ -1683,7 +1691,9 @@ mod tests {
             {"type": "toolRequest", "toolCall": {"value": {"name": "write_file", "arguments": {"path": "a.txt"}}}}
         ]);
         let json_str = serde_json::to_string(&json).unwrap();
-        let GooseContent { text, invocations, .. } = parse_goose_content_json(&json_str);
+        let GooseContent {
+            text, invocations, ..
+        } = parse_goose_content_json(&json_str);
         assert_eq!(text, "Done.");
         assert_eq!(invocations.len(), 2);
         assert_eq!(invocations[0].name, "bash");
@@ -1692,21 +1702,27 @@ mod tests {
 
     #[test]
     fn parse_content_json_bare_string() {
-        let GooseContent { text, invocations, .. } = parse_goose_content_json(r#""just a string""#);
+        let GooseContent {
+            text, invocations, ..
+        } = parse_goose_content_json(r#""just a string""#);
         assert_eq!(text, "just a string");
         assert!(invocations.is_empty());
     }
 
     #[test]
     fn parse_content_json_empty() {
-        let GooseContent { text, invocations, .. } = parse_goose_content_json("[]");
+        let GooseContent {
+            text, invocations, ..
+        } = parse_goose_content_json("[]");
         assert_eq!(text, "");
         assert!(invocations.is_empty());
     }
 
     #[test]
     fn parse_content_json_invalid() {
-        let GooseContent { text, invocations, .. } = parse_goose_content_json("not json");
+        let GooseContent {
+            text, invocations, ..
+        } = parse_goose_content_json("not json");
         assert_eq!(text, "");
         assert!(invocations.is_empty());
     }

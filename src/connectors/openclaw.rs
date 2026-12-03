@@ -255,8 +255,7 @@ impl OpenClawConnector {
     }
 
     fn session_root_from_candidate(path: &Path) -> Option<PathBuf> {
-        let dir = if path.is_file()
-            || (!path.is_dir() && TranscriptName::for_path(path).is_some())
+        let dir = if path.is_file() || (!path.is_dir() && TranscriptName::for_path(path).is_some())
         {
             path.parent().unwrap_or(path)
         } else {
@@ -283,13 +282,13 @@ impl OpenClawConnector {
         {
             // Preserve a selected file as the traversal boundary. Its parent
             // supplies agent/session identity later, never sibling admission.
-            roots.push(if path.is_file()
-                || (!path.is_dir() && TranscriptName::for_path(path).is_some())
-            {
-                path.to_path_buf()
-            } else {
-                explicit
-            });
+            roots.push(
+                if path.is_file() || (!path.is_dir() && TranscriptName::for_path(path).is_some()) {
+                    path.to_path_buf()
+                } else {
+                    explicit
+                },
+            );
         }
 
         let embedded_agents = path.join(".openclaw").join("agents");
@@ -829,9 +828,12 @@ impl OpenClawConnector {
             .strip_prefix(root)
             .ok()
             .and_then(|rel| {
-                name.map_or_else(|| rel.with_extension(""), |name| rel.with_file_name(name.identity))
-                    .to_str()
-                    .map(std::string::ToString::to_string)
+                name.map_or_else(
+                    || rel.with_extension(""),
+                    |name| rel.with_file_name(name.identity),
+                )
+                .to_str()
+                .map(std::string::ToString::to_string)
             })
             .or_else(|| {
                 name.map(|name| name.identity.to_string()).or_else(|| {
@@ -887,7 +889,8 @@ impl OpenClawConnector {
         if let Some(name) = name
             && let Some(archive) = name.archive
         {
-            metadata["session_id"] = serde_json::json!(acc.session_id.as_deref().unwrap_or(name.session_id));
+            metadata["session_id"] =
+                serde_json::json!(acc.session_id.as_deref().unwrap_or(name.session_id));
             metadata["archive"] = serde_json::json!({
                 "reason": archive.reason,
                 "timestamp": archive.timestamp,
