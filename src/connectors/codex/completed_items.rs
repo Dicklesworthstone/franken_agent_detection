@@ -581,12 +581,17 @@ struct Key {
 fn keys(message: &NormalizedMessage) -> Vec<Key> {
     let extra = &message.extra["cass"];
     let call = !message.invocations.is_empty() || message.role == "tool";
-    let projected_call =
-        label(extra, "record_type") == Some("item_completed") && label(extra, "call_id").is_some();
+    // Hosted web completion IDs are the original ResponseItem IDs, even
+    // though the legacy display protocol also calls them call_id.
+    let hosted_web = label(extra, "record_type") == Some("item_completed")
+        && label(&extra["completed_item"], "type") == Some("WebSearch");
+    let projected_call = label(extra, "record_type") == Some("item_completed")
+        && label(extra, "call_id").is_some()
+        && !hosted_web;
     ["item_id", "call_id"]
         .into_iter()
         .filter_map(|kind| {
-            if kind == "call_id" && !call {
+            if kind == "call_id" && (!call || hosted_web) {
                 return None;
             }
             // Command/tool lifecycle IDs occupy the call namespace even

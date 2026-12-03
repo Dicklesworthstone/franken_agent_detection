@@ -1,5 +1,6 @@
 mod completed_items;
 mod reader;
+mod response_items;
 mod user_prompts;
 
 pub use reader::{
@@ -899,6 +900,25 @@ fn scan_codex_with_hooks(
                                 let payload_type = payload.get("type").and_then(|v| v.as_str());
 
                                 match payload_type {
+                                    Some(
+                                        "web_search_call"
+                                        | "local_shell_call"
+                                        | "tool_search_call"
+                                        | "tool_search_output",
+                                    ) => {
+                                        if let Some(message) = response_items::parse(
+                                            &val,
+                                            created,
+                                            compact_message_extra,
+                                        ) {
+                                            update_time_bounds(
+                                                &mut started_at,
+                                                &mut ended_at,
+                                                created,
+                                            );
+                                            messages.push(message);
+                                        }
+                                    }
                                     // Modern Codex encodes tool calls as
                                     // `response_item` entries rather than
                                     // `event_msg`/`tool_call`. `function_call`

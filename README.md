@@ -453,6 +453,13 @@ item or call identities within their owning thread and turn; repeated text in
 independent turns remains separate. Raw tool arguments and completion metadata
 survive that reconciliation, including the large-rollout compaction path.
 
+Raw Codex rollouts also retain built-in web search, local-shell execution and
+tool-search activity. Calls keep their native IDs and structured arguments;
+readable tool-search results become tool messages with their recorded call
+links when present. Results without a call ID remain independent. Hosted web
+item IDs remain distinct from tool call IDs, so raw and completed projections
+can reconcile without joining unrelated calls.
+
 Native Codex `token_usage_record` entries retain each response's usage once,
 with its sampled model, including reasoning-only and usage-only responses.
 Turn/thread cumulative totals are excluded. Cache reads and cache writes are

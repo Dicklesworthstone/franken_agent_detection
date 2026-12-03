@@ -737,13 +737,21 @@ pub(super) fn codex_raw_tool_call_count(extra: &Value) -> u32 {
     let entry_type = extra.get("type").and_then(Value::as_str);
     let payload = extra.get("payload");
     let payload_type = payload.and_then(|p| p.get("type")).and_then(Value::as_str);
-    if matches!(
-        (entry_type, payload_type),
-        (
-            Some("response_item"),
-            Some("function_call" | "custom_tool_call")
-        ) | (Some("event_msg"), Some("tool_call"))
-    ) || matches!(entry_type, Some("function_call" | "custom_tool_call"))
+    let is_call = |kind| {
+        matches!(
+            kind,
+            Some(
+                "function_call"
+                    | "custom_tool_call"
+                    | "web_search_call"
+                    | "local_shell_call"
+                    | "tool_search_call"
+            )
+        )
+    };
+    if (entry_type == Some("response_item") && is_call(payload_type))
+        || (entry_type == Some("event_msg") && payload_type == Some("tool_call"))
+        || is_call(entry_type)
     {
         1
     } else {
