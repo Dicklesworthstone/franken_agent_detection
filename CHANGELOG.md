@@ -54,6 +54,12 @@ window is since GitHub Release
 
 ### Fixed
 
+- **OpenCode 2.4: restore split assistant messages (CASS #590).** Backport
+  ordered `session_part` content, structured assistant tool calls and API usage
+  to the CASS-compatible 0.3.10 SQLite/runtime family. Earlier inline content
+  remains authoritative; selected scans do not read unrelated parts. Preserve
+  tool-only turns and recognize native `assistant` and canonical `agent` roles.
+
 - Discover Factory, Cursor, Gemini, Vibe and Prime Agent stores inside remote
   mirrors that retain only the configured source basename (CASS #520).
   Hosts attach the configured remote path with

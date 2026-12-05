@@ -914,6 +914,89 @@ fn extract_zcode_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
     usage
 }
 
+fn extract_opencode_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
+    let model_name = extra
+        .get("modelID")
+        .or_else(|| extra.pointer("/model/id"))
+        .or_else(|| extra.pointer("/model/modelID"))
+        .or_else(|| extra.get("model"))
+        .or_else(|| extra.pointer("/cass/model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(String::from);
+    let provider = extra
+        .get("providerID")
+        .or_else(|| extra.get("provider"))
+        .or_else(|| extra.pointer("/model/providerID"))
+        .or_else(|| extra.pointer("/model/provider"))
+        .or_else(|| extra.pointer("/cass/provider"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            model_name
+                .as_deref()
+                .map(|name| normalize_model(name).provider)
+        });
+    let tool_call_count = u32::try_from(
+        extra
+            .pointer("/cass/tool_call_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    )
+    .unwrap_or(u32::MAX);
+    let mut usage = ExtractedTokenUsage {
+        model_name,
+        provider,
+        has_tool_calls: tool_call_count > 0,
+        tool_call_count,
+        ..Default::default()
+    };
+    if !matches!(role, "assistant" | "agent") {
+        return usage;
+    }
+    if let Some(tokens) = extra
+        .get("tokens")
+        .or_else(|| extra.get("usage"))
+        .filter(|value| value.is_object())
+    {
+        let read_nonnegative = |pointer: &str| {
+            tokens
+                .pointer(pointer)
+                .and_then(Value::as_i64)
+                .filter(|value| *value >= 0)
+        };
+        let input = read_nonnegative("/input").or_else(|| read_nonnegative("/input_tokens"));
+        let output = read_nonnegative("/output").or_else(|| read_nonnegative("/output_tokens"));
+        let reasoning =
+            read_nonnegative("/reasoning").or_else(|| read_nonnegative("/reasoning_tokens"));
+        let cache_read = read_nonnegative("/cache/read")
+            .or_else(|| read_nonnegative("/cacheRead"))
+            .or_else(|| read_nonnegative("/cache_read_tokens"));
+        let cache_write = read_nonnegative("/cache/write")
+            .or_else(|| read_nonnegative("/cacheWrite"))
+            .or_else(|| read_nonnegative("/cache_creation_tokens"));
+        // OpenCode creates messages with zero-initialized counters before
+        // receiving usage. Match the current upstream reader's estimate
+        // fallback until at least one real API count is present.
+        if [input, output, reasoning, cache_read, cache_write]
+            .into_iter()
+            .flatten()
+            .any(|value| value > 0)
+        {
+            usage.input_tokens = input;
+            usage.output_tokens = output;
+            usage.thinking_tokens = reasoning;
+            usage.cache_read_tokens = cache_read;
+            usage.cache_creation_tokens = cache_write;
+            usage.data_source = TokenDataSource::Api;
+        }
+    }
+    usage
+}
+
 /// Extract token usage from a message, dispatching by agent type.
 #[must_use]
 #[allow(clippy::too_many_lines)]
@@ -926,6 +1009,7 @@ pub fn extract_tokens_for_agent(
     let extracted = match agent_slug {
         "claude_code" => extract_claude_code_tokens(extra),
         "codex" => extract_codex_tokens(extra),
+        "opencode" => extract_opencode_tokens(extra, role),
         "zcode" => extract_zcode_tokens(extra, role),
         "gemini" => extract_gemini_tokens(extra, role),
         "qwen" => extract_qwen_tokens(extra, role),
@@ -1126,7 +1210,7 @@ pub fn extract_tokens_for_agent(
                 }
             }
         }
-        "cursor" | "factory" | "opencode" | "antigravity" => {
+        "cursor" | "factory" | "antigravity" => {
             let model_name = extra
                 .get("model")
                 .or_else(|| extra.pointer("/cass/model"))
@@ -1170,6 +1254,68 @@ pub fn extract_tokens_for_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_usage_preserves_message_counters_and_pending_estimates() {
+        let extra = serde_json::json!({
+            "modelID": "provider/model-id",
+            "providerID": "openrouter",
+            "tokens": {
+                "input": 15539,
+                "output": 62,
+                "reasoning": 7,
+                "cache": { "read": 2048, "write": 16 }
+            },
+            "cass": { "tool_call_count": 2 }
+        });
+        let usage = extract_tokens_for_agent("opencode", &extra, "assistant reply", "assistant");
+        let canonical = extract_tokens_for_agent("opencode", &extra, "assistant reply", "agent");
+        assert_eq!(canonical.data_source, TokenDataSource::Api);
+        assert_eq!(canonical.input_tokens, usage.input_tokens);
+        assert_eq!(canonical.output_tokens, usage.output_tokens);
+        assert_eq!(usage.data_source, TokenDataSource::Api);
+        assert_eq!(usage.model_name.as_deref(), Some("provider/model-id"));
+        assert_eq!(usage.provider.as_deref(), Some("openrouter"));
+        assert_eq!(usage.input_tokens, Some(15539));
+        assert_eq!(usage.output_tokens, Some(62));
+        assert_eq!(usage.thinking_tokens, Some(7));
+        assert_eq!(usage.cache_read_tokens, Some(2048));
+        assert_eq!(usage.cache_creation_tokens, Some(16));
+        assert!(usage.has_tool_calls);
+        assert_eq!(usage.tool_call_count, 2);
+
+        let user = extract_tokens_for_agent("opencode", &extra, "user prompt", "user");
+        assert_eq!(user.data_source, TokenDataSource::Estimated);
+        assert_eq!(user.output_tokens, None);
+        assert_eq!(user.cache_read_tokens, None);
+
+        let pending = serde_json::json!({
+            "model": { "id": "provider/model-id", "providerID": "openrouter" },
+            "tokens": {
+                "input": 0,
+                "output": 0,
+                "reasoning": 0,
+                "cache": { "read": 0, "write": 0 }
+            },
+            "cass": { "tool_call_count": 1 }
+        });
+        let estimated =
+            extract_tokens_for_agent("opencode", &pending, "[Tool: execute]", "assistant");
+        assert_eq!(estimated.data_source, TokenDataSource::Estimated);
+        assert_eq!(estimated.model_name, usage.model_name);
+        assert_eq!(estimated.provider, usage.provider);
+        assert!(estimated.output_tokens.is_some_and(|value| value > 0));
+        assert_eq!(estimated.tool_call_count, 1);
+
+        let malformed = serde_json::json!({
+            "tokens": { "input": -10, "output": "bad", "cache": { "read": 5 } }
+        });
+        let partial = extract_tokens_for_agent("opencode", &malformed, "reply", "assistant");
+        assert_eq!(partial.data_source, TokenDataSource::Api);
+        assert_eq!(partial.input_tokens, None);
+        assert_eq!(partial.output_tokens, None);
+        assert_eq!(partial.cache_read_tokens, Some(5));
+    }
 
     #[test]
     fn zcode_tokens_accept_provider_and_canonical_agent_roles_without_double_counting() {
