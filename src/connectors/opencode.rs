@@ -3,6 +3,8 @@
 //! **v1.2+ (SQLite):** Data is stored in `~/.local/share/opencode/opencode.db`
 //! with tables: session, message, part. The `message.data` and `part.data` columns
 //! contain JSON blobs.
+//! OpenCode 2.x uses `session_v2` / `session_message`; since 2.4, assistant
+//! content items are stored separately in `session_part`, ordered by ordinal.
 //!
 //! **Pre-v1.2 (JSON):** Data at `~/.local/share/opencode/storage/` using files:
 //!   - session/{projectID}/{sessionID}.json  - Session metadata
@@ -814,6 +816,7 @@ impl OpenCodeConnector {
             let v2_messages = if schema.v2_messages {
                 Self::load_sqlite_v2_messages_by_session(
                     conn,
+                    schema.v2_parts,
                     Some(&session_ids),
                     options.progress_tick,
                 )?
@@ -925,6 +928,7 @@ impl OpenCodeConnector {
     /// ordered by the per-session `seq` OpenCode itself pages by (cass GH #504).
     fn load_sqlite_v2_messages_by_session(
         conn: &Connection,
+        has_session_parts: bool,
         keep_session_ids: Option<&HashSet<String>>,
         progress_tick: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<HashMap<String, Vec<NormalizedMessage>>> {
@@ -957,8 +961,11 @@ impl OpenCodeConnector {
             }
         };
 
-        let mut pending_by_session: HashMap<String, Vec<(Option<i64>, String, NormalizedMessage)>> =
-            HashMap::new();
+        // OpenCode 2.4 moved assistant items into session_part. Decode the
+        // selected rows first so older inline transcripts never read (or
+        // duplicate) split parts, and unrelated sessions remain untouched.
+        let mut decoded_rows = Vec::with_capacity(rows.len());
+        let mut split_message_ids = HashSet::new();
         for (row_index, row) in rows.into_iter().enumerate() {
             opencode_scan_tick(progress_tick, row_index);
             let data: serde_json::Value = match serde_json::from_str(&row.data_json) {
@@ -971,6 +978,28 @@ impl OpenCodeConnector {
                     continue;
                 }
             };
+            if has_session_parts
+                && row.message_type == "assistant"
+                && data.is_object()
+                && data
+                    .get("content")
+                    .and_then(serde_json::Value::as_array)
+                    .is_none_or(Vec::is_empty)
+            {
+                split_message_ids.insert(row.id.clone());
+            }
+            decoded_rows.push((row, data));
+        }
+        let mut parts_by_message =
+            Self::load_sqlite_v2_parts_by_message(conn, &split_message_ids, progress_tick)?;
+
+        let mut pending_by_session: HashMap<String, Vec<(Option<i64>, String, NormalizedMessage)>> =
+            HashMap::new();
+        for (row_index, (row, mut data)) in decoded_rows.into_iter().enumerate() {
+            opencode_scan_tick(progress_tick, row_index);
+            if let Some(parts) = parts_by_message.remove(&row.id) {
+                data["content"] = serde_json::Value::Array(parts);
+            }
             let Some((role, author, mut content)) = v2_message_content(&row.message_type, &data)
             else {
                 continue;
@@ -1026,6 +1055,45 @@ impl OpenCodeConnector {
             messages_by_session.insert(session_id, messages);
         }
         Ok(messages_by_session)
+    }
+
+    /// Read only split parts needed by the selected assistant messages. Their
+    /// primary key begins with `message_id`, so these queries remain bounded to
+    /// the current conversation even when the database holds a large archive.
+    fn load_sqlite_v2_parts_by_message(
+        conn: &Connection,
+        message_ids: &HashSet<String>,
+        progress_tick: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<HashMap<String, Vec<serde_json::Value>>> {
+        let mut parts_by_message: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+        let id_list: Vec<&String> = message_ids.iter().collect();
+        let mut row_index = 0;
+        for chunk in id_list.chunks(OPENCODE_SQL_IN_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT message_id, data FROM session_part WHERE data IS NOT NULL AND message_id IN ({placeholders}) ORDER BY ordinal ASC"
+            );
+            let bind: Vec<ParamValue> = chunk
+                .iter()
+                .map(|id| ParamValue::from(id.as_str()))
+                .collect();
+            let rows: Vec<(String, String)> = conn
+                .query_map_collect(&sql, &bind, |row| {
+                    Ok((row.get_typed(0)?, row.get_typed(1)?))
+                })
+                .context("failed to query OpenCode session_part content")?;
+            for (message_id, data_json) in rows {
+                opencode_scan_tick(progress_tick, row_index);
+                row_index += 1;
+                match serde_json::from_str(&data_json) {
+                    Ok(part) => parts_by_message.entry(message_id).or_default().push(part),
+                    Err(error) => tracing::debug!(
+                        "opencode sqlite: failed to parse session_part data for {message_id}: {error}"
+                    ),
+                }
+            }
+        }
+        Ok(parts_by_message)
     }
 
     fn load_sqlite_messages_by_session(
@@ -1667,6 +1735,7 @@ struct OpenCodeSchema {
     session_tables: Vec<&'static str>,
     v1_messages: bool,
     v2_messages: bool,
+    v2_parts: bool,
 }
 
 impl OpenCodeSchema {
@@ -1718,10 +1787,16 @@ impl OpenCodeSchema {
             &columns(conn, "session_message")?,
             &["id", "session_id", "type", "seq", "data", "time_created"],
         );
+        let v2_parts = v2_messages
+            && contains(
+                &columns(conn, "session_part")?,
+                &["message_id", "ordinal", "data"],
+            );
         Ok((v1_messages || v2_messages).then_some(Self {
             session_tables,
             v1_messages,
             v2_messages,
+            v2_parts,
         }))
     }
 }
@@ -5229,6 +5304,46 @@ mod tests {
         .unwrap();
     }
 
+    fn add_opencode_v2_parts(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE session_part (
+                message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                call_id TEXT,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL,
+                PRIMARY KEY (message_id, ordinal),
+                FOREIGN KEY (message_id) REFERENCES session_message(id) ON DELETE CASCADE,
+                FOREIGN KEY (session_id) REFERENCES session_v2(id) ON DELETE CASCADE
+            );",
+        )
+        .unwrap();
+    }
+
+    fn insert_v2_part(
+        conn: &Connection,
+        session_id: &str,
+        seq: i64,
+        ordinal: i64,
+        data: serde_json::Value,
+    ) {
+        conn.execute_compat(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, time_created, time_updated, data)
+             VALUES (?1, ?2, ?3, ?4, 1700000000000, 1700000000000, ?5)",
+            params![
+                format!("msg_{session_id}_{seq}"),
+                session_id,
+                ordinal,
+                data["type"].as_str().unwrap(),
+                data.to_string()
+            ],
+        )
+        .unwrap();
+    }
+
     fn insert_v1_text_message(
         conn: &Connection,
         session_id: &str,
@@ -5340,6 +5455,312 @@ mod tests {
             (0, 1),
             "messages are reindexed in seq order"
         );
+    }
+
+    #[test]
+    fn sqlite_v2_session_parts_restore_assistant_content_invocations_and_usage() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("opencode.db");
+        add_opencode_v2_tables(&db_path, true);
+        let conn = open_test_connection(&db_path);
+        add_opencode_v2_parts(&conn);
+        insert_v2_session(&conn, "ses_parts", "OpenCode 2.4.4", 1_700_000_100_000);
+        let tokens =
+            json!({"input":15539,"output":62,"reasoning":7,"cache":{"read":2048,"write":13}});
+        insert_v2_message(
+            &conn,
+            "ses_parts",
+            3,
+            "assistant",
+            &json!({
+                "content": [], "agent": "build", "finish": "tool-calls", "cost": 0.0015,
+                "time": {"created": 1700000002409_i64, "completed": 1700000003917_i64},
+                "model": {"id": "provider/model-id", "providerID": "openrouter", "variant": "high"},
+                "tokens": tokens
+            })
+            .to_string(),
+        );
+        insert_v2_message(
+            &conn,
+            "ses_parts",
+            1,
+            "user",
+            r#"{"text":"check the build"}"#,
+        );
+        insert_v2_message(
+            &conn,
+            "ses_parts",
+            2,
+            "synthetic",
+            r#"{"text":"attached context"}"#,
+        );
+        // Neither insertion order, lexicographic ordinal order nor timestamps
+        // describe the assistant's part order after the session_part migration.
+        insert_v2_part(
+            &conn,
+            "ses_parts",
+            3,
+            12,
+            json!({"type":"text","text":"build verified"}),
+        );
+        insert_v2_part(
+            &conn,
+            "ses_parts",
+            3,
+            2,
+            json!({"type":"reasoning","text":"inspect first"}),
+        );
+        insert_v2_part(
+            &conn,
+            "ses_parts",
+            3,
+            7,
+            json!({"type":"tool","id":"call_build","name":"execute","executed":false,
+                "state":{"status":"completed","input":{"command":"cargo test"},
+                "content":[{"type":"text","text":"tests passed"},{"type":"file","uri":"file:///report.png"}]}}),
+        );
+        drop(conn);
+
+        let convs = OpenCodeConnector::extract_from_sqlite(&db_path, None, None).unwrap();
+        assert_eq!(convs.len(), 1);
+        let messages = &convs[0].messages;
+        assert_eq!(messages.len(), 3, "assistant parts must not disappear");
+        assert_eq!(messages[0].content, "check the build");
+        assert_eq!(messages[1].content, "attached context");
+        assert_eq!(messages[1].role, "user");
+        let assistant = &messages[2];
+        assert_eq!(assistant.idx, 2);
+        assert_eq!(assistant.role, "assistant");
+        assert_eq!(assistant.author.as_deref(), Some("provider/model-id"));
+        assert_eq!(assistant.created_at, Some(1_700_000_002_409));
+        assert_eq!(
+            assistant.content,
+            "[Reasoning]\ninspect first\n\n[Tool Output]\ntests passed\n\nbuild verified"
+        );
+        assert_eq!(assistant.extra["message_id"], "msg_ses_parts_3");
+        assert_eq!(assistant.extra["seq"], 3);
+        assert_eq!(assistant.extra["modelID"], "provider/model-id");
+        assert_eq!(assistant.extra["providerID"], "openrouter");
+        assert_eq!(assistant.extra["tokens"], tokens);
+        assert_eq!(assistant.extra["cass"]["tool_call_count"], 1);
+        assert_eq!(assistant.invocations.len(), 1);
+        assert_eq!(assistant.invocations[0].name, "execute");
+        assert_eq!(
+            assistant.invocations[0].call_id.as_deref(),
+            Some("call_build")
+        );
+        assert_eq!(
+            assistant.invocations[0].arguments,
+            Some(json!({"command":"cargo test"}))
+        );
+    }
+
+    #[test]
+    fn sqlite_v2_session_parts_keep_inline_content_and_tool_only_turns() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("opencode.db");
+        add_opencode_v2_tables(&db_path, true);
+        let conn = open_test_connection(&db_path);
+        add_opencode_v2_parts(&conn);
+        insert_v2_session(&conn, "ses_mixed", "Mixed layouts", 1_700_000_100_000);
+        insert_v2_message(
+            &conn,
+            "ses_mixed",
+            1,
+            "assistant",
+            r#"{"content":[{"type":"text","text":"inline wins"}]}"#,
+        );
+        insert_v2_part(
+            &conn,
+            "ses_mixed",
+            1,
+            0,
+            json!({"type":"text","text":"do not duplicate"}),
+        );
+        // Parts for an inline message need not be readable: inline content is
+        // authoritative, and querying its stale sidecars would abort this scan.
+        conn.execute("UPDATE session_part SET data=x'80' WHERE message_id='msg_ses_mixed_1'")
+            .unwrap();
+        for (seq, data) in [
+            (2, "{}"),
+            (3, r#"{"content":null}"#),
+            (4, r#"{"content":[]}"#),
+        ] {
+            insert_v2_message(&conn, "ses_mixed", seq, "assistant", data);
+            insert_v2_part(
+                &conn,
+                "ses_mixed",
+                seq,
+                0,
+                json!({"type":"tool","id":format!("call_{seq}"),
+                "name":"read","state":{"status":"pending","input":{"path":"src/lib.rs"},"content":[]}}),
+            );
+        }
+        insert_v2_message(&conn, "ses_mixed", 5, "assistant", r#"{"content":[]}"#);
+        insert_v2_message(&conn, "ses_mixed", 6, "user", r#"{"text":""}"#);
+        insert_v2_part(
+            &conn,
+            "ses_mixed",
+            6,
+            0,
+            json!({"type":"text","text":"not assistant content"}),
+        );
+        drop(conn);
+
+        let convs = OpenCodeConnector::extract_from_sqlite(&db_path, None, None).unwrap();
+        assert_eq!(convs.len(), 1);
+        let messages = &convs[0].messages;
+        assert_eq!(messages.len(), 4, "genuinely empty messages stay omitted");
+        assert_eq!(messages[0].content, "inline wins");
+        assert!(messages[0].invocations.is_empty());
+        for (index, message) in messages.iter().enumerate().skip(1) {
+            assert_eq!(message.content, "[Tool: read]");
+            assert_eq!(message.invocations.len(), 1);
+            assert_eq!(
+                message.invocations[0].call_id,
+                Some(format!("call_{}", index + 1))
+            );
+            assert_eq!(message.extra["cass"]["tool_call_count"], 1);
+        }
+    }
+
+    #[test]
+    fn sqlite_v2_session_parts_require_only_message_ordinal_and_data_columns() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("opencode.db");
+        add_opencode_v2_tables(&db_path, true);
+        let conn = open_test_connection(&db_path);
+        conn.execute_batch(
+            "CREATE TABLE session_part (message_id TEXT, ordinal INTEGER, data TEXT);",
+        )
+        .unwrap();
+        insert_v2_session(&conn, "ses_minimal", "Minimal parts", 1_700_000_100_000);
+        insert_v2_message(&conn, "ses_minimal", 1, "assistant", r#"{"content":[]}"#);
+        conn.execute("INSERT INTO session_part VALUES ('msg_ses_minimal_1', 0, '{\"type\":\"text\",\"text\":\"minimal schema answer\"}')").unwrap();
+        drop(conn);
+
+        let convs = OpenCodeConnector::extract_from_sqlite(&db_path, None, None).unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].messages[0].content, "minimal schema answer");
+    }
+
+    #[test]
+    fn sqlite_v2_session_parts_skip_malformed_json_but_propagate_read_errors() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("opencode.db");
+        add_opencode_v2_tables(&db_path, true);
+        let conn = open_test_connection(&db_path);
+        add_opencode_v2_parts(&conn);
+        insert_v2_session(&conn, "ses_bad_part", "One bad part", 1_700_000_100_000);
+        insert_v2_message(&conn, "ses_bad_part", 1, "assistant", r#"{"content":[]}"#);
+        insert_v2_part(
+            &conn,
+            "ses_bad_part",
+            1,
+            0,
+            json!({"type":"text","text":"bad"}),
+        );
+        insert_v2_part(
+            &conn,
+            "ses_bad_part",
+            1,
+            1,
+            json!({"type":"text","text":"kept after bad part"}),
+        );
+        conn.execute("UPDATE session_part SET data='{broken' WHERE ordinal=0")
+            .unwrap();
+        drop(conn);
+
+        let convs = OpenCodeConnector::extract_from_sqlite(&db_path, None, None).unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].messages[0].content, "kept after bad part");
+
+        let conn = open_test_connection(&db_path);
+        conn.execute("UPDATE session_part SET data=x'80' WHERE ordinal=0")
+            .unwrap();
+        drop(conn);
+        let error = OpenCodeConnector::extract_from_sqlite(&db_path, None, None).unwrap_err();
+        assert!(format!("{error:#}").contains("session_part"));
+    }
+
+    #[test]
+    fn sqlite_v2_session_parts_do_not_read_unselected_sessions() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("opencode.db");
+        add_opencode_v2_tables(&db_path, true);
+        let conn = open_test_connection(&db_path);
+        add_opencode_v2_parts(&conn);
+        for (id, updated) in [
+            ("ses_old", 1_600_000_000_000),
+            ("ses_new", 1_700_000_100_000),
+        ] {
+            insert_v2_session(&conn, id, id, updated);
+            insert_v2_message(&conn, id, 1, "assistant", r#"{"content":[]}"#);
+            insert_v2_part(&conn, id, 1, 0, json!({"type":"text","text":id}));
+        }
+        conn.execute("UPDATE session_part SET data=x'80' WHERE session_id='ses_old'")
+            .unwrap();
+        let selected = HashSet::from(["ses_new".to_string()]);
+        let messages = OpenCodeConnector::load_sqlite_v2_messages_by_session(
+            &conn,
+            true,
+            Some(&selected),
+            None,
+        )
+        .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages["ses_new"][0].content, "ses_new");
+        assert!(
+            OpenCodeConnector::load_sqlite_v2_messages_by_session(
+                &conn,
+                true,
+                Some(&HashSet::new()),
+                None
+            )
+            .unwrap()
+            .is_empty()
+        );
+        drop(conn);
+
+        let convs = OpenCodeConnector::extract_from_sqlite(&db_path, Some(1_700_000_000_000), None)
+            .unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].external_id.as_deref(), Some("ses_new"));
+        assert_eq!(convs[0].messages[0].content, "ses_new");
+        assert!(OpenCodeConnector::extract_from_sqlite(&db_path, None, None).is_err());
+    }
+
+    #[test]
+    fn sqlite_v2_session_parts_chunk_large_conversations() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("opencode.db");
+        add_opencode_v2_tables(&db_path, true);
+        let conn = open_test_connection(&db_path);
+        add_opencode_v2_parts(&conn);
+        conn.execute("BEGIN").unwrap();
+        insert_v2_session(&conn, "ses_large", "Chunked parts", 1_700_000_100_000);
+        for seq in 0..=OPENCODE_SQL_IN_CHUNK {
+            let seq = i64::try_from(seq).unwrap();
+            insert_v2_message(&conn, "ses_large", seq, "assistant", r#"{"content":[]}"#);
+            insert_v2_part(
+                &conn,
+                "ses_large",
+                seq,
+                0,
+                json!({"type":"text","text":format!("answer {seq}")}),
+            );
+        }
+        conn.execute("COMMIT").unwrap();
+        drop(conn);
+
+        let convs = OpenCodeConnector::extract_from_sqlite(&db_path, None, None).unwrap();
+        assert_eq!(convs.len(), 1);
+        let messages = &convs[0].messages;
+        assert_eq!(messages.len(), OPENCODE_SQL_IN_CHUNK + 1);
+        for (index, message) in messages.iter().enumerate() {
+            assert_eq!(message.content, format!("answer {index}"));
+            assert_eq!(message.idx, i64::try_from(index).unwrap());
+        }
     }
 
     #[test]

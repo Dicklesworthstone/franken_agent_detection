@@ -99,6 +99,13 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **OpenCode 2.4: restore split assistant messages (CASS #590).** Load
+  `session_part` content in numeric ordinal order for assistant messages whose
+  inline content is empty. Keep earlier inline content authoritative, restrict
+  part reads to selected messages, and retain text, reasoning, tool results,
+  tool-only turns and message-level usage. Token extraction accepts both the
+  native `assistant` role and CASS's canonical `agent` role.
+
 - **Copilot CLI: retain native readable reasoning.** Preserve `reasoningText`
   in assistant messages, including reasoning-only and tool-request turns, in
   both JSONL histories and JSON wrappers. Keep native reasoning events in their

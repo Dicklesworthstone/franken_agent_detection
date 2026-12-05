@@ -1257,7 +1257,7 @@ fn extract_opencode_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
         tool_call_count,
         ..Default::default()
     };
-    if role != "assistant" {
+    if !matches!(role, "assistant" | "agent") {
         return extracted;
     }
 
@@ -2455,6 +2455,10 @@ mod tests {
             }
         });
         let usage = extract_tokens_for_agent("opencode", &raw_api, "Done!", "assistant");
+        let canonical_usage = extract_tokens_for_agent("opencode", &raw_api, "Done!", "agent");
+        assert_eq!(canonical_usage.data_source, TokenDataSource::Api);
+        assert_eq!(canonical_usage.input_tokens, usage.input_tokens);
+        assert_eq!(canonical_usage.output_tokens, usage.output_tokens);
         assert_eq!(usage.data_source, TokenDataSource::Api);
         assert_eq!(usage.model_name.as_deref(), Some("claude-sonnet-4-5"));
         assert_eq!(usage.provider.as_deref(), Some("anthropic"));
