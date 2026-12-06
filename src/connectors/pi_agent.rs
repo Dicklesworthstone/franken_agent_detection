@@ -624,6 +624,51 @@ mod tests {
         );
     }
 
+    /// cass nhlyo: omp nests a sub-agent's own sub-agents one directory
+    /// deeper, named after the sub-agent's transcript, and neither the file
+    /// nor that directory carries the `_` marker. Every level whose
+    /// `<dir>.jsonl` is itself a session belongs to the store.
+    #[test]
+    fn session_files_finds_sub_agents_of_sub_agents_at_any_depth() {
+        let dir = TempDir::new().unwrap();
+        let slug = dir.path().join("sessions").join("--data-projects-app--");
+        let session_dir = slug.join("2026-09-17T05-12-55-504Z_0a1b2c3d");
+        let review_dir = session_dir.join("ReplayReview");
+        let boundaries_dir = review_dir.join("ReplayReview.ReplayBoundaries");
+        fs::create_dir_all(&boundaries_dir).unwrap();
+        fs::write(slug.join("2026-09-17T05-12-55-504Z_0a1b2c3d.jsonl"), "{}").unwrap();
+        fs::write(session_dir.join("ReplayReview.jsonl"), "{}").unwrap();
+        fs::write(review_dir.join("ReplayReview.ReplayBoundaries.jsonl"), "{}").unwrap();
+        fs::write(boundaries_dir.join("Deeper.jsonl"), "{}").unwrap();
+
+        // Not sessions: a directory whose sibling transcript is missing, and
+        // one whose sibling exists but is not itself a session.
+        let orphan_dir = session_dir.join("NoTranscript");
+        fs::create_dir_all(&orphan_dir).unwrap();
+        fs::write(orphan_dir.join("stray.jsonl"), "{}").unwrap();
+        let exports = slug.join("exports");
+        fs::create_dir_all(&exports).unwrap();
+        fs::write(slug.join("exports.jsonl"), "{}").unwrap();
+        fs::write(exports.join("dump.jsonl"), "{}").unwrap();
+
+        let files = session_files(dir.path());
+        let mut names: Vec<_> = files
+            .iter()
+            .filter_map(|path| path.file_name().and_then(|name| name.to_str()))
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "2026-09-17T05-12-55-504Z_0a1b2c3d.jsonl",
+                "Deeper.jsonl",
+                "ReplayReview.ReplayBoundaries.jsonl",
+                "ReplayReview.jsonl",
+            ],
+            "{files:?}"
+        );
+    }
+
     #[test]
     fn session_files_returns_empty_when_no_sessions_dir() {
         let dir = TempDir::new().unwrap();

@@ -75,28 +75,14 @@ pub fn session_files(root: &Path) -> Vec<PathBuf> {
     if !sessions.exists() {
         return out;
     }
-    for entry in WalkDir::new(sessions).into_iter().flatten() {
+    for entry in WalkDir::new(&sessions).into_iter().flatten() {
         if entry.file_type().is_file() {
             let name = entry.file_name().to_str().unwrap_or("");
             let is_jsonl = Path::new(name)
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
-            if !is_jsonl {
-                continue;
-            }
-            let parent_is_session_dir = entry.path().parent().is_some_and(|parent| {
-                let has_session_marker = parent
-                    .file_name()
-                    .and_then(|dir| dir.to_str())
-                    .is_some_and(|dir| dir.contains('_'));
-                has_session_marker && {
-                    let mut main_transcript = parent.as_os_str().to_owned();
-                    main_transcript.push(".jsonl");
-                    Path::new(&main_transcript).is_file()
-                }
-            });
-            if name.contains('_') || parent_is_session_dir {
+            if is_jsonl && is_session_transcript(entry.path(), &sessions) {
                 out.push(entry.path().to_path_buf());
             }
         }
@@ -104,6 +90,32 @@ pub fn session_files(root: &Path) -> Vec<PathBuf> {
     // Keep connector traversal deterministic across filesystems/runs.
     out.sort();
     out
+}
+
+/// A `.jsonl` under `sessions` is a session transcript when its name carries
+/// the `<timestamp>_<uuid>` marker, or when the directory holding it is named
+/// after a transcript beside it (`<dir>.jsonl`) that is itself a session: a
+/// sub-agent's transcript sits in a directory named after its parent's, and
+/// omp nests sub-agents of sub-agents the same way, at any depth. A stray
+/// `.jsonl` in a workspace slug stays out unless `<slug>.jsonl` is a session.
+fn is_session_transcript(path: &Path, sessions: &Path) -> bool {
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.contains('_'))
+    {
+        return true;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if parent == sessions || !parent.starts_with(sessions) {
+        return false;
+    }
+    let mut parent_transcript = parent.as_os_str().to_owned();
+    parent_transcript.push(".jsonl");
+    let parent_transcript = PathBuf::from(parent_transcript);
+    parent_transcript.is_file() && is_session_transcript(&parent_transcript, sessions)
 }
 
 /// Flatten a pi-family message content value to a searchable string.
