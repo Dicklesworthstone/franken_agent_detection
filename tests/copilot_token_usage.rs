@@ -538,3 +538,141 @@ fn transcript_visibility_is_applied_to_the_replayed_request_and_response() {
     assert_eq!(conversation.title.as_deref(), Some("Visible prompt"));
     assert_eq!(api_output(&conversation), 50);
 }
+
+fn saved_tool(name: &str, id: &str) -> Value {
+    json!({"kind": "toolInvocationSerialized", "toolId": name, "toolCallId": id, "isComplete": true})
+}
+
+#[test]
+fn saved_tool_outputs_preserve_order_and_linkage_without_inflating_turn_usage() {
+    let mut row = request(Some("with-results"));
+    let mut terminal = saved_tool("run_in_terminal", "terminal-call");
+    terminal["toolSpecificData"] = json!({"kind": "terminal", "terminalCommandOutput": {
+        "text": "two tests failed", "truncated": true, "fullOutputPreview": "excluded preview"
+    }});
+    terminal["resultDetails"] = json!({"input": "{}", "output": "redundant generic result"});
+    terminal["resultError"] = json!("process exited 1");
+    let mut mcp = saved_tool("mcp_report", "mcp-call");
+    mcp["resultDetails"] = json!({"input": "{}", "mcpOutput": "private app state", "output": [
+        {"type":"embed","isText":true,"value":"first result"},
+        {"type":"embed","isText":true,"value":"second result","audience":[0,1]},
+        {"type":"embed","isText":true,"value":"model only","audience":[0]},
+        {"type":"embed","isText":true,"value":"extension only","audience":[2]},
+        {"type":"embed","mimeType":"text/plain","value":"YmFzZTY0"},
+        {"type":"ref","uri":{"path":"/private/reference"}}
+    ]});
+    row["response"] =
+        json!([{"value":"Running the suite."}, terminal, mcp, {"value":"Here is the fix."}]);
+    row["completionTokens"] = json!(123);
+    let conversation = scan(vec![row]);
+    let visible: Vec<_> = conversation
+        .messages
+        .iter()
+        .map(|m| (m.role.as_str(), m.content.as_str()))
+        .collect();
+    assert_eq!(
+        visible,
+        [
+            ("user", "Inspect the project"),
+            ("assistant", "Running the suite."),
+            ("tool", "two tests failed\nprocess exited 1"),
+            ("assistant", ""),
+            ("tool", "first result\nsecond result"),
+            ("assistant", "Here is the fix."),
+        ]
+    );
+    for (idx, name, id) in [
+        (2, "run_in_terminal", "terminal-call"),
+        (4, "mcp_report", "mcp-call"),
+    ] {
+        let message = &conversation.messages[idx];
+        assert_eq!(message.author.as_deref(), Some(name));
+        assert_eq!(
+            message.extra["cass"]["referenced_tool_call_ids"],
+            json!([id])
+        );
+        assert_eq!(message.extra["request_id"], "with-results");
+        assert!(message.invocations.is_empty());
+        assert_eq!(message.created_at, conversation.messages[0].created_at);
+        assert_eq!(usage(message).data_source, TokenDataSource::Suppressed);
+        let invoking = &conversation.messages[idx - 1];
+        assert_eq!(invoking.invocations[0].call_id.as_deref(), Some(id));
+        assert_eq!(usage(invoking).tool_call_count, 1);
+        assert_eq!(usage(invoking).data_source, TokenDataSource::Suppressed);
+    }
+    assert_eq!(
+        conversation
+            .messages
+            .iter()
+            .filter_map(|m| usage(m).output_tokens)
+            .sum::<i64>(),
+        123
+    );
+    assert_eq!(api_output(&conversation), 123);
+    let serialized = serde_json::to_string(&conversation).unwrap();
+    for omitted in [
+        "excluded preview",
+        "redundant generic result",
+        "private app state",
+        "model only",
+        "extension only",
+        "YmFzZTY0",
+        "/private/reference",
+    ] {
+        assert!(
+            !serialized.contains(omitted),
+            "unexpected payload {omitted}"
+        );
+    }
+}
+
+#[test]
+fn output_projection_preserves_legacy_and_subagent_results_and_skips_hidden_payloads() {
+    let mut row = request(Some("mixed-results"));
+    let mut legacy = saved_tool("legacy", "legacy-call");
+    legacy["resultDetails"] = json!({"input":"{}", "output": "legacy response"});
+    legacy["resultError"] = json!("legacy response");
+    let mut subagent = saved_tool("runSubagent", "child-call");
+    subagent["toolSpecificData"] =
+        json!({"kind":"subagent","result":"child findings","prompt":"private prompt"});
+    let mut simple = saved_tool("simple", "simple-call");
+    simple["toolSpecificData"] =
+        json!({"kind":"simpleToolInvocation","input":"args","output":"simple output"});
+    let mut parts = vec![legacy, subagent, simple];
+    for (key, value) in [
+        ("presentation", json!("hiddenAfterComplete")),
+        ("presentation", json!("hidden")),
+        ("isComplete", json!(false)),
+        ("summary", json!({"kind":"incomplete"})),
+        ("isConfirmed", json!(false)),
+        ("isConfirmed", json!({"type":0})),
+        ("isConfirmed", json!({"type":5})),
+    ] {
+        let mut hidden = saved_tool("unpublished", "hidden");
+        hidden[key] = value;
+        hidden["toolSpecificData"] =
+            json!({"kind":"terminal","terminalCommandOutput":{"text":"unapproved output"}});
+        parts.push(hidden);
+    }
+    let mut binary = saved_tool("image", "image-call");
+    binary["resultDetails"] =
+        json!({"output":{"type":"data","mimeType":"image/png","base64Data":"BASE64_PRIVATE"}});
+    parts.push(binary);
+    row["response"] = Value::Array(parts);
+    let conversation = scan(vec![row]);
+    let results: Vec<_> = conversation
+        .messages
+        .iter()
+        .filter(|m| m.role == "tool")
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(
+        results,
+        ["legacy response", "child findings", "simple output"]
+    );
+    let serialized = serde_json::to_string(&conversation).unwrap();
+    for omitted in ["private prompt", "unapproved output", "BASE64_PRIVATE"] {
+        assert!(!serialized.contains(omitted));
+    }
+    assert_eq!(api_output(&conversation), 0);
+}

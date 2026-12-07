@@ -777,67 +777,173 @@ fn request_text(message: &Value) -> String {
         .join("")
 }
 
-/// Extract assistant text and tool invocations from a serialized `response`
-/// part array. Markdown parts serialize *without* a `kind`
-/// (`toExport` unwraps `markdownContent` to the bare `IMarkdownString`);
-/// every other part keeps its `kind` and only the recognized ones are used.
-fn response_content(response: &Value) -> (String, Vec<NormalizedInvocation>) {
-    let Some(parts) = response.as_array() else {
-        return (String::new(), Vec::new());
-    };
-    let mut texts: Vec<String> = Vec::new();
-    let mut invocations: Vec<NormalizedInvocation> = Vec::new();
-    for part in parts {
-        match part.get("kind").and_then(Value::as_str) {
-            None => {
-                // Bare IMarkdownString (or treeData, which has no `value`).
-                if let Some(text) = part.get("value").and_then(Value::as_str) {
-                    if !text.trim().is_empty() {
-                        texts.push(text.to_string());
-                    }
-                }
-            }
-            Some("markdownContent") => {
-                if let Some(text) = part.get("value").and_then(Value::as_str) {
-                    if !text.trim().is_empty() {
-                        texts.push(text.to_string());
-                    }
-                }
-            }
-            Some("markdownVuln") => {
-                if let Some(text) = part.pointer("/content/value").and_then(Value::as_str) {
-                    if !text.trim().is_empty() {
-                        texts.push(text.to_string());
-                    }
-                }
-            }
-            Some("toolInvocationSerialized") => {
-                let name = part
-                    .get("toolId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty());
-                if let Some(name) = name {
-                    invocations.push(NormalizedInvocation {
-                        kind: "tool".to_string(),
-                        name: name.to_string(),
-                        raw_name: None,
-                        call_id: part
-                            .get("toolCallId")
-                            .and_then(Value::as_str)
-                            .map(String::from),
-                        arguments: part
-                            .pointer("/toolSpecificData/rawInput")
-                            .cloned()
-                            .filter(|v| !v.is_null()),
+/// All parts of a native response share its request ID and timestamp.
+fn response_row(
+    request: &Value,
+    timestamp: Option<i64>,
+    role: &str,
+    author: &str,
+) -> NormalizedMessage {
+    let mut extra = Map::new();
+    if let Some(id) = request.get("requestId").and_then(Value::as_str) {
+        extra.insert("request_id".to_string(), Value::from(id));
+    }
+    if role == "assistant"
+        && let Some(model) = request.get("modelId").and_then(Value::as_str)
+    {
+        extra.insert("model_id".to_string(), Value::from(model));
+    }
+    NormalizedMessage {
+        idx: 0,
+        role: role.to_string(),
+        author: Some(author.to_string()),
+        created_at: timestamp,
+        content: String::new(),
+        extra: Value::Object(extra),
+        invocations: Vec::new(),
+        snippets: Vec::new(),
+    }
+}
+
+/// ChatToolInvocation.toJSON persists both display output and an optional MCP
+/// result. Only explicitly textual, user-visible embeds are rendered as text.
+/// ToolConfirmKind.Denied = 0 and Skipped = 5 (including pending postapproval).
+fn tool_result_text(part: &Value) -> Option<String> {
+    if matches!(
+        part.get("presentation").and_then(Value::as_str),
+        Some("hidden" | "hiddenAfterComplete")
+    ) || part.get("isComplete") == Some(&Value::Bool(false))
+        || part.get("isConfirmed") == Some(&Value::Bool(false))
+        || matches!(
+            part.pointer("/isConfirmed/type").and_then(Value::as_i64),
+            Some(0 | 5)
+        )
+        || part.pointer("/summary/kind").and_then(Value::as_str) == Some("incomplete")
+    {
+        return None;
+    }
+    let specific = &part["toolSpecificData"];
+    let display = match specific["kind"].as_str() {
+        Some("terminal") => specific.pointer("/terminalCommandOutput/text"),
+        Some("simpleToolInvocation") => specific.get("output"),
+        Some("subagent") => specific.get("result"),
+        _ => None,
+    }
+    .and_then(Value::as_str)
+    .filter(|s| !s.trim().is_empty());
+    let details = &part["resultDetails"];
+    let mut texts = Vec::new();
+    if let Some(text) = display {
+        // The two representations often duplicate each other. Keep the output
+        // the UI saved, respecting terminal truncation.
+        texts.push(text);
+    } else if details["input"].is_string() {
+        match &details["output"] {
+            Value::String(text) if !text.trim().is_empty() => texts.push(text.as_str()),
+            Value::Array(blocks) => {
+                for block in blocks {
+                    let visible = block.get("audience").is_none_or(|audience| {
+                        audience
+                            .as_array()
+                            .is_some_and(|members| members.iter().any(|v| v.as_i64() == Some(1)))
                     });
+                    if visible
+                        && block["type"] == "embed"
+                        && block["isText"] == true
+                        && let Some(text) = block["value"].as_str().filter(|s| !s.trim().is_empty())
+                    {
+                        texts.push(text);
+                    }
                 }
             }
-            // thinking, inlineReference, textEditGroup, codeblockUri, … are
-            // presentation/telemetry for our purposes.
             _ => {}
         }
     }
-    (texts.join("\n"), invocations)
+    if let Some(error) = part["resultError"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        && !texts.contains(&error)
+    {
+        texts.push(error);
+    }
+    (!texts.is_empty()).then(|| texts.join("\n"))
+}
+
+fn response_messages(request: &Value, timestamp: Option<i64>) -> Vec<NormalizedMessage> {
+    let assistant_row = || response_row(request, timestamp, "assistant", "copilot");
+    let mut assistant = assistant_row();
+    let mut messages = Vec::new();
+    for part in request["response"].as_array().into_iter().flatten() {
+        let text = match part.get("kind").and_then(Value::as_str) {
+            None | Some("markdownContent") => part["value"].as_str(),
+            Some("markdownVuln") => part.pointer("/content/value").and_then(Value::as_str),
+            Some("toolInvocationSerialized") => {
+                let Some(name) = part["toolId"].as_str().filter(|s| !s.trim().is_empty()) else {
+                    continue;
+                };
+                let call_id = part["toolCallId"]
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty());
+                assistant.invocations.push(NormalizedInvocation {
+                    kind: "tool".to_string(),
+                    name: name.to_string(),
+                    raw_name: None,
+                    call_id: call_id.map(String::from),
+                    arguments: part
+                        .pointer("/toolSpecificData/rawInput")
+                        .filter(|args| !args.is_null())
+                        .cloned(),
+                });
+                if let Some(content) = tool_result_text(part) {
+                    messages.push(std::mem::replace(&mut assistant, assistant_row()));
+                    let mut tool = response_row(request, timestamp, "tool", name);
+                    tool.content = content;
+                    tool.extra["cass"]["tool_result"] = Value::Bool(true);
+                    if let Some(id) = call_id {
+                        tool.extra["cass"]["referenced_tool_call_ids"] = serde_json::json!([id]);
+                    }
+                    messages.push(tool);
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(text) = text.filter(|s| !s.trim().is_empty()) {
+            if !assistant.content.is_empty() {
+                assistant.content.push('\n');
+            }
+            assistant.content.push_str(text);
+        }
+    }
+    let usage = compact_response_usage(request);
+    let has_usage = usage
+        .as_ref()
+        .is_some_and(|fields| fields.contains_key("token_usage"));
+    if !assistant.content.is_empty()
+        || !assistant.invocations.is_empty()
+        || (messages.is_empty() && has_usage)
+    {
+        messages.push(assistant);
+    }
+    // Attach whole-turn counters once. Earlier assistant segments still own
+    // their own calls, even when their token estimate must be suppressed.
+    let mut assistants = messages.iter_mut().rev().filter(|m| m.role == "assistant");
+    if let Some(last) = assistants.next() {
+        if let Some(usage) = usage {
+            last.extra["cass"] = Value::Object(usage);
+        }
+        if has_usage {
+            for earlier in assistants {
+                earlier.extra["cass"]["usage_covered_by_turn"] = Value::Bool(true);
+            }
+        }
+    }
+    for row in &mut messages {
+        if !row.invocations.is_empty() {
+            row.extra["cass"]["tool_call_count"] = Value::from(row.invocations.len());
+        }
+    }
+    messages
 }
 
 /// Preserve response accounting after append-log replay, without retaining the
@@ -1022,44 +1128,7 @@ pub fn session_to_conversation(
             });
         }
 
-        let (assistant_text, invocations) =
-            response_content(request.get("response").unwrap_or(&Value::Null));
-        let mut usage = compact_response_usage(request);
-        let has_usage = usage
-            .as_ref()
-            .is_some_and(|cass| cass.contains_key("token_usage"));
-        if !assistant_text.trim().is_empty() || !invocations.is_empty() || has_usage {
-            let mut extra = Map::new();
-            if let Some(id) = request.get("requestId").and_then(Value::as_str) {
-                extra.insert("request_id".to_string(), Value::String(id.to_string()));
-            }
-            if let Some(model) = request.get("modelId").and_then(Value::as_str) {
-                extra.insert("model_id".to_string(), Value::String(model.to_string()));
-            }
-            if !invocations.is_empty() {
-                usage.get_or_insert_with(Map::new).insert(
-                    "tool_call_count".to_string(),
-                    Value::from(invocations.len()),
-                );
-            }
-            if let Some(cass) = usage {
-                extra.insert("cass".to_string(), Value::Object(cass));
-            }
-            messages.push(NormalizedMessage {
-                idx: 0,
-                role: "assistant".to_string(),
-                author: Some("copilot".to_string()),
-                // The store only offers request-level granularity; the
-                // sibling user message already carries `ts`, and dropping
-                // it here misorders assistant turns against every other
-                // connector's output.
-                created_at: ts,
-                content: assistant_text,
-                extra: Value::Object(extra),
-                invocations,
-                snippets: Vec::new(),
-            });
-        }
+        messages.extend(response_messages(request, ts));
     }
 
     if messages.is_empty() {
