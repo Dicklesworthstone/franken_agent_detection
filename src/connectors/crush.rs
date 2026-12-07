@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use frankensqlite::compat::{OpenFlags, RowExt};
+use frankensqlite::params;
 
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
 use serde_json::Value;
@@ -59,9 +60,13 @@ impl CrushConnector {
         if db.is_file() { Some(db) } else { None }
     }
 
-    /// Read all sessions from one committed snapshot. Message timestamps do
-    /// not describe edits to old messages, titles, or session usage counters.
-    fn extract_from_sqlite(db_path: &Path) -> Result<Vec<NormalizedConversation>> {
+    /// Keep one committed snapshot while delivering each complete session
+    /// before loading the next one's messages. Only the session ID inventory
+    /// and one history are retained, and consumer cancellation stops reads.
+    fn stream_from_sqlite(
+        db_path: &Path,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
         let conn = open_with_flags(
             db_path.to_string_lossy().as_ref(),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -72,32 +77,48 @@ impl CrushConnector {
 
         conn.read_transaction(|conn| {
             if !Self::supports_schema(conn)? {
-                return Ok(Vec::new());
+                return Ok(());
             }
-            let rows: Vec<CrushRow> = conn
-                .query_map_collect(
-                    "SELECT s.id, s.title, s.prompt_tokens, s.completion_tokens, s.cost, \
-                 m.role, m.parts, m.created_at, m.model, m.provider \
-                 FROM sessions s JOIN messages m ON m.session_id = s.id \
-                 ORDER BY s.id, m.created_at",
-                    &[],
-                    |row| {
-                        Ok(CrushRow {
-                            session_id: row.get_typed(0)?,
-                            title: row.get_typed(1)?,
-                            prompt_tokens: row.get_typed(2)?,
-                            completion_tokens: row.get_typed(3)?,
-                            cost: row.get_typed(4)?,
-                            role: row.get_typed(5)?,
-                            parts_json: row.get_typed(6)?,
-                            created_at: row.get_typed(7)?,
-                            model: row.get_typed(8)?,
-                            provider: row.get_typed(9)?,
-                        })
-                    },
-                )
-                .context("failed to query Crush histories")?;
-            Ok(group_rows_into_conversations(&rows, db_path))
+            let session_ids: Vec<String> = conn
+                .query_map_collect("SELECT id FROM sessions ORDER BY id", &[], |row| {
+                    row.get_typed(0)
+                })
+                .context("failed to query Crush sessions")?;
+            let mut seen_ids = HashSet::new();
+            for session_id in session_ids {
+                if !seen_ids.insert(session_id.clone()) {
+                    continue;
+                }
+                let rows: Vec<CrushRow> = conn
+                    .query_map_collect(
+                        "SELECT s.id, s.title, s.prompt_tokens, s.completion_tokens, s.cost, \
+                         m.role, m.parts, m.created_at, m.model, m.provider \
+                         FROM sessions s JOIN messages m ON m.session_id = s.id \
+                         WHERE s.id = ?1 ORDER BY m.created_at",
+                        params![session_id.as_str()],
+                        |row| {
+                            Ok(CrushRow {
+                                session_id: row.get_typed(0)?,
+                                title: row.get_typed(1)?,
+                                prompt_tokens: row.get_typed(2)?,
+                                completion_tokens: row.get_typed(3)?,
+                                cost: row.get_typed(4)?,
+                                role: row.get_typed(5)?,
+                                parts_json: row.get_typed(6)?,
+                                created_at: row.get_typed(7)?,
+                                model: row.get_typed(8)?,
+                                provider: row.get_typed(9)?,
+                            })
+                        },
+                    )
+                    .with_context(|| format!("failed to query Crush session {session_id}"))?;
+                let conversations = group_rows_into_conversations(&rows, db_path);
+                drop(rows);
+                for conversation in conversations {
+                    on_conversation(conversation)?;
+                }
+            }
+            Ok(())
         })
     }
 
@@ -203,10 +224,11 @@ impl CrushConnector {
             let Some(source) = SqliteSource::new("crush", root, path, &excluded_paths) else {
                 continue;
             };
-            let key = dedupe_path_key(&source.database.source_path);
+            let key = std::fs::canonicalize(&source.database.source_path)
+                .unwrap_or_else(|_| dedupe_path_key(&source.database.source_path));
             if let Some(&index) = positions.get(&key) {
-                if source.root.path.components().count()
-                    > sources[index].root.path.components().count()
+                if Self::root_specificity(&source.root)
+                    > Self::root_specificity(&sources[index].root)
                 {
                     sources[index] = source;
                 }
@@ -218,6 +240,16 @@ impl CrushConnector {
         // Keep distinct databases in their established global/project order.
         sources.retain(|source| source.modified_since(ctx));
         Ok(sources)
+    }
+
+    fn root_specificity(root: &ScanRoot) -> (bool, usize) {
+        let database = database_for_wal(&root.path);
+        let exact = database.is_some() || root.path.extension().is_some_and(|ext| ext == "db");
+        // Rank physical depth, so a long directory alias cannot steal the
+        // provenance of an explicitly selected database or removed WAL event.
+        let path = database.as_deref().unwrap_or(&root.path);
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| dedupe_path_key(path));
+        (exact, canonical.components().count())
     }
 
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
@@ -245,27 +277,34 @@ impl Connector for CrushConnector {
         // A later WAL can invalidate a database-only completion receipt.
         // Use the conservative streaming fallback and DB/WAL commit freshness.
         let sources = Self::database_sources(ctx)?;
-        let mut seen_ids: HashSet<String> = HashSet::new();
         let mut first_read_error: Option<anyhow::Error> = None;
         let mut read_failure_count = 0usize;
         for source in sources {
             ctx.tick();
-            match Self::extract_from_sqlite(&source.database.source_path) {
-                Ok(db_convs) => {
+            let mut callback_failed = false;
+            let mut delivered = 0usize;
+            let result = Self::stream_from_sqlite(&source.database.source_path, &mut |mut conv| {
+                // Native IDs are scoped to their physical store. The selected
+                // owner supplies provenance; unrelated databases may reuse IDs.
+                conv.metadata["origin"] = serde_json::to_value(&source.root.origin)?;
+                source.root.apply_workspace_rewrite(&mut conv);
+                let result = on_conversation(conv);
+                callback_failed = result.is_err();
+                delivered += usize::from(result.is_ok());
+                result
+            });
+            match result {
+                Ok(()) => {
                     tracing::debug!(
                         "crush sqlite: found {} sessions in {}",
-                        db_convs.len(),
+                        delivered,
                         source.database.source_path.display()
                     );
-                    for mut conv in db_convs {
-                        source.root.apply_workspace_rewrite(&mut conv);
-                        let id = conv.external_id.clone().unwrap_or_default();
-                        if seen_ids.insert(id) {
-                            on_conversation(conv)?;
-                        }
-                    }
                 }
                 Err(error) => {
+                    if callback_failed {
+                        return Err(error);
+                    }
                     tracing::debug!(
                         "crush sqlite: failed to read {}: {error}",
                         source.database.source_path.display()

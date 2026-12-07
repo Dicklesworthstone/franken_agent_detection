@@ -903,6 +903,15 @@ while existing millisecond exports remain compatible. Hidden model context,
 reasoning signatures and encoded media are omitted. Tool arguments are retained
 up to 64 KiB, and session usage totals remain conversation metadata.
 
+Crush keeps histories in distinct databases independent even when their native
+session IDs match, and each conversation retains its selected source origin.
+Directory and file aliases still share one physical source, with exact database
+or WAL selections taking precedence over broader roots. One read transaction
+inventories session IDs and reconstructs each history before loading the next.
+Consumer cancellation stops those reads immediately; a later unreadable session
+still allows earlier healthy delivery and subsequent healthy stores before the
+scan reports the source failure.
+
 ### Feature flags
 
 | Feature | Enables |
