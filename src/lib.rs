@@ -312,6 +312,11 @@ fn cwd_join(parts: &[&str]) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Crush scans the current project independently of its global database.
+pub(crate) fn crush_project_database() -> Option<PathBuf> {
+    cwd_join(&[".crush", "crush.db"]).filter(|path| path.is_file())
+}
+
 /// Qwen's runtime store follows its own environment precedence, including
 /// tilde expansion and paths relative to the process working directory.
 /// Keep this shared by detection and scanning so relocated stores agree.
@@ -625,9 +630,11 @@ fn env_override_roots(slug: &str) -> Option<Vec<PathBuf>> {
                     .into(),
             )
         }
-        "crush" => read_path("CRUSH_SQLITE_DB")
-            .filter(|path| path.is_file())
-            .map(|path| vec![path]),
+        "crush" => {
+            let global = read_path("CRUSH_SQLITE_DB").filter(|path| path.is_file())?;
+            let project = crush_project_database().filter(|path| path != &global);
+            Some(std::iter::once(global).chain(project).collect())
+        }
         "cursor" => {
             let projects = read_path("CASS_CURSOR_PROJECTS_ROOT")?;
             let mut roots: Vec<_> = projects.is_dir().then_some(projects).into_iter().collect();
@@ -1081,6 +1088,9 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
         "crush" => {
             maybe_push(&mut out, &[".crush"]);
             maybe_push(&mut out, &[".crush", "crush.db"]);
+            if let Some(db) = crush_project_database().filter(|path| !out.contains(path)) {
+                out.push(db);
+            }
         }
         "cursor" => {
             maybe_push(&mut out, &[".cursor"]);

@@ -683,11 +683,12 @@ fn crush_configured_database_is_detected_without_losing_default_fallback() {
 fn crush_default_scan_keeps_project_store_and_db_handoff_stays_scoped() {
     let fixture = Fixture::new("crush");
     let db = fixture.store("custom", "custom");
-    fixture.store(".crush", "project");
+    let project = fixture.store(".crush", "project");
+    fixture.run(&[], &["project"], Some(&project));
     fixture.run_with_handoff(
         &[("CRUSH_SQLITE_DB", db.into())],
         &["custom", "project"],
-        None,
+        Some(&project),
         &["custom"],
     );
 }

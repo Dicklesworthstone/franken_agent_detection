@@ -59,21 +59,6 @@ impl CrushConnector {
         if db.is_file() { Some(db) } else { None }
     }
 
-    /// Discover per-project `.crush/crush.db` files by scanning common project roots.
-    fn discover_project_dbs() -> Vec<PathBuf> {
-        let mut dbs = Vec::new();
-
-        // Check cwd
-        if let Ok(cwd) = std::env::current_dir() {
-            let candidate = cwd.join(".crush").join("crush.db");
-            if candidate.exists() {
-                dbs.push(candidate);
-            }
-        }
-
-        dbs
-    }
-
     /// Read all sessions from one committed snapshot. Message timestamps do
     /// not describe edits to old messages, titles, or session usage counters.
     fn extract_from_sqlite(db_path: &Path) -> Result<Vec<NormalizedConversation>> {
@@ -186,11 +171,9 @@ impl CrushConnector {
                 if let Some(global) = Self::global_db_path() {
                     candidates.push((ScanRoot::local(global.clone()), global));
                 }
-                candidates.extend(
-                    Self::discover_project_dbs()
-                        .into_iter()
-                        .map(|db| (ScanRoot::local(db.clone()), db)),
-                );
+                if let Some(project) = crate::crush_project_database() {
+                    candidates.push((ScanRoot::local(project.clone()), project));
+                }
             }
         } else {
             for scan_root in &ctx.scan_roots {
