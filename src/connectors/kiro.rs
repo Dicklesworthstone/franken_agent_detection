@@ -15,7 +15,9 @@
 //!
 //! Since Kiro 2.3, `KIRO_HOME` replaces `~/.kiro`, including this v2 store.
 //! See <https://kiro.dev/changelog/cli/2-3/> and
-//! <https://kiro.dev/docs/cli/acp/>. The v3 session format is not parsed here.
+//! <https://kiro.dev/docs/cli/acp/>. V3/KAS histories additionally live under
+//! `sessions/<workspace-bucket>/sess_<id>/`, with `messages.jsonl` and a
+//! `session.json` metadata sidecar. Both generations are read without migration.
 //!
 //! Record `kind` → normalized role:
 //! - `Prompt` → `user` (carries `data.meta.timestamp` as **epoch seconds**).
@@ -32,7 +34,10 @@
 //! An underlying I/O error discards the incomplete session. Explicit roots
 //! admit `kiro`/`.kiro` path components and native `sessions/cli` layouts, so
 //! renamed profiles work without claiming lookalikes such as `/Users/kiroshi`.
-//! IDE-specific Kiro storage is out of scope (no stable contract observed).
+//! V3 retains archived dialogue in physical order, including history before
+//! compaction. Reasoning and bootstrap context are not indexed as user dialogue.
+
+mod v3;
 
 use std::collections::HashSet;
 use std::fs;
@@ -124,6 +129,9 @@ impl KiroConnector {
         if ctx.use_default_detection() {
             if let Some(root) = Self::scoped_root(&ctx.data_dir) {
                 roots.push(ScanRoot::local(root));
+            } else if v3::selected_scope(&ctx.data_dir) {
+                // A selected V3-only profile/file owns the request even when
+                // it has no legacy store. Do not import a different live home.
             } else if let Some(default_root) = Self::default_sessions_root() {
                 roots.push(ScanRoot::local(default_root));
             }
@@ -230,13 +238,16 @@ impl KiroConnector {
             return out;
         }
         if root.is_file() {
-            if is_nonempty_jsonl(root) {
+            if !v3::belongs_to_v3(root) && is_nonempty_jsonl(root) {
                 out.push(root.to_path_buf());
             }
             return out;
         }
         for entry in WalkDir::new(root).into_iter().flatten() {
-            if entry.file_type().is_file() && is_nonempty_jsonl(entry.path()) {
+            if entry.file_type().is_file()
+                && !v3::belongs_to_v3(entry.path())
+                && is_nonempty_jsonl(entry.path())
+            {
                 out.push(entry.path().to_path_buf());
             }
         }
@@ -557,6 +568,7 @@ impl Connector for KiroConnector {
                 }
             }
         }
+        v3::scan(ctx, &excluded_paths, &mut failures, on_conversation)?;
         failures.finish("kiro")
     }
 
@@ -619,6 +631,7 @@ impl Connector for KiroConnector {
                 }
             }
         }
+        v3::discover(ctx, &excluded_paths, &mut out);
         Ok(out)
     }
 }

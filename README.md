@@ -123,7 +123,7 @@ Custom history stores use the same environment settings as their connectors:
 | Qwen Code | `QWEN_RUNTIME_DIR`, `QWEN_HOME` | Runtime directory takes precedence over the home override; detects current `projects` and legacy `tmp` stores without falling back from a missing configured root |
 | Cline SDK | `CLINE_SESSION_DATA_DIR`, `CLINE_DATA_DIR`, `CLINE_DIR` | Resolves the SDK session directory in that order while keeping legacy extension histories independently available |
 | Continue | `CONTINUE_GLOBAL_DIR` | Replaces the default `~/.continue` home; relative paths resolve against the process working directory, and `~` remains literal |
-| Kiro CLI v2 | `KIRO_HOME` | Replaces `~/.kiro`, including `sessions/cli`; a missing configured home does not select another profile |
+| Kiro CLI | `KIRO_HOME` | Replaces `~/.kiro`, including v2 `sessions/cli` and v3 `sessions/<bucket>/sess_<id>` histories; a missing configured home does not select another profile |
 | OpenClaw | `OPENCLAW_STATE_DIR`, `OPENCLAW_HOME`, `OPENCLAW_PROFILE` | An explicit state directory wins. Otherwise the effective home contains `.openclaw` or `.openclaw-<profile>` for a named profile. Both JSONL and native SQLite histories follow the selected directory. |
 | OpenCode | `OPENCODE_STORAGE_ROOT`, `OPENCODE_SQLITE_DB` | Keeps legacy storage and SQLite independent, with default database candidates still available |
 | ZCode CLI / Desktop | `ZCODE_SESSION_DB_PATH`, `ZCODE_SESSION_DB`, `ZCODE_STORAGE_DIR` | Uses the first explicit database override, then `storage.sessionDbPath` in `cli/config.json`, then `cli/db/db.sqlite` under the storage directory; requires the `zcode` feature and a supported ZCode schema |
@@ -606,8 +606,22 @@ Kiro's supported v2 JSONL store follows `KIRO_HOME/sessions/cli`, including
 renamed profile copies, their session directories and exact transcript files.
 The native override was introduced in [Kiro 2.3](https://kiro.dev/changelog/cli/2-3/).
 JSON metadata sidecars, source provenance and existing message projection are
-preserved. This support covers the [v2 JSONL/JSON layout](https://kiro.dev/docs/cli/acp/);
-it does not infer a schema for Kiro v3 stores.
+preserved alongside the newer V3/KAS format.
+
+Kiro V3 histories use `sessions/<workspace-bucket>/sess_<id>/messages.jsonl`
+with `session.json` metadata. The connector reads native user messages, visible
+assistant replies, structured tool calls and tool results, retaining native
+timestamps, titles, workspace paths, model identity and source provenance.
+Both generations can coexist, and V3-only profiles work without a legacy
+`sessions/cli` directory. Copied homes, selected buckets and sessions, and exact
+transcript or metadata files retain their selected scope. A selected copied
+profile never falls back to another live `KIRO_HOME` profile.
+
+V3 uses archive semantics: physical message order and repeated envelope IDs are
+preserved, including readable dialogue before summarization tombstones. Control
+events remain available in `metadata.kiro_v3_events`; reasoning and bootstrap
+context are excluded from visible dialogue. The native layout and record
+contract follow the [official KiroCrew integration](https://github.com/kirodotdev/KiroCrew/tree/3a0114a4d61d6ce7312338ef704a0a9294c5e6cf).
 
 Exact Kiro `<session>.json` metadata events refresh only the matching JSONL
 transcript, including when the metadata file has been removed. Directory scans
@@ -616,6 +630,11 @@ title, workspace, model or freshness signal. New metadata cannot be hidden by
 an earlier transcript-only receipt; the boundary API uses the streaming
 fallback. Overlapping and aliased roots preserve the selected source's origin
 and workspace mapping.
+
+V3 `session.json` events likewise refresh only their owning `messages.jsonl`,
+including metadata deletion. Transcript and metadata snapshots are validated
+around parsing and delivery; changed sources and byte-limit failures remain
+retryable while healthy sibling sessions continue streaming.
 
 Gemini, Qwen and Kiro report selected transcript read failures after delivering
 healthy sessions, preserving the first underlying I/O error and failure count.

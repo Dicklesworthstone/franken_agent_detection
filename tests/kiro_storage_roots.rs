@@ -1,4 +1,4 @@
-//! Kiro 2.3+ moves the supported v2 JSONL store with `KIRO_HOME`.
+//! Kiro's v2 and v3 stores follow `KIRO_HOME`, including v3-only profiles.
 //! Isolated children exercise the feature-independent detector and, when
 //! enabled, the connector without changing the test process's environment.
 #![cfg(unix)]
@@ -16,26 +16,53 @@ use tempfile::TempDir;
 const CHILD: &str = "FAD_KIRO_STORAGE_CHILD";
 const EXPECTED: &str = "FAD_KIRO_STORAGE_EXPECTED";
 const SCOPE: &str = "FAD_KIRO_STORAGE_SCOPE";
+const V3: &str = "FAD_KIRO_STORAGE_V3";
+const DATA_DIR_SCOPE: &str = "FAD_KIRO_DATA_DIR_SCOPE";
+const V3_TRANSCRIPT: &str =
+    "sessions/19a97a0a1eda228a/sess_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/messages.jsonl";
 const LOG: &str = concat!(
     "{\"version\":\"v1\",\"kind\":\"Prompt\",\"data\":{\"content\":[{\"kind\":\"text\",\"data\":\"Saved prompt\"}],\"meta\":{\"timestamp\":1785939877}}}\n",
     "{\"version\":\"v1\",\"kind\":\"AssistantMessage\",\"data\":{\"content\":[{\"kind\":\"text\",\"data\":\"Saved reply\"}]}}\n",
 );
 const METADATA: &str = r#"{"session_id":"session-one","cwd":"/work/project","title":"Saved Kiro session","created_at":"2026-08-05T12:00:00Z","session_state":{"version":"v1","model_info":{"model_id":"claude-sonnet"}}}"#;
+// The envelope and native session metadata follow the official integration at
+// kirodotdev/KiroCrew@3a0114a4d61d6ce7312338ef704a0a9294c5e6cf:
+// test_usage_kas_sessions.py and test_session_transfer_layer_b.py.
+const V3_LOG: &str = concat!(
+    "{\"id\":\"user-one\",\"timestamp\":\"2026-08-05T12:00:00Z\",\"payload\":{\"type\":\"user\",\"content\":\"Saved prompt\"}}\n",
+    "{\"id\":\"assistant-one\",\"timestamp\":\"2026-08-05T12:00:01Z\",\"payload\":{\"type\":\"assistant\",\"operationType\":\"Say\",\"content\":\"Saved reply\"}}\n",
+);
+const V3_METADATA: &str = r#"{"id":"sess_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","title":"Saved Kiro session","workspacePaths":["/work/project"],"rootPaths":["/work/project"],"modelId":"claude-sonnet"}"#;
 
 struct Fixture {
     directory: TempDir,
     files: Vec<(PathBuf, &'static str, SystemTime)>,
+    v3: bool,
 }
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_format(false)
+    }
+
+    fn with_format(v3: bool) -> Self {
         let directory = TempDir::new().unwrap();
         let mut files = Vec::new();
         for home in ["home/.kiro", "work profile", "selected"] {
-            let cli = directory.path().join(home).join("sessions/cli");
-            std::fs::create_dir_all(&cli).unwrap();
-            for (name, bytes) in [("session-one.jsonl", LOG), ("session-one.json", METADATA)] {
-                let path = cli.join(name);
+            let transcript = directory.path().join(home).join(if v3 {
+                V3_TRANSCRIPT
+            } else {
+                "sessions/cli/session-one.jsonl"
+            });
+            let store = transcript.parent().unwrap();
+            std::fs::create_dir_all(store).unwrap();
+            let records = if v3 {
+                [("messages.jsonl", V3_LOG), ("session.json", V3_METADATA)]
+            } else {
+                [("session-one.jsonl", LOG), ("session-one.json", METADATA)]
+            };
+            for (name, bytes) in records {
+                let path = store.join(name);
                 std::fs::write(&path, bytes).unwrap();
                 let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
                 files.push((path, bytes, modified));
@@ -45,7 +72,11 @@ impl Fixture {
         std::fs::write(&unrelated, "unrelated file").unwrap();
         let modified = std::fs::metadata(&unrelated).unwrap().modified().unwrap();
         files.push((unrelated, "unrelated file", modified));
-        Self { directory, files }
+        Self {
+            directory,
+            files,
+            v3,
+        }
     }
 
     fn path(&self, relative: &str) -> PathBuf {
@@ -53,6 +84,16 @@ impl Fixture {
     }
 
     fn run(&self, kiro_home: Option<&OsStr>, expected_home: Option<&str>, scope: Option<&str>) {
+        self.run_with_context(kiro_home, expected_home, scope, false);
+    }
+
+    fn run_with_context(
+        &self,
+        kiro_home: Option<&OsStr>,
+        expected_home: Option<&str>,
+        scope: Option<&str>,
+        data_dir_scope: bool,
+    ) {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args(["--exact", "kiro_storage_child", "--nocapture"])
@@ -62,7 +103,15 @@ impl Fixture {
             .env(CHILD, self.directory.path())
             .env_remove("KIRO_HOME")
             .env_remove(EXPECTED)
-            .env_remove(SCOPE);
+            .env_remove(SCOPE)
+            .env_remove(V3)
+            .env_remove(DATA_DIR_SCOPE);
+        if data_dir_scope {
+            command.env(DATA_DIR_SCOPE, "1");
+        }
+        if self.v3 {
+            command.env(V3, "1");
+        }
         if let Some(home) = &kiro_home {
             command.env("KIRO_HOME", home);
         }
@@ -97,11 +146,13 @@ fn kiro_storage_child() {
     };
     let expected_home = std::env::var_os(EXPECTED).map(PathBuf::from);
     let scope = std::env::var_os(SCOPE).map(PathBuf::from);
+    let v3 = std::env::var_os(V3).is_some();
     let expected_roots: Vec<PathBuf> = scope.as_ref().map_or_else(
         || {
             expected_home
                 .iter()
                 .flat_map(|home| [home.join("sessions/cli"), home.clone()])
+                .filter(|path| path.is_dir())
                 .collect()
         },
         |scope| {
@@ -147,20 +198,28 @@ fn kiro_storage_child() {
         let ctx = scope.as_ref().map_or_else(
             || ScanContext::local_default(directory.join("cass-state"), None),
             |root| {
-                ScanContext::with_roots(
-                    directory.join("cass-state"),
-                    vec![ScanRoot::local(root.clone())],
-                    None,
-                )
+                if std::env::var_os(DATA_DIR_SCOPE).is_some() {
+                    ScanContext::local_default(root.clone(), None)
+                } else {
+                    ScanContext::with_roots(
+                        directory.join("cass-state"),
+                        vec![ScanRoot::local(root.clone())],
+                        None,
+                    )
+                }
             },
         );
         let connector = KiroConnector::new();
         if scope.is_none() {
             assert_eq!(connector.detect().root_paths, expected_roots);
         }
-        let expected_file = expected_home
-            .as_ref()
-            .map(|home| home.join("sessions/cli/session-one.jsonl"));
+        let expected_file = expected_home.as_ref().map(|home| {
+            home.join(if v3 {
+                V3_TRANSCRIPT
+            } else {
+                "sessions/cli/session-one.jsonl"
+            })
+        });
         let discovered = connector.discover_source_files(&ctx).unwrap();
         assert_eq!(
             discovered.len(),
@@ -172,7 +231,12 @@ fn kiro_storage_child() {
                     && source.role == DiscoveredSourceRole::PrimarySessionLog
             }));
             assert!(discovered.iter().any(|source| {
-                source.source_path == file.with_extension("json")
+                source.source_path
+                    == if v3 {
+                        file.with_file_name("session.json")
+                    } else {
+                        file.with_extension("json")
+                    }
                     && source.role == DiscoveredSourceRole::MetadataSidecar
             }));
         }
@@ -212,7 +276,7 @@ fn kiro_storage_child() {
     }
 
     #[cfg(not(feature = "connectors"))]
-    let _ = directory;
+    let _ = (directory, v3);
 }
 
 #[test]
@@ -255,6 +319,72 @@ fn kiro_explicit_roots_override_the_environment_without_widening() {
             Some(fixture.path("work profile").as_os_str()),
             None,
             Some(scope),
+        );
+    }
+}
+
+#[test]
+fn v3_only_profiles_follow_default_and_configured_homes_without_legacy_cli() {
+    let fixture = Fixture::with_format(true);
+    assert!(!fixture.path("home/.kiro/sessions/cli").exists());
+    fixture.run(None, Some("home/.kiro"), None);
+    fixture.run(Some(OsStr::new("")), Some("home/.kiro"), None);
+    fixture.run(
+        Some(fixture.path("work profile").as_os_str()),
+        Some("work profile"),
+        None,
+    );
+    for home in ["missing", "not-a-directory"] {
+        fixture.run(Some(fixture.path(home).as_os_str()), None, None);
+    }
+}
+
+#[test]
+fn v3_explicit_roots_and_metadata_events_stay_inside_the_selected_profile() {
+    let fixture = Fixture::with_format(true);
+    for scope in [
+        "selected",
+        "selected/sessions",
+        "selected/sessions/19a97a0a1eda228a",
+        "selected/sessions/19a97a0a1eda228a/sess_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "selected/sessions/19a97a0a1eda228a/sess_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/messages.jsonl",
+        "selected/sessions/19a97a0a1eda228a/sess_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/session.json",
+    ] {
+        fixture.run(
+            Some(fixture.path("work profile").as_os_str()),
+            Some("selected"),
+            Some(scope),
+        );
+    }
+    fixture.run(
+        Some(fixture.path("work profile").as_os_str()),
+        None,
+        Some("missing/sessions"),
+    );
+}
+
+#[test]
+fn v3_default_mode_data_directory_never_imports_another_live_profile() {
+    let mut fixture = Fixture::with_format(true);
+    let live_cli = fixture.path("work profile/sessions/cli");
+    std::fs::create_dir_all(&live_cli).unwrap();
+    for (name, bytes) in [("session-one.jsonl", LOG), ("session-one.json", METADATA)] {
+        let path = live_cli.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        fixture.files.push((path, bytes, modified));
+    }
+    for scope in [
+        "selected",
+        "selected/sessions",
+        "selected/sessions/19a97a0a1eda228a/sess_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/messages.jsonl",
+        "selected/sessions/19a97a0a1eda228a/sess_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/session.json",
+    ] {
+        fixture.run_with_context(
+            Some(fixture.path("work profile").as_os_str()),
+            Some("selected"),
+            Some(scope),
+            true,
         );
     }
 }
