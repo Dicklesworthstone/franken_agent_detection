@@ -894,6 +894,14 @@ report database failures after healthy histories, and honor callback errors
 immediately. Crush uses the streaming boundary fallback because a later WAL
 cannot be covered by an earlier database-only receipt.
 
+Crush reads the native typed `data` envelopes as well as historical flat parts.
+Authored text, readable reasoning, tool-only turns and tool results survive
+normalization; result metadata preserves call IDs and error status without
+counting another invocation. Native Unix-second timestamps become milliseconds,
+while existing millisecond exports remain compatible. Hidden model context,
+reasoning signatures and encoded media are omitted. Tool arguments are retained
+up to 64 KiB, and session usage totals remain conversation metadata.
+
 ### Feature flags
 
 | Feature | Enables |

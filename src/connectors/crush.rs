@@ -6,10 +6,11 @@
 //!
 //! Schema:
 //!   - `sessions` (`id`, `title`, `prompt_tokens`, `completion_tokens`, `cost`)
-//!   - `messages` (`session_id` FK, `role`, `parts` JSON, `created_at` ms, `model`, `provider`)
+//!   - `messages` (`session_id` FK, `role`, `parts` JSON, `created_at` seconds, `model`, `provider`)
 //!
-//! The `parts` column contains a JSON array of objects with `type` and `text` fields;
-//! text content is extracted from entries where `type == "text"`.
+//! Native `parts` entries wrap their payload in `{"type": ..., "data": {...}}`.
+//! Readable text, reasoning and tool activity are retained in their saved order;
+//! legacy flat parts remain supported.
 //!
 //! **NOTE:** This connector uses `frankensqlite`. See AGENTS.md RULE 2.
 
@@ -20,12 +21,14 @@ use anyhow::{Context, Result};
 use frankensqlite::compat::{OpenFlags, RowExt};
 
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
-use serde::Deserialize;
+use serde_json::Value;
 
 use super::scan::{DiscoveredSourceFile, ScanContext, ScanRoot};
 use super::sqlite_source::{SqliteSource, database_for_wal};
 use super::utils::{dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env};
-use super::{Connector, franken_detection_for_connector, unwrap_skill_invocations};
+use super::{
+    Connector, franken_detection_for_connector, parse_timestamp, unwrap_skill_invocations,
+};
 use crate::types::{
     DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
 };
@@ -338,14 +341,6 @@ struct SessionMeta {
     cost: Option<f64>,
 }
 
-#[derive(Deserialize)]
-struct CrushPart {
-    #[serde(default)]
-    r#type: Option<String>,
-    #[serde(default)]
-    text: Option<String>,
-}
-
 /// Group rows into `NormalizedConversation` structs (rows are pre-sorted by `session_id`).
 fn group_rows_into_conversations(rows: &[CrushRow], db_path: &Path) -> Vec<NormalizedConversation> {
     let mut convs: Vec<NormalizedConversation> = Vec::new();
@@ -354,9 +349,10 @@ fn group_rows_into_conversations(rows: &[CrushRow], db_path: &Path) -> Vec<Norma
     let mut current_meta: Option<SessionMeta> = None;
 
     for row in rows {
-        let mut invocations = extract_invocations_from_parts(row.parts_json.as_deref());
+        let parts = project_parts(row.parts_json.as_deref());
+        let mut invocations = parts.invocations;
         unwrap_skill_invocations(&mut invocations);
-        let mut content = extract_text_from_parts(row.parts_json.as_deref());
+        let mut content = parts.content;
         if content.trim().is_empty() && !invocations.is_empty() {
             content = invocations
                 .iter()
@@ -377,25 +373,41 @@ fn group_rows_into_conversations(rows: &[CrushRow], db_path: &Path) -> Vec<Norma
         }
 
         let role = row.role.clone().unwrap_or_else(|| "assistant".to_string());
-        let author = if role == "assistant" {
-            row.model.clone()
-        } else {
-            Some("user".to_string())
+        let author = match role.as_str() {
+            "assistant" => row.model.clone(),
+            "tool" if parts.tool_results.len() == 1 => parts.tool_results[0]
+                .get("name")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or_else(|| Some(role.clone())),
+            _ => Some(role.clone()),
         };
 
         let mut extra = serde_json::json!({
             "model": row.model,
             "provider": row.provider,
         });
-        if !invocations.is_empty() {
-            extra["cass"] = serde_json::json!({ "tool_call_count": invocations.len() });
+        extra["cass"] = serde_json::json!({ "tool_call_count": invocations.len() });
+        if parts.has_reasoning {
+            extra["cass"]["has_reasoning"] = Value::Bool(true);
+        }
+        if !parts.tool_results.is_empty() {
+            extra["cass"]["tool_results"] = Value::Array(parts.tool_results);
+        }
+        if let Some(reason) = parts.finish_reason {
+            extra["cass"]["finish_reason"] = Value::String(reason);
         }
 
         current_messages.push(NormalizedMessage {
             idx: 0,
             role,
             author,
-            created_at: row.created_at,
+            // Native Crush timestamps are seconds (its initial migration and
+            // CreateMessage query use Unix seconds). Keep compatibility with
+            // historical exports that already stored milliseconds.
+            created_at: row
+                .created_at
+                .and_then(|value| parse_timestamp(&value.into())),
             content,
             extra,
             invocations,
@@ -422,75 +434,172 @@ fn group_rows_into_conversations(rows: &[CrushRow], db_path: &Path) -> Vec<Norma
     convs
 }
 
-/// Extract text content from Crush's `parts` JSON column.
-///
-/// Format: `[{"type": "text", "text": "..."}, ...]`
-fn extract_text_from_parts(parts_json: Option<&str>) -> String {
-    let Some(json) = parts_json else {
-        return String::new();
-    };
+const MAX_INVOCATION_ARGUMENT_BYTES: usize = 64 * 1024;
 
-    let parts: Vec<CrushPart> = match serde_json::from_str(json) {
-        Ok(p) => p,
-        Err(_) => {
-            // Fall back: treat the whole string as plain text if it's not valid JSON.
-            return json.to_string();
-        }
-    };
-
-    parts
-        .iter()
-        .filter(|p| p.r#type.as_deref().unwrap_or("text") == "text")
-        .filter_map(|p| p.text.as_deref())
-        .collect::<Vec<_>>()
-        .join("\n")
+#[derive(Default)]
+struct ProjectedParts {
+    content: String,
+    invocations: Vec<NormalizedInvocation>,
+    tool_results: Vec<Value>,
+    has_reasoning: bool,
+    finish_reason: Option<String>,
 }
 
-/// Extract structured tool invocations from Crush's `parts` JSON column.
-fn extract_invocations_from_parts(parts_json: Option<&str>) -> Vec<NormalizedInvocation> {
-    let Some(json) = parts_json else {
-        return Vec::new();
-    };
-    let Ok(parts) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
-        return Vec::new();
-    };
-    let mut invocations = Vec::new();
-    for item in parts {
-        let part_type = item.get("type").and_then(serde_json::Value::as_str);
-        if !matches!(part_type, Some("tool_call" | "tool_use" | "tool")) {
-            continue;
+impl ProjectedParts {
+    fn push_text(&mut self, text: Option<&str>) {
+        if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+            if !self.content.is_empty() {
+                self.content.push('\n');
+            }
+            self.content.push_str(text);
         }
-        let Some(name) = item
-            .get("name")
-            .or_else(|| item.get("tool"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|n| !n.trim().is_empty())
-        else {
+    }
+}
+
+/// Decode the native part wrapper written by Crush while retaining the
+/// historical flat-parts compatibility path. See charmbracelet/crush commit
+/// 53032942c48d498a3cfd108183b2b47ed3d20092, internal/message/{message,content}.go.
+/// Decode once and retain only normalized fields: binary payloads, reasoning
+/// signatures and model-only context never become searchable text or a second
+/// copy in message metadata.
+fn project_parts(parts_json: Option<&str>) -> ProjectedParts {
+    let mut out = ProjectedParts::default();
+    let Some(json) = parts_json else {
+        return out;
+    };
+    let parts = match serde_json::from_str::<Value>(json) {
+        Ok(Value::Array(parts)) => parts,
+        Ok(_) => return out,
+        Err(_) => {
+            // Preserve the legacy plain-text column fallback. Damaged JSON
+            // containers must not expose opaque serialized native payloads.
+            let trimmed = json.trim_start();
+            if !trimmed.starts_with('[') && !trimmed.starts_with('{') {
+                out.push_text(Some(json));
+            }
+            return out;
+        }
+    };
+    for part in parts {
+        let Some(object) = part.as_object() else {
             continue;
         };
-        let call_id = item
-            .get("id")
-            .or_else(|| item.get("call_id"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|id| !id.trim().is_empty())
-            .map(String::from);
-        let arguments = item
-            .get("input")
-            .or_else(|| item.get("arguments"))
-            .map(|arg| {
-                arg.as_str()
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-                    .unwrap_or_else(|| arg.clone())
-            });
-        invocations.push(NormalizedInvocation {
-            kind: "tool".to_string(),
-            name: name.to_string(),
-            raw_name: None,
-            call_id,
-            arguments,
-        });
+        // An explicit data field is authoritative, including malformed data.
+        // Do not revive conflicting flat content from a broken native wrapper.
+        let payload = object.get("data").unwrap_or(&part);
+        if !payload.is_object() {
+            continue;
+        }
+        match object.get("type").and_then(Value::as_str).unwrap_or("text") {
+            "text" => {
+                if payload.get("hidden").and_then(Value::as_bool) != Some(true) {
+                    out.push_text(payload.get("text").and_then(Value::as_str));
+                }
+            }
+            "reasoning" => {
+                let thinking = payload.get("thinking").and_then(Value::as_str);
+                out.has_reasoning |= thinking.is_some_and(|text| !text.trim().is_empty());
+                out.push_text(thinking);
+            }
+            "tool_call" | "tool_use" | "tool" => {
+                if let Some(invocation) = invocation_from_part(payload) {
+                    out.invocations.push(invocation);
+                }
+            }
+            "tool_result" => {
+                let mut result = serde_json::Map::new();
+                for key in ["tool_call_id", "name", "mime_type"] {
+                    if let Some(text) = payload.get(key).and_then(Value::as_str) {
+                        result.insert(key.to_string(), Value::String(text.to_string()));
+                    }
+                }
+                if let Some(error) = payload.get("is_error").and_then(Value::as_bool) {
+                    result.insert("is_error".to_string(), Value::Bool(error));
+                }
+                let content = payload.get("content").and_then(Value::as_str);
+                if content.is_some_and(|text| !text.trim().is_empty()) {
+                    out.push_text(content);
+                } else if !result.is_empty() {
+                    let name = payload
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    out.push_text(Some(&format!("[Tool result: {name}]")));
+                }
+                out.tool_results.push(Value::Object(result));
+            }
+            "finish" => {
+                out.finish_reason = payload
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                out.push_text(payload.get("message").and_then(Value::as_str));
+                out.push_text(payload.get("details").and_then(Value::as_str));
+            }
+            _ => {}
+        }
     }
-    invocations
+    out
+}
+
+fn invocation_from_part(payload: &Value) -> Option<NormalizedInvocation> {
+    let name = payload
+        .get("name")
+        .or_else(|| payload.get("tool"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())?;
+    let call_id = payload
+        .get("id")
+        .or_else(|| payload.get("call_id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map(String::from);
+    let arguments = payload
+        .get("input")
+        .or_else(|| payload.get("arguments"))
+        .and_then(|argument| match argument {
+            Value::String(text) if text.len() > MAX_INVOCATION_ARGUMENT_BYTES => None,
+            Value::String(text) => {
+                Some(serde_json::from_str(text).unwrap_or_else(|_| argument.clone()))
+            }
+            _ => {
+                // Check legacy structured arguments without allocating their
+                // serialized representation or copying an unbounded payload.
+                let mut budget = ArgumentBudget(MAX_INVOCATION_ARGUMENT_BYTES);
+                serde_json::to_writer(&mut budget, argument).ok()?;
+                Some(argument.clone())
+            }
+        });
+    Some(NormalizedInvocation {
+        kind: "tool".to_string(),
+        name: name.to_string(),
+        raw_name: None,
+        call_id,
+        arguments,
+    })
+}
+
+struct ArgumentBudget(usize);
+
+impl std::io::Write for ArgumentBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.checked_sub(bytes.len()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Crush arguments exceed budget",
+            )
+        })?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn extract_text_from_parts(parts_json: Option<&str>) -> String {
+    project_parts(parts_json).content
 }
 
 /// Flush accumulated messages into a `NormalizedConversation` and push to `convs`.
