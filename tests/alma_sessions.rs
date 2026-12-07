@@ -243,6 +243,18 @@ fn cron_threads_are_opt_in_including_message_only_evidence() {
           created_at,CASE WHEN id='cron-run' THEN '{\"cronRunId\":\"one\"}' ELSE '{}' END,created_at,updated_at
         FROM chat_threads WHERE id LIKE 'cron-%';",
     ).unwrap();
+    // A bridge can receive scheduled notifications amid normal conversation.
+    // An abandoned branch can independently contain a scheduled delivery.
+    conn.execute_batch(
+        r#"INSERT INTO chat_threads(id,title,metadata,created_at,updated_at)
+           VALUES ('bridge','Telegram: build','{}','2026-01-01T00:00:00Z','2026-01-01T00:02:00Z');
+           INSERT INTO chat_messages(id,thread_id,parent_id,depth,message,timestamp,metadata,created_at,updated_at)
+           VALUES
+             ('question','bridge',NULL,0,'{"role":"user","parts":[{"type":"text","text":"What broke?"}]}','t0','{}','t0','t0'),
+             ('delivery','bridge','question',1,'{"role":"assistant","parts":[{"type":"text","text":"Daily report"}]}','t1','{"cronAttemptId":"run"}','t1','t1'),
+             ('follow-up','bridge','delivery',2,'{"role":"user","parts":[{"type":"text","text":"Thanks"}]}','t2','{}','t2','t2');
+           UPDATE chat_messages SET metadata='{"cronRunId":"inactive"}' WHERE id='discarded';"#,
+    ).unwrap();
     drop(conn);
     for enabled in [false, true] {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
@@ -273,15 +285,43 @@ fn alma_cron_child() {
         .map(|conv| conv.external_id.as_deref().unwrap())
         .collect();
     ids.sort_unstable();
-    if std::env::var_os("CASS_ALMA_INCLUDE_CRON").is_some() {
-        assert_eq!(ids, ["cron-metadata", "cron-run", "cron-title", "visible"]);
-        for conv in &conversations {
+    let include_cron = std::env::var_os("CASS_ALMA_INCLUDE_CRON").is_some();
+    if include_cron {
+        assert_eq!(
+            ids,
+            [
+                "bridge",
+                "cron-metadata",
+                "cron-run",
+                "cron-title",
+                "visible"
+            ]
+        );
+    } else {
+        assert_eq!(ids, ["bridge", "visible"]);
+    }
+    for conv in &conversations {
+        let id = conv.external_id.as_deref().unwrap();
+        assert_eq!(conv.metadata["is_cron"], id.starts_with("cron-"));
+        let message_ids: Vec<_> = conv
+            .messages
+            .iter()
+            .map(|message| message.extra["message_id"].as_str().unwrap())
+            .collect();
+        match id {
+            "bridge" if include_cron => {
+                assert_eq!(message_ids, ["question", "delivery", "follow-up"])
+            }
+            "bridge" => assert_eq!(message_ids, ["question", "follow-up"]),
+            "visible" => assert_eq!(message_ids, ["u", "a"]),
+            _ => {}
+        }
+        for (idx, message) in conv.messages.iter().enumerate() {
+            assert_eq!(message.idx, i64::try_from(idx).unwrap());
             assert_eq!(
-                conv.metadata["is_cron"],
-                conv.external_id.as_deref() != Some("visible")
+                message.extra["is_cron"] == true,
+                id.starts_with("cron-") || message.extra["message_id"] == "delivery"
             );
         }
-    } else {
-        assert_eq!(ids, ["visible"]);
     }
 }

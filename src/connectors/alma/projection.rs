@@ -154,6 +154,12 @@ struct Node {
     body_bytes: u64,
 }
 
+impl Node {
+    fn is_cron_message(&self) -> bool {
+        nonempty(&self.metadata["cronRunId"]) || nonempty(&self.metadata["cronAttemptId"])
+    }
+}
+
 fn nodes(db: &Connection, thread_id: &str, metadata: bool) -> Result<Vec<Node>> {
     let meta_column = if metadata { "m.metadata" } else { "NULL" };
     let sql = format!(
@@ -248,7 +254,12 @@ fn usage(meta: &Value) -> Option<Value> {
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
-fn messages(db: &Connection, id: &str, mut selected: &[&Node]) -> Result<Vec<NormalizedMessage>> {
+fn messages(
+    db: &Connection,
+    id: &str,
+    mut selected: &[&Node],
+    thread_cron: bool,
+) -> Result<Vec<NormalizedMessage>> {
     let mut messages = Vec::new();
     // A bridge thread can have thousands of messages and inline base64 files.
     // Batch small messages by both count and bytes. A single large attachment
@@ -289,6 +300,9 @@ fn messages(db: &Connection, id: &str, mut selected: &[&Node]) -> Result<Vec<Nor
             message.created_at = millis(&node.timestamp);
             message.extra["message_id"] = json!(node.id);
             message.extra["parent_id"] = json!(node.parent);
+            if thread_cron || node.is_cron_message() {
+                message.extra["is_cron"] = true.into();
+            }
             if let Some(usage) = usage(&node.metadata) {
                 message.extra["usage"] = usage;
             }
@@ -313,19 +327,13 @@ pub(super) fn visit_threads(
     for thread in threads(db)? {
         let meta: Value =
             serde_json::from_str(&thread.metadata).context("invalid Alma thread metadata")?;
-        let mut cron = meta["isCron"] == true
+        let thread_cron = meta["isCron"] == true
             || nonempty(&meta["cronFor"])
             || thread.title.starts_with("⏰ Cron:");
-        if cron && !include_cron {
+        if thread_cron && !include_cron {
             continue;
         }
         let all = nodes(db, &thread.id, message_meta)?;
-        cron |= all
-            .iter()
-            .any(|n| nonempty(&n.metadata["cronRunId"]) || nonempty(&n.metadata["cronAttemptId"]));
-        if cron && !include_cron {
-            continue;
-        }
         let active = active_branch(&all, &meta["activePath"]);
         let branch = if active.is_some() {
             "active_path"
@@ -333,11 +341,17 @@ pub(super) fn visit_threads(
             "all_messages"
         };
         let mut selected = active.unwrap_or_else(|| all.iter().collect());
-        selected.retain(|node| node.metadata["isCompactionIndicator"] != true);
-        let messages = messages(db, &thread.id, &selected)?;
+        // A scheduled run can deliver a report into an interactive bridge.
+        // Classify these deliveries individually on the selected branch.
+        selected.retain(|node| {
+            node.metadata["isCompactionIndicator"] != true
+                && (include_cron || !node.is_cron_message())
+        });
+        let messages = messages(db, &thread.id, &selected, thread_cron)?;
         if messages.is_empty() {
             continue;
         }
+        let cron = thread_cron || messages.iter().all(|msg| msg.extra["is_cron"] == true);
         let channel = channel(db, &thread, channel_mappings)?;
         let ended_at = millis(&thread.updated)
             .into_iter()

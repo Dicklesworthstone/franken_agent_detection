@@ -1070,8 +1070,10 @@ Alma opens `~/Library/Application Support/alma/chat_threads.db` on macOS.
 On other platforms, select a local database explicitly. The reader checks
 the observed 0.4.977 schema and reads non-incognito threads. It follows the
 saved active message path when available, preserves tool calls, and indexes
-attachment filenames without embedded file contents. Scheduled threads are
-skipped by default. Set `CASS_ALMA_INCLUDE_CRON=1` to include them.
+attachment filenames without embedded file contents. Scheduled threads and
+scheduled deliveries into interactive chats are skipped by default. The
+surrounding conversation stays searchable. Set `CASS_ALMA_INCLUDE_CRON=1`
+to include scheduled messages, identified by `extra.is_cron`.
 The database also holds credentials and desktop activity. Hosts that mirror
 raw files should exclude the database and its sidecars with
 `is_alma_container`. Alma has no remote probe paths.
