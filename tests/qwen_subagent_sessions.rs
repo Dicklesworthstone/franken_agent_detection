@@ -881,3 +881,60 @@ fn rewriting_legacy_config_during_delivery_requires_retry() {
         .unwrap_err();
     assert!(error.downcast_ref::<std::io::Error>().is_some());
 }
+
+#[test]
+fn exact_metadata_events_refresh_only_owning_transcripts_even_after_deletion() {
+    let fixture = Fixture::new(&basic_records());
+    fixture.write_metadata(&metadata());
+    let (legacy, config) = write_legacy_session(&fixture.runtime);
+    let second_legacy = legacy.with_file_name("session-another.json");
+    fs::copy(&legacy, &second_legacy).unwrap();
+    let connector = QwenConnector::new();
+    for (event, expected) in [
+        (fixture.metadata(), vec![fixture.transcript.clone()]),
+        (config, vec![second_legacy, legacy]),
+    ] {
+        for deleted in [false, true] {
+            if deleted {
+                fs::remove_file(&event).unwrap();
+            }
+            let mut ctx = fixture.context(&event);
+            ctx.since_ts = Some(i64::MAX);
+            // The broad overlapping store contributes no stale siblings.
+            let mut broad = fixture.context(&fixture.runtime);
+            ctx.scan_roots.append(&mut broad.scan_roots);
+            let sources = connector.discover_source_files(&ctx).unwrap();
+            let observed: Vec<_> = sources
+                .iter()
+                .filter(|s| s.role == DiscoveredSourceRole::PrimarySessionLog)
+                .map(|s| s.source_path.clone())
+                .collect();
+            assert_eq!(observed, expected);
+            assert_eq!(
+                sources
+                    .iter()
+                    .filter(|s| s.role == DiscoveredSourceRole::MetadataSidecar)
+                    .count(),
+                usize::from(!deleted)
+            );
+            assert!(sources.iter().all(|s| s.scan_root == event));
+            let conversations = connector.scan(&ctx).unwrap();
+            assert_eq!(
+                conversations
+                    .iter()
+                    .map(|c| c.source_path.clone())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            if deleted {
+                for conv in conversations {
+                    if conv.metadata["is_sidechain"] == true {
+                        assert!(conv.metadata.get("description").is_none());
+                    } else {
+                        assert!(conv.workspace.is_none());
+                    }
+                }
+            }
+        }
+    }
+}

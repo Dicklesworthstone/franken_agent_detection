@@ -156,9 +156,73 @@ impl QwenConnector {
                 .is_some_and(|parent| parent.file_name().is_some_and(|name| name == "subagents"))
     }
 
+    /// A single metadata watch event is scoped to the native files that read it.
+    fn subagent_for_metadata(path: &Path) -> Option<PathBuf> {
+        let name = path.file_name()?.to_str()?.strip_suffix(".meta.json")?;
+        let transcript = path.with_file_name(format!("{name}.jsonl"));
+        Self::is_subagent_session_file(&transcript).then_some(transcript)
+    }
+
+    fn legacy_config_event(path: &Path) -> bool {
+        path.file_name().is_some_and(|name| name == "config.json")
+            && path
+                .parent()
+                .and_then(Path::parent)
+                .is_some_and(|parent| parent.ends_with("tmp"))
+    }
+
+    fn is_metadata_event(path: &Path, include_legacy: bool) -> bool {
+        Self::subagent_for_metadata(path).is_some()
+            || (include_legacy && Self::legacy_config_event(path))
+    }
+
+    fn metadata_event_sessions(path: &Path) -> Vec<PathBuf> {
+        // A deleted sidecar still identifies its owner; an existing link or
+        // directory masquerading as a metadata file is not a watch event.
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if !metadata.is_file() => return Vec::new(),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Vec::new(),
+            _ => {}
+        }
+        if let Some(owner) = Self::subagent_for_metadata(path) {
+            return fs::symlink_metadata(&owner)
+                .is_ok_and(|metadata| metadata.is_file())
+                .then_some(owner)
+                .into_iter()
+                .collect();
+        }
+        let Some(project) = path.parent() else {
+            return Vec::new();
+        };
+        let chats = project.join("chats");
+        if !fs::symlink_metadata(&chats).is_ok_and(|metadata| metadata.is_dir()) {
+            return Vec::new();
+        }
+        let mut paths: Vec<_> = fs::read_dir(chats)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .map(|entry| entry.path())
+            .filter(|path| Self::is_legacy_session_file(path))
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    fn is_legacy_session_file(path: &Path) -> bool {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("session-"))
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    }
+
     fn looks_like_native_root(path: &Path) -> bool {
         Self::is_native_session_file(path)
             || Self::is_subagent_session_file(path)
+            || Self::subagent_for_metadata(path).is_some()
             || path
                 .file_name()
                 .is_some_and(|name| name == "chats" || name == "subagents")
@@ -184,6 +248,9 @@ impl QwenConnector {
 
     /// Discovery stays pre-parse so malformed source artifacts can be mirrored.
     fn session_files(root: &Path, include_legacy: bool) -> Vec<PathBuf> {
+        if Self::is_metadata_event(root, include_legacy) {
+            return Self::metadata_event_sessions(root);
+        }
         let mut out = Vec::new();
         if !root.exists() {
             return out;
@@ -194,16 +261,9 @@ impl QwenConnector {
                 continue;
             }
 
-            let name = entry.file_name().to_str().unwrap_or("");
             if Self::is_native_session_file(entry.path())
                 || Self::is_subagent_session_file(entry.path())
-                || (include_legacy
-                    && name.starts_with("session-")
-                    && entry
-                        .path()
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json")))
+                || (include_legacy && Self::is_legacy_session_file(entry.path()))
             {
                 out.push(entry.path().to_path_buf());
             }
@@ -239,7 +299,12 @@ impl QwenConnector {
             }
         }
 
-        roots.sort_by(|a, b| a.root.path.cmp(&b.root.path));
+        roots.sort_by_cached_key(|source| {
+            (
+                std::cmp::Reverse(source.root.path.components().count()),
+                source.root.path.clone(),
+            )
+        });
         roots.dedup_by(|a, b| a.root.path == b.root.path);
         roots
     }
@@ -255,9 +320,22 @@ impl QwenConnector {
     ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut seen_files = HashSet::new();
-        for source_root in Self::source_roots(ctx) {
+        let roots = Self::source_roots(ctx);
+        let metadata_events: HashSet<_> = roots
+            .iter()
+            .filter(|source| {
+                Self::is_metadata_event(&source.root.path, source.include_legacy)
+                    && !path_is_excluded(&source.root.path, &excluded_paths)
+                    && match fs::symlink_metadata(&source.root.path) {
+                        Ok(metadata) => metadata.is_file(),
+                        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                    }
+            })
+            .map(|source| source.root.path.clone())
+            .collect();
+        for source_root in roots {
             let root = source_root.root;
-            if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
+            if path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
             for path in Self::session_files(&root.path, source_root.include_legacy) {
@@ -268,6 +346,9 @@ impl QwenConnector {
                 }
                 let candidate = metadata_path(&path)
                     .filter(|metadata| !path_is_excluded(metadata, &excluded_paths));
+                let metadata_event = candidate
+                    .as_ref()
+                    .is_some_and(|file| metadata_events.contains(file));
                 let (sidecar, absent_sidecar) = match candidate {
                     Some(metadata) if metadata.is_file() => (
                         Some(
@@ -284,7 +365,8 @@ impl QwenConnector {
                     ),
                     absent => (None, absent),
                 };
-                if !file_modified_since(&path, ctx.since_ts)
+                if !metadata_event
+                    && !file_modified_since(&path, ctx.since_ts)
                     && !sidecar
                         .as_ref()
                         .is_some_and(|file| file_modified_since(&file.source_path, ctx.since_ts))
