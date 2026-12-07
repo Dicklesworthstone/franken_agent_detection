@@ -126,7 +126,11 @@ impl ClawdbotConnector {
                     continue;
                 }
                 if let Some(mirrored) = root.mirrored_store(&[".clawdbot", "sessions"]) {
-                    roots.push(root.with_path(mirrored));
+                    let mut selected = root.with_path(mirrored);
+                    selected
+                        .mirrored_source_path
+                        .clone_from(&root.mirrored_source_path);
+                    roots.push(selected);
                     continue;
                 }
                 // Mirror identity is an explicit selection. An unresolved or
@@ -497,8 +501,14 @@ impl Connector for ClawdbotConnector {
                 if let Some(mut conv) = parsed {
                     if let Some(suffix) = root.mirrored_source_suffix(&[".clawdbot", "sessions"])
                         && !suffix.is_empty()
+                        && let Ok(relative) = file.strip_prefix(&root.path)
                     {
-                        let original: PathBuf = suffix.iter().collect();
+                        // The remote suffix identifies the copied file or directory.
+                        // For directory copies, keep each file's path below it too.
+                        let mut original: PathBuf = suffix.iter().collect();
+                        if !relative.as_os_str().is_empty() {
+                            original.push(relative);
+                        }
                         conv.external_id = original.with_extension("").to_str().map(str::to_owned);
                     }
                     root.apply_workspace_rewrite(&mut conv);

@@ -168,6 +168,47 @@ fn exact_native_files_and_subtrees_keep_the_full_store_identity() {
 }
 
 #[test]
+fn clawdbot_subtree_mirrors_keep_store_relative_ids_across_teams() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut roots = Vec::new();
+    let mut expected = Vec::new();
+    for (team, retains_basename) in [("alpha", true), ("beta", false)] {
+        let container = temp.path().join(format!("mirror-{team}"));
+        let selected = if retains_basename {
+            container.join(team)
+        } else {
+            container.clone()
+        };
+        put(&selected.join("nested/run.jsonl"));
+        put(&selected.join("run.jsonl"));
+        if retains_basename {
+            put(&container.join("unselected.jsonl"));
+        }
+        let trailing = if retains_basename { "" } else { "/" };
+        roots.push(
+            ScanRoot::remote(container, Origin::remote("host"), Some(Platform::Linux))
+                .with_mirrored_source_path(format!("~/.clawdbot/sessions/{team}{trailing}")),
+        );
+        let prefix = Path::new(team);
+        for id in [prefix.join("run"), prefix.join("nested").join("run")] {
+            expected.push(id.to_str().unwrap().to_owned());
+        }
+    }
+    let ctx = ScanContext::with_roots(PathBuf::new(), roots, None);
+    let connector = ClawdbotConnector::new();
+    assert_eq!(connector.discover_source_files(&ctx).unwrap().len(), 4);
+    let mut ids: Vec<_> = connector
+        .scan(&ctx)
+        .unwrap()
+        .into_iter()
+        .map(|conversation| conversation.external_id.unwrap())
+        .collect();
+    ids.sort();
+    expected.sort();
+    assert_eq!(ids, expected);
+}
+
+#[test]
 fn selected_archives_have_nonempty_ids_without_scanning_their_parents() {
     for (connector, _, relative) in cases() {
         let temp = tempfile::tempdir().unwrap();
