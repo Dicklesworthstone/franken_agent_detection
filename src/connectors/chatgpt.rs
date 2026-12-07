@@ -680,7 +680,29 @@ impl ChatGptConnector {
         ordered
     }
 
-    fn mapping_message_text(content: &Value, role: &str) -> String {
+    // Both native multimodal parts and Chat Completions content arrays may
+    // carry asset pointers alongside speech or text. Only rendered fields
+    // from known part types belong in searchable text.
+    fn part_text<'a>(part: &'a Value, role: &str) -> Option<&'a str> {
+        if let Some(text) = part.as_str() {
+            return Some(text);
+        }
+        let kind = part
+            .get("content_type")
+            .or_else(|| part.get("type"))?
+            .as_str()?;
+        let field = match kind {
+            "audio_transcription" | "text" | "input_text" | "output_text" => "text",
+            "refusal" if role == "assistant" => "refusal",
+            _ => return None,
+        };
+        part.get(field)?.as_str()
+    }
+
+    fn message_text(content: &Value, role: &str) -> String {
+        if let Some(text) = content.as_str() {
+            return text.to_owned();
+        }
         if role == "assistant" {
             match content.get("content_type").and_then(Value::as_str) {
                 Some("thoughts") => {
@@ -716,33 +738,18 @@ impl ChatGptConnector {
             }
         }
 
-        content.get("parts").and_then(Value::as_array).map_or_else(
-            || {
-                content
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned()
-            },
-            |parts| {
-                parts
-                    .iter()
-                    .filter_map(|part| {
-                        if let Some(text) = part.as_str() {
-                            return Some(text);
-                        }
-                        // Asset pointers can contain a text field unrelated to speech.
-                        if part.get("content_type").and_then(Value::as_str)
-                            == Some("audio_transcription")
-                        {
-                            return part.get("text").and_then(Value::as_str);
-                        }
-                        None
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            },
-        )
+        if let Some(parts) = content.as_array().or_else(|| content["parts"].as_array()) {
+            return parts
+                .iter()
+                .filter_map(|part| Self::part_text(part, role))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        content
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
     }
 
     fn project_conversation(
@@ -784,7 +791,7 @@ impl ChatGptConnector {
                     continue;
                 }
 
-                let raw_content_str = Self::mapping_message_text(&msg["content"], role);
+                let raw_content_str = Self::message_text(&msg["content"], role);
 
                 let invocations = Self::extract_message_invocations(msg, role, &raw_content_str);
                 let content_str = if raw_content_str.trim().is_empty() {
@@ -888,8 +895,13 @@ impl ChatGptConnector {
                     continue;
                 }
 
-                let raw_content = item.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                let invocations = Self::extract_message_invocations(item, role, raw_content);
+                // Flat exports use a string or an array of typed content parts.
+                let raw_content = item
+                    .get("content")
+                    .filter(|value| value.is_string() || value.is_array())
+                    .map(|value| Self::message_text(value, role))
+                    .unwrap_or_default();
+                let invocations = Self::extract_message_invocations(item, role, &raw_content);
                 let content = if raw_content.trim().is_empty() {
                     if invocations.is_empty() {
                         continue;
@@ -900,7 +912,7 @@ impl ChatGptConnector {
                         .collect::<Vec<_>>()
                         .join("\n")
                 } else {
-                    raw_content.to_string()
+                    raw_content
                 };
 
                 let created_at = item
@@ -947,7 +959,16 @@ impl ChatGptConnector {
                 messages.push(NormalizedMessage {
                     idx: messages.len() as i64,
                     role: role.to_string(),
-                    author: None,
+                    author: match role {
+                        "assistant" => item
+                            .pointer("/metadata/model_slug")
+                            .and_then(Value::as_str)
+                            .or_else(|| item.get("model").and_then(Value::as_str)),
+                        "tool" | "function" => item.get("name").and_then(Value::as_str),
+                        _ => None,
+                    }
+                    .filter(|name| !name.trim().is_empty())
+                    .map(str::to_owned),
                     created_at,
                     content,
                     extra,

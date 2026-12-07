@@ -201,6 +201,56 @@ fn mapping_and_simple_exports_stream_one_source_with_native_message_semantics() 
 }
 
 #[test]
+fn multipart_exports_preserve_authored_text_tool_results_and_ids() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = write_export(
+        temp.path(),
+        &[json!({
+            "id": "multipart", "messages": [
+                {"id":"prompt", "role":"user", "content":[
+                    {"type":"text", "text":"Read this"},
+                    {"type":"image_url", "image_url":{"url":"data:image/png;base64,AAAA"},
+                     "text":"asset metadata"},
+                    {"type":"input_text", "text":"and report the result."}
+                ]},
+                {"id":"request", "role":"assistant", "model":"gpt-4o", "content":[
+                    {"type":"output_text","text":"Looking it up."}
+                ], "tool_calls":[{"id":"call-7","function":{"name":"lookup","arguments":"{}"}}]},
+                {"id":"result", "role":"tool", "name":"lookup", "tool_call_id":"call-7",
+                 "content":[{"type":"text","text":"Found the entry."}]},
+                {"id":"assets", "role":"user", "content":[{"type":"file","text":"opaque data"}]},
+                {"id":"answer", "role":"assistant", "content":[{"type":"refusal","refusal":"Unavailable."}]}
+            ]
+        })],
+    );
+    let conversations = connector().scan(&context(&path)).unwrap();
+    let messages = &conversations[0].messages;
+    assert_eq!(
+        messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Read this\nand report the result.",
+            "Looking it up.",
+            "Found the entry.",
+            "Unavailable."
+        ]
+    );
+    assert_eq!(messages[0].extra["chatgpt_message_id"], "prompt");
+    assert_eq!(messages[1].author.as_deref(), Some("gpt-4o"));
+    assert_eq!(messages[1].invocations.len(), 1);
+    assert_eq!(
+        messages[1].invocations[0].call_id.as_deref(),
+        Some("call-7")
+    );
+    assert_eq!(messages[2].extra["tool_call_id"], "call-7");
+    assert_eq!(messages[2].author.as_deref(), Some("lookup"));
+    assert!(messages[2].invocations.is_empty());
+    assert_eq!(messages[3].extra["chatgpt_message_id"], "answer");
+}
+
+#[test]
 fn only_an_explicit_conventional_export_file_is_admitted() {
     let temp = tempfile::tempdir().unwrap();
     let export_dir = temp.path().join("archive");
