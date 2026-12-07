@@ -20,6 +20,8 @@
     clippy::missing_const_for_fn
 )]
 
+mod content;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -143,7 +145,7 @@ impl HermesConnector {
     /// Recognize the columns this reader consumes before querying histories.
     /// A readable foreign or unsupported schema is a skip; failing to inspect
     /// the schema is a real database error and must reach the scan caller.
-    fn supports_schema(conn: &Connection) -> Result<bool> {
+    fn schema(conn: &Connection) -> Result<Option<MessageSchema>> {
         const TABLES: &[(&str, &str, &[&str])] = &[
             (
                 "sessions",
@@ -183,13 +185,14 @@ impl HermesConnector {
                 Ok((row.get_typed(0)?, row.get_typed(1)?))
             })
             .context("failed to inspect Hermes SQLite schema")?;
+        let mut message_schema = MessageSchema::default();
         for &(table, pragma, required_columns) in TABLES {
             if !tables
                 .iter()
                 .any(|(name, kind)| name.eq_ignore_ascii_case(table) && kind == "table")
             {
                 tracing::debug!(table, "hermes sqlite: unsupported table schema");
-                return Ok(false);
+                return Ok(None);
             }
             let columns: Vec<String> = conn
                 .query_map_collect(pragma, &[], |row| row.get_typed(1))
@@ -204,11 +207,19 @@ impl HermesConnector {
                         column = required,
                         "hermes sqlite: unsupported table schema"
                     );
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
+            if table == "messages" {
+                message_schema.has_id = columns
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case("id"));
+                message_schema.has_reasoning_content = columns
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case("reasoning_content"));
+            }
         }
-        Ok(true)
+        Ok(Some(message_schema))
     }
 
     /// Read complete sessions from one coherent database snapshot. Provider
@@ -236,9 +247,9 @@ impl HermesConnector {
             .with_context(|| "failed to set busy_timeout")?;
 
         conn.read_transaction(|conn| {
-            if !Self::supports_schema(conn)? {
+            let Some(message_schema) = Self::schema(conn)? else {
                 return Ok(Vec::new());
-            }
+            };
             let sessions: Vec<HermesSession> = conn
                 .query_map_collect(
                     "SELECT id, source, model, title, parent_session_id, \
@@ -276,7 +287,12 @@ impl HermesConnector {
                 let started_ms = session.started_at.and_then(real_to_millis);
                 let ended_ms = session.ended_at.and_then(real_to_millis);
 
-                let messages = Self::load_messages(conn, &session.id, session.model.as_deref())?;
+                let messages = Self::load_messages(
+                    conn,
+                    &session.id,
+                    session.model.as_deref(),
+                    &message_schema,
+                )?;
                 if messages.is_empty() {
                     continue;
                 }
@@ -344,12 +360,22 @@ impl HermesConnector {
         conn: &Connection,
         session_id: &str,
         session_model: Option<&str>,
+        schema: &MessageSchema,
     ) -> Result<Vec<NormalizedMessage>> {
-        let rows: Vec<HermesMessage> = conn.query_map_collect(
-            "SELECT role, content, tool_calls, tool_name, tool_call_id, reasoning, timestamp \
-             FROM messages WHERE session_id = ? ORDER BY timestamp ASC",
-            params![session_id],
-            |row| {
+        let reasoning_content = if schema.has_reasoning_content {
+            "reasoning_content"
+        } else {
+            "NULL"
+        };
+        // Native IDs preserve journal order even after clock adjustments or
+        // imported timestamps. Older fixture/export schemas lack this key.
+        let order = if schema.has_id { "id" } else { "timestamp" };
+        let query = format!(
+            "SELECT role, content, tool_calls, tool_name, tool_call_id, reasoning, timestamp, {reasoning_content} \
+             FROM messages WHERE session_id = ? ORDER BY {order} ASC"
+        );
+        let rows: Vec<HermesMessage> =
+            conn.query_map_collect(&query, params![session_id], |row| {
                 Ok(HermesMessage {
                     role: row.get_typed(0)?,
                     content: row.get_typed(1)?,
@@ -358,9 +384,9 @@ impl HermesConnector {
                     tool_call_id: row.get_typed(4)?,
                     reasoning: row.get_typed(5)?,
                     timestamp: row.get_typed(6)?,
+                    reasoning_content: row.get_typed(7)?,
                 })
-            },
-        )?;
+            })?;
 
         let mut messages = Vec::new();
 
@@ -372,24 +398,25 @@ impl HermesConnector {
                 continue;
             }
 
-            let content = row.content.unwrap_or_default();
-            let reasoning = row.reasoning.unwrap_or_default();
-
-            // Combine content and reasoning if both present
-            let full_content = if reasoning.is_empty() {
-                content.clone()
-            } else if content.is_empty() {
-                reasoning.clone()
-            } else {
-                format!("{content}\n\n[reasoning]\n{reasoning}")
-            };
-
-            if full_content.trim().is_empty() && row.tool_calls.is_none() {
-                continue;
+            let mut reasoning = row.reasoning.unwrap_or_default();
+            if let Some(additional) = row.reasoning_content.filter(|text| !text.trim().is_empty())
+                && additional != reasoning
+            {
+                if !reasoning.trim().is_empty() {
+                    reasoning.push('\n');
+                }
+                reasoning.push_str(&additional);
             }
-
             let created_at = row.timestamp.and_then(real_to_millis);
             let invocations = parse_tool_calls(row.tool_calls.as_deref());
+            let full_content = content::render(
+                row.content.as_deref().unwrap_or_default(),
+                &reasoning,
+                &invocations,
+            );
+            if full_content.trim().is_empty() {
+                continue;
+            }
 
             let author = if role == "assistant" {
                 session_model
@@ -562,6 +589,12 @@ struct HermesSession {
     output_tokens: Option<i64>,
 }
 
+#[derive(Default)]
+struct MessageSchema {
+    has_id: bool,
+    has_reasoning_content: bool,
+}
+
 struct HermesMessage {
     role: Option<String>,
     content: Option<String>,
@@ -570,6 +603,7 @@ struct HermesMessage {
     tool_call_id: Option<String>,
     reasoning: Option<String>,
     timestamp: Option<f64>,
+    reasoning_content: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -594,7 +628,8 @@ fn real_to_millis(val: f64) -> Option<i64> {
 
 /// Parse the `tool_calls` JSON column into normalized invocations.
 ///
-/// Hermes stores tool calls as a JSON array of `{name, arguments}` objects.
+/// Native calls retain the OpenAI `{id, function: {name, arguments}}`
+/// envelope. Older exports also carry flat `{name, arguments}` records.
 fn parse_tool_calls(json_str: Option<&str>) -> Vec<NormalizedInvocation> {
     let Some(json_str) = json_str else {
         return Vec::new();
@@ -606,11 +641,23 @@ fn parse_tool_calls(json_str: Option<&str>) -> Vec<NormalizedInvocation> {
     let mut invocations: Vec<_> = arr
         .into_iter()
         .filter_map(|obj| {
-            let name = obj.get("name")?.as_str()?.to_string();
-            let arguments = obj.get("arguments").cloned();
+            let function = obj
+                .get("function")
+                .filter(|value| value.is_object())
+                .unwrap_or(&obj);
+            let name = function.get("name")?.as_str()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let arguments = function.get("arguments").map(|value| {
+                value
+                    .as_str()
+                    .and_then(|text| serde_json::from_str(text).ok())
+                    .unwrap_or_else(|| value.clone())
+            });
             Some(NormalizedInvocation {
                 kind: "tool".into(),
-                name,
+                name: name.to_owned(),
                 raw_name: None,
                 call_id: obj.get("id").and_then(|v| v.as_str()).map(String::from),
                 arguments,

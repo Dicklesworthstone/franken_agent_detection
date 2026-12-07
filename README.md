@@ -152,6 +152,11 @@ root database is absent. A profile conversation carries `metadata.profile`
 and a profile-qualified external ID. The original Hermes ID remains in
 `metadata.session_id`. Exact database and WAL selections retain their scope.
 
+Hermes decodes native multimodal message text and OpenAI function calls from
+SQLite, including JSON-encoded arguments, linked tool results and
+`reasoning_content`. Message IDs preserve native journal order across clock
+changes. Legacy flat tool-call records and schemas remain readable.
+
 ZCode is a schema-aware exception: detection requires its identity, session,
 message, part, session-entry and turn-usage tables with supported columns.
 Its default store is `~/.zcode/cli/db/db.sqlite`. An explicit missing override
