@@ -668,6 +668,71 @@ impl ChatGptConnector {
         ordered
     }
 
+    fn mapping_message_text(content: &Value, role: &str) -> String {
+        if role == "assistant" {
+            match content.get("content_type").and_then(Value::as_str) {
+                Some("thoughts") => {
+                    // Native exports store the summaries as an array; some exported
+                    // histories encode that same array as a JSON string.
+                    let thoughts = &content["thoughts"];
+                    let decoded = thoughts
+                        .as_str()
+                        .and_then(|value| serde_json::from_str::<Vec<Value>>(value).ok());
+                    if let Some(items) = thoughts.as_array().or(decoded.as_ref()) {
+                        let mut parts = Vec::new();
+                        for item in items {
+                            let summary = item.get("summary").and_then(Value::as_str);
+                            let body = item.get("content").and_then(Value::as_str);
+                            parts.extend(summary.filter(|s| !s.trim().is_empty()));
+                            parts.extend(
+                                body.filter(|s| !s.trim().is_empty() && Some(*s) != summary),
+                            );
+                        }
+                        if !parts.is_empty() {
+                            return parts.join("\n");
+                        }
+                    }
+                }
+                Some("reasoning_recap") => {
+                    if let Some(recap) = content.get("content").and_then(Value::as_str)
+                        && !recap.trim().is_empty()
+                    {
+                        return recap.to_owned();
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        content.get("parts").and_then(Value::as_array).map_or_else(
+            || {
+                content
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            },
+            |parts| {
+                parts
+                    .iter()
+                    .filter_map(|part| {
+                        if let Some(text) = part.as_str() {
+                            return Some(text);
+                        }
+                        // Asset pointers can contain a text field unrelated to speech.
+                        if part.get("content_type").and_then(Value::as_str)
+                            == Some("audio_transcription")
+                        {
+                            return part.get("text").and_then(Value::as_str);
+                        }
+                        None
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            },
+        )
+    }
+
     fn project_conversation(
         val: &Value,
         path: &Path,
@@ -707,40 +772,7 @@ impl ChatGptConnector {
                     continue;
                 }
 
-                // Get content
-                let content_val = msg.get("content");
-                let raw_content_str = content_val
-                    .and_then(|c| c.get("parts"))
-                    .and_then(|p| p.as_array())
-                    .map_or_else(
-                        || {
-                            content_val
-                                .and_then(|c| c.get("text"))
-                                .and_then(|t| t.as_str())
-                                .map(str::to_string)
-                                .unwrap_or_default()
-                        },
-                        |parts| {
-                            parts
-                                .iter()
-                                .filter_map(|part| {
-                                    if let Some(text) = part.as_str() {
-                                        return Some(text);
-                                    }
-                                    // Voice transcripts are text; asset pointers and
-                                    // other structured payloads are not, even when
-                                    // they happen to contain a `text` field.
-                                    if part.get("content_type").and_then(Value::as_str)
-                                        != Some("audio_transcription")
-                                    {
-                                        return None;
-                                    }
-                                    part.get("text").and_then(Value::as_str)
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        },
-                    );
+                let raw_content_str = Self::mapping_message_text(&msg["content"], role);
 
                 let invocations = Self::extract_message_invocations(msg, role, &raw_content_str);
                 let content_str = if raw_content_str.trim().is_empty() {

@@ -753,3 +753,57 @@ fn incomplete_or_cyclic_branch_information_preserves_messages_without_guessing_m
         }
     }
 }
+
+#[test]
+fn saved_reasoning_summaries_retain_message_and_branch_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let steps = json!([
+        {"summary":"Choose a benchmark","content":"Use a warm cache.","chunks":["internal chunk"]},
+        {"summary":"", "content":"Measure variance."},
+        {"summary":"Compare results", "content":"Compare results"},
+        {"chunks":["chunk without a summary"]}, null
+    ]);
+    let node = |id, parent: Option<&str>, content: Value| {
+        json!({
+            "parent":parent,
+            "message":{"id":id, "author":{"role":"assistant"}, "metadata":{"model_slug":"o3"},
+                       "content":content, "create_time":1.5,"recipient":"all"}
+        })
+    };
+    let conversation = json!({
+        "id":"benchmark", "current_node":"recap", "mapping":{
+            "array":node("first", None, json!({"content_type":"thoughts","thoughts":steps})),
+            "encoded":node("alternate", None, json!({"content_type":"thoughts","thoughts":steps.to_string()})),
+            "recap":node("recap",Some("array"),json!({"content_type":"reasoning_recap","content":"Considered timings"})),
+            "invalid":node("bad",None,json!({"content_type":"thoughts","thoughts":"malformed internal payload"})),
+            "unknown":node("unsupported",None,json!({"content_type":"unknown","content":"opaque payload"}))
+        }
+    });
+    let export = write_export(temp.path(), std::slice::from_ref(&conversation));
+    let profile = temp.path().join("conversations-desktop");
+    fs::create_dir(&profile).unwrap();
+    let native = profile.join("session.json");
+    fs::write(&native, serde_json::to_vec(&conversation).unwrap()).unwrap();
+    for source in [&export, &native] {
+        let result = connector().scan(&context(source)).unwrap();
+        assert_eq!(result.len(), 1);
+        let messages = &result[0].messages;
+        assert_eq!(messages.len(), 3);
+        for message in messages {
+            let id = message.extra["chatgpt_message_id"].as_str().unwrap();
+            assert_eq!(message.author.as_deref(), Some("o3"));
+            assert_eq!(message.created_at, Some(1500));
+            assert_eq!(message.role, "assistant");
+            assert!(message.invocations.is_empty());
+            assert_eq!(message.extra["cass"]["on_active_branch"], id != "alternate");
+            match id {
+                "first" | "alternate" => assert_eq!(
+                    message.content,
+                    "Choose a benchmark\nUse a warm cache.\nMeasure variance.\nCompare results"
+                ),
+                "recap" => assert_eq!(message.content, "Considered timings"),
+                _ => panic!("unexpected message {id}"),
+            }
+        }
+    }
+}
