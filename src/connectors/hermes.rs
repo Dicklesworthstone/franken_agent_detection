@@ -21,6 +21,7 @@
 )]
 
 mod content;
+mod mirror;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -104,8 +105,10 @@ impl HermesConnector {
                     candidates.push((scan_root.clone(), scan_root.path.clone()));
                     continue;
                 }
-                if let Some(mirrored) = scan_root.mirrored_store(&[".hermes"]) {
-                    candidates.push((scan_root.clone(), mirrored.join("state.db")));
+                if scan_root.origin.is_remote() && scan_root.mirrored_source_path.is_some() {
+                    let databases = mirror::databases(scan_root, &excluded_paths)?;
+                    candidates.extend(databases.into_iter().map(|db| (scan_root.clone(), db)));
+                    continue;
                 }
                 for home in [&scan_root.path, &scan_root.path.join(".hermes")] {
                     if scan_root.origin.is_remote() {
@@ -251,10 +254,11 @@ impl HermesConnector {
     /// Provider activity timestamps are not commit clocks: an active session can
     /// keep its original start time while receiving new messages indefinitely.
     fn stream_from_sqlite(
-        db_path: &Path,
+        source: &SqliteSource,
         ctx: &ScanContext,
         emit: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
+        let db_path = &source.database.source_path;
         let profile = db_path
             .parent()
             .filter(|parent| {
@@ -265,7 +269,8 @@ impl HermesConnector {
                         .is_some_and(|name| name == "profiles")
             })
             .and_then(Path::file_name)
-            .and_then(|name| name.to_str());
+            .and_then(|name| name.to_str())
+            .or_else(|| mirror::profile_name(&source.root, db_path));
         let conn = open_with_flags(
             db_path.to_string_lossy().as_ref(),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -592,16 +597,12 @@ impl Connector for HermesConnector {
         for source in sources {
             ctx.tick();
             let mut callback_failed = false;
-            let result = Self::stream_from_sqlite(
-                &source.database.source_path,
-                ctx,
-                &mut |mut conversation| {
-                    source.root.apply_workspace_rewrite(&mut conversation);
-                    let delivered = on_conversation(conversation);
-                    callback_failed = delivered.is_err();
-                    delivered
-                },
-            );
+            let result = Self::stream_from_sqlite(&source, ctx, &mut |mut conversation| {
+                source.root.apply_workspace_rewrite(&mut conversation);
+                let delivered = on_conversation(conversation);
+                callback_failed = delivered.is_err();
+                delivered
+            });
             if let Err(error) = result {
                 if callback_failed {
                     return Err(error);

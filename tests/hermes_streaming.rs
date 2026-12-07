@@ -174,3 +174,116 @@ fn callback_writes_do_not_change_later_sessions_in_the_read_snapshot() {
         "committed after first delivery"
     );
 }
+
+#[test]
+fn remote_profile_stores_keep_source_scope_and_qualify_colliding_ids() {
+    use franken_agent_detection::Origin;
+
+    let temp = tempfile::tempdir().unwrap();
+    for (i, (source, paths, expected)) in [
+        (
+            "/home/tester",
+            vec![
+                "tester/.hermes/profiles/red/state.db",
+                "tester/.hermes/profiles/blue/state.db",
+            ],
+            vec!["profile/blue/shared", "profile/red/shared"],
+        ),
+        (
+            "~/.hermes",
+            vec![".hermes/profiles/red/state.db"],
+            vec!["profile/red/shared"],
+        ),
+        (
+            "~/.hermes/profiles/",
+            vec!["red/state.db", "blue/state.db"],
+            vec!["profile/blue/shared", "profile/red/shared"],
+        ),
+        (
+            "~/.hermes/profiles/red",
+            vec!["red/state.db"],
+            vec!["profile/red/shared"],
+        ),
+        (
+            "~/.hermes/profiles/red/",
+            vec!["state.db"],
+            vec!["profile/red/shared"],
+        ),
+        (
+            "~/.hermes/profiles/red/state.db",
+            vec!["state.db"],
+            vec!["profile/red/shared"],
+        ),
+        (
+            "~/.hermes/profiles/red/state.db-wal",
+            vec!["state.db"],
+            vec!["profile/red/shared"],
+        ),
+        ("~/.hermes/state.db", vec!["state.db"], vec!["shared"]),
+        ("~/foreign/profiles/red/state.db", vec!["state.db"], vec![]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let container = temp.path().join(i.to_string());
+        let paths: Vec<_> = paths.into_iter().map(|path| container.join(path)).collect();
+        for path in &paths {
+            drop(database(path, &["shared"]));
+        }
+        // Tempting store at the transport root is outside the configured copy.
+        if !paths.contains(&container.join("state.db")) {
+            drop(database(&container.join("state.db"), &["sibling"]));
+        }
+        let remote = Origin::remote("build-host");
+        let root = ScanRoot::remote(container.clone(), remote.clone(), None)
+            .with_mirrored_source_path(source);
+        let ctx = ScanContext::with_roots(container.clone(), vec![root], None);
+        let connector = HermesConnector::new();
+        let discovered = connector.discover_source_files(&ctx).unwrap();
+        assert!(discovered.iter().all(|source| source.origin == remote));
+        if expected.is_empty() {
+            assert!(discovered.is_empty());
+        } else {
+            for path in &paths {
+                assert!(discovered.iter().any(|source| source.source_path == *path));
+            }
+        }
+        let convs = connector.scan(&ctx).unwrap();
+        let mut ids: Vec<_> = convs
+            .iter()
+            .map(|c| c.external_id.as_deref().unwrap())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, expected, "{source}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_profiles_skip_linked_stores_and_database_sidecars() {
+    use franken_agent_detection::Origin;
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let container = temp.path().join("copied");
+    let home = container.join(".hermes");
+    let outside = temp.path().join("outside/state.db");
+    drop(database(&outside, &["foreign"]));
+    drop(database(&home.join("profiles/ok/state.db"), &["visible"]));
+    drop(database(
+        &home.join("profiles/linked-wal/state.db"),
+        &["foreign"],
+    ));
+    symlink(&outside, home.join("state.db")).unwrap();
+    symlink(outside.parent().unwrap(), home.join("profiles/linked")).unwrap();
+    symlink(&outside, home.join("profiles/linked-wal/state.db-wal")).unwrap();
+    let root = ScanRoot::remote(container.clone(), Origin::remote("build-host"), None)
+        .with_mirrored_source_path("~/.hermes");
+    let ctx = ScanContext::with_roots(container, vec![root], None);
+    let conversations = HermesConnector::new().scan(&ctx).unwrap();
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(
+        conversations[0].external_id.as_deref(),
+        Some("profile/ok/visible")
+    );
+}

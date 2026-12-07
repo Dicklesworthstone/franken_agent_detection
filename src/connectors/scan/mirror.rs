@@ -156,7 +156,8 @@ fn supports_home_mirror(store: &[&str]) -> bool {
         || is_cursor_store(store)
         || matches!(
             store,
-            [".codex", "sessions" | "archived_sessions"]
+            [".hermes"]
+                | [".codex", "sessions" | "archived_sessions"]
                 | [".gemini", "tmp"]
                 | [".cache", ".gemini", "tmp"]
                 | [".claude", "projects"]

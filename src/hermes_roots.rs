@@ -17,23 +17,34 @@ pub(crate) fn home_databases(
     if root.is_file() {
         databases.push(root);
     }
-    let profiles = home.join("profiles");
-    match fs::symlink_metadata(&profiles) {
+    if let Some(profiles) = profile_databases(&home.join("profiles"), excluded)? {
+        databases.extend(profiles);
+        return Ok(Some(databases));
+    }
+    Ok((!databases.is_empty()).then_some(databases))
+}
+
+/// Enumerate just the named stores in a selected profiles directory.
+pub(crate) fn profile_databases(
+    profiles: &Path,
+    excluded: impl Fn(&Path) -> bool,
+) -> io::Result<Option<Vec<PathBuf>>> {
+    match fs::symlink_metadata(profiles) {
         Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return Ok((!databases.is_empty()).then_some(databases)),
+        Ok(_) => return Ok(None),
         Err(error)
             if matches!(
                 error.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok((!databases.is_empty()).then_some(databases));
+            return Ok(None);
         }
-        Err(_) if excluded(&profiles) => return Ok(Some(databases)),
+        Err(_) if excluded(profiles) => return Ok(Some(Vec::new())),
         Err(error) => return Err(error),
     }
-    if excluded(&profiles) {
-        return Ok(Some(databases));
+    if excluded(profiles) {
+        return Ok(Some(Vec::new()));
     }
 
     let mut skipped = false;
@@ -56,8 +67,7 @@ pub(crate) fn home_databases(
         }
     }
     named.sort();
-    databases.extend(named);
-    Ok((skipped || !databases.is_empty()).then_some(databases))
+    Ok((skipped || !named.is_empty()).then_some(named))
 }
 
 /// Place the home first for multi-profile installs so a host that scans the
