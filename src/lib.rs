@@ -28,6 +28,7 @@ mod copilot_roots;
 mod devin_roots;
 mod hermes_roots;
 mod omp_roots;
+mod openclaw_roots;
 pub mod types;
 
 // Re-export core types at crate root for convenience.
@@ -1310,8 +1311,12 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
             }
         }
         "openclaw" => {
-            maybe_push(&mut out, &[".openclaw"]);
-            maybe_push(&mut out, &[".openclaw", "agents"]);
+            if let Some(state_dir) = openclaw_roots::state_dir() {
+                if state_dir.is_dir() {
+                    out.push(state_dir.clone());
+                }
+                out.push(state_dir.join("agents"));
+            }
         }
         "openhands" => {
             maybe_push(&mut out, &[".openhands", "conversations"]);

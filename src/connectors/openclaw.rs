@@ -85,12 +85,8 @@ impl OpenClawConnector {
         Self
     }
 
-    fn openclaw_home() -> Option<PathBuf> {
-        dirs::home_dir().map(|home| home.join(".openclaw"))
-    }
-
     fn agents_root() -> Option<PathBuf> {
-        Self::openclaw_home().map(|home| home.join("agents"))
+        crate::openclaw_roots::state_dir().map(|home| home.join("agents"))
     }
 
     fn find_agent_session_dirs() -> Vec<PathBuf> {
@@ -251,7 +247,24 @@ impl OpenClawConnector {
 
     fn looks_like_openclaw_storage(path: &Path) -> bool {
         let path_str = path.to_string_lossy().to_lowercase();
-        path_str.contains("openclaw") && path_str.contains("sessions")
+        (path_str.contains("openclaw") && path_str.contains("sessions"))
+            || (path.file_name().is_some_and(|name| name == "sessions")
+                && path
+                    .parent()
+                    .and_then(Path::parent)
+                    .is_some_and(|parent| Self::agents_root().as_deref() == Some(parent)))
+    }
+
+    fn agents_from_scan_path(path: &Path) -> PathBuf {
+        if path.file_name().is_some_and(|name| name == ".openclaw")
+            || crate::openclaw_roots::state_dir().as_deref() == Some(path)
+        {
+            path.join("agents")
+        } else if path.file_name().is_some_and(|name| name == "agents") {
+            path.to_owned()
+        } else {
+            path.join(".openclaw/agents")
+        }
     }
 
     fn session_root_from_candidate(path: &Path) -> Option<PathBuf> {
@@ -291,18 +304,7 @@ impl OpenClawConnector {
             );
         }
 
-        let embedded_agents = path.join(".openclaw").join("agents");
-        if embedded_agents.exists() {
-            roots.extend(Self::find_agent_session_dirs_at(&embedded_agents));
-        }
-
-        if path.file_name().and_then(|n| n.to_str()) == Some(".openclaw") {
-            roots.extend(Self::find_agent_session_dirs_at(&path.join("agents")));
-        }
-
-        if path.file_name().and_then(|n| n.to_str()) == Some("agents") {
-            roots.extend(Self::find_agent_session_dirs_at(path));
-        }
+        roots.extend(Self::find_agent_session_dirs_at(&Self::agents_from_scan_path(path)));
 
         roots.sort();
         roots.dedup();
@@ -556,16 +558,7 @@ impl OpenClawConnector {
             }
         }
 
-        let embedded_agents = path.join(".openclaw").join("agents");
-        if embedded_agents.exists() {
-            roots.extend(Self::find_agent_db_paths_at(&embedded_agents));
-        }
-        if path.file_name().and_then(|n| n.to_str()) == Some(".openclaw") {
-            roots.extend(Self::find_agent_db_paths_at(&path.join("agents")));
-        }
-        if path.file_name().and_then(|n| n.to_str()) == Some("agents") {
-            roots.extend(Self::find_agent_db_paths_at(path));
-        }
+        roots.extend(Self::find_agent_db_paths_at(&Self::agents_from_scan_path(path)));
 
         roots.sort();
         roots.dedup();
@@ -1378,7 +1371,7 @@ impl Connector for OpenClawConnector {
         // franken probe, which only checks for directory existence and doesn't
         // walk the agents/<name>/sessions/ layout.
         match Self::agents_root() {
-            Some(agents_root) if agents_root.exists() => {
+            Some(agents_root) if agents_root.is_dir() => {
                 Self::detect_from_agents_root(&agents_root)
             }
             _ => DetectionResult::not_found(),
@@ -2005,16 +1998,6 @@ mod tests {
         assert_eq!(convs[0].messages[0].content, "Before");
         assert_eq!(convs[0].messages[1].content, "After");
         assert_eq!(convs[0].messages[1].idx, 1);
-    }
-
-    #[test]
-    fn agents_root_path_construction() {
-        if let Some(home) = dirs::home_dir() {
-            assert_eq!(
-                OpenClawConnector::agents_root().unwrap(),
-                home.join(".openclaw").join("agents")
-            );
-        }
     }
 
     #[test]
