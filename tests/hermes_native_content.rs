@@ -207,3 +207,76 @@ fn tagged_content_keeps_literal_json_and_escaped_sentinels_with_legacy_schema() 
         Some(Path::new("/legacy"))
     );
 }
+
+/// NousResearch/hermes-agent@678ac6ee32, conversation/_store/search.py:
+/// default search includes compaction archives and suppresses rewinds and hidden rows.
+#[test]
+fn native_visibility_excludes_rewound_turns_and_hidden_scaffolding() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state.db");
+    let writer = database(&path, true);
+    writer
+        .execute_batch(
+            "ALTER TABLE messages ADD COLUMN active INTEGER NOT NULL DEFAULT 1;
+         ALTER TABLE messages ADD COLUMN compacted INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE messages ADD COLUMN display_kind TEXT;
+         INSERT INTO sessions (id, source) VALUES ('removed', 'cli');
+         INSERT INTO messages (session_id, role, content, active, compacted, display_kind) VALUES
+            ('session','user','rewound prompt',0,0,NULL),
+            ('session','user','hidden context',1,0,'hidden'),
+            ('session','user','original visible prompt',0,1,NULL),
+            ('session','assistant','current reply',1,0,'text'),
+            ('session','assistant','hidden archive',0,1,'hidden'),
+            ('removed','user','abandoned session',0,0,NULL);",
+        )
+        .unwrap();
+    let calls = json!([{"name":"terminal","arguments":{"workdir":"/discarded"}}]);
+    append(
+        &writer,
+        "assistant",
+        "",
+        Some(&calls.to_string()),
+        1_700_000_000.0,
+    );
+    writer
+        .execute("UPDATE messages SET active=0 WHERE tool_calls IS NOT NULL")
+        .unwrap();
+    drop(writer);
+
+    let conversations = HermesConnector::new().scan(&context(&path)).unwrap();
+    assert_eq!(conversations.len(), 1);
+    let conversation = &conversations[0];
+    assert_eq!(
+        conversation.title.as_deref(),
+        Some("original visible prompt")
+    );
+    assert!(conversation.workspace.is_none());
+    assert_eq!(
+        conversation
+            .messages
+            .iter()
+            .map(|m| (m.idx, m.content.as_str()))
+            .collect::<Vec<_>>(),
+        [(0, "original visible prompt"), (1, "current reply")]
+    );
+}
+
+#[test]
+fn active_only_schema_skips_undone_turns_without_requiring_compaction_columns() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state.db");
+    let writer = database(&path, false);
+    writer
+        .execute_batch(
+            "ALTER TABLE messages ADD COLUMN active INTEGER NOT NULL DEFAULT 1;
+         INSERT INTO messages (session_id, role, content, active) VALUES
+            ('session', 'user', 'retained', 1), ('session', 'user', 'undone', 0);",
+        )
+        .unwrap();
+    drop(writer);
+    let conversations = HermesConnector::new().scan(&context(&path)).unwrap();
+    assert_eq!(conversations.len(), 1);
+    let messages = &conversations[0].messages;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].content, "retained");
+}

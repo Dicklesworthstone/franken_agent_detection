@@ -212,12 +212,27 @@ impl HermesConnector {
                 }
             }
             if table == "messages" {
-                message_schema.has_id = columns
-                    .iter()
-                    .any(|column| column.eq_ignore_ascii_case("id"));
-                message_schema.has_reasoning_content = columns
-                    .iter()
-                    .any(|column| column.eq_ignore_ascii_case("reasoning_content"));
+                let has = |name: &str| {
+                    columns
+                        .iter()
+                        .any(|column| column.eq_ignore_ascii_case(name))
+                };
+                message_schema.has_id = has("id");
+                message_schema.has_reasoning_content = has("reasoning_content");
+                // Match Hermes search's default visibility. A compacted row is
+                // still searchable, while an undone turn has both flags clear.
+                if has("active") {
+                    message_schema.visibility.push_str(if has("compacted") {
+                        " AND (active = 1 OR compacted = 1)"
+                    } else {
+                        " AND active = 1"
+                    });
+                }
+                if has("display_kind") {
+                    message_schema
+                        .visibility
+                        .push_str(" AND COALESCE(display_kind, '') <> 'hidden'");
+                }
             }
         }
         Ok(Some(message_schema))
@@ -407,7 +422,8 @@ impl HermesConnector {
         let order = if schema.has_id { "id" } else { "timestamp" };
         let query = format!(
             "SELECT role, content, tool_calls, tool_name, tool_call_id, reasoning, timestamp, {reasoning_content} \
-             FROM messages WHERE session_id = ? ORDER BY {order} ASC"
+             FROM messages WHERE session_id = ?{visibility} ORDER BY {order} ASC",
+            visibility = schema.visibility
         );
         let rows: Vec<HermesMessage> =
             conn.query_map_collect(&query, params![session_id], |row| {
@@ -629,6 +645,7 @@ struct HermesSession {
 struct MessageSchema {
     has_id: bool,
     has_reasoning_content: bool,
+    visibility: String,
 }
 
 struct HermesMessage {
