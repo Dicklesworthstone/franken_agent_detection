@@ -899,7 +899,7 @@ cannot be covered by an earlier database-only receipt.
 | Feature | Enables |
 |---|---|
 | `connectors` | Connector framework and every connector that needs no extra dependencies |
-| `chatgpt` | ChatGPT desktop (including encrypted v2/v3 conversations) and explicit JSON exports |
+| `chatgpt` | AES-256-GCM decryption for ChatGPT desktop v2/v3. Plaintext desktop history and explicit JSON exports work with `connectors`. |
 | `antigravity-sqlite` | Optional Antigravity summary titles, workspaces, and parent identities |
 | `cursor` | Cursor Composer/legacy SQLite history; native Agent JSONL is available with `connectors` |
 | `opencode`, `goose`, `hermes`, `crush`, `devin`, `shelley` | SQLite-backed stores for those agents |

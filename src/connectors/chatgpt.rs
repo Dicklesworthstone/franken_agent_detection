@@ -3,6 +3,9 @@
 //! ChatGPT stores conversations in:
 //! - macOS: ~/Library/Application Support/com.openai.chat/
 //!
+//! Plaintext desktop history and exports are available with `connectors`.
+//! The `chatgpt` feature enables key discovery and AES-256-GCM decryption.
+//!
 //! Exact `conversations.json` and numbered shard roots import plaintext export arrays.
 //! Export directories and unrelated JSON files are not automatically discovered.
 //!
@@ -51,6 +54,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "chatgpt")]
 use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit},
@@ -77,8 +81,10 @@ use crate::types::{
 };
 
 /// Nonce size for AES-GCM (12 bytes)
+#[cfg(feature = "chatgpt")]
 const NONCE_SIZE: usize = 12;
 /// Authentication tag size for AES-GCM (16 bytes)
+#[cfg(feature = "chatgpt")]
 const TAG_SIZE: usize = 16;
 /// AES-256 key size (32 bytes)
 const KEY_SIZE: usize = 32;
@@ -124,12 +130,16 @@ impl Default for ChatGptConnector {
 
 impl ChatGptConnector {
     pub fn new() -> Self {
+        #[cfg(feature = "chatgpt")]
         let encryption_key = Self::load_encryption_key();
+        #[cfg(feature = "chatgpt")]
         if encryption_key.is_some() {
             tracing::info!(
                 "chatgpt encryption key loaded, encrypted conversations will be decrypted"
             );
         }
+        #[cfg(not(feature = "chatgpt"))]
+        let encryption_key = None;
         Self { encryption_key }
     }
 
@@ -140,6 +150,7 @@ impl ChatGptConnector {
     /// that already hold key material pass it directly instead of mutating
     /// process-global environment, which is unsound under parallel test
     /// scheduling and leaks state on panic.
+    #[cfg(feature = "chatgpt")]
     #[must_use]
     pub fn with_encryption_key(key: [u8; KEY_SIZE]) -> Self {
         Self {
@@ -148,6 +159,7 @@ impl ChatGptConnector {
     }
 
     /// Load encryption key from environment variable or key file
+    #[cfg(feature = "chatgpt")]
     fn load_encryption_key() -> Option<[u8; KEY_SIZE]> {
         // Try environment variable first (base64-encoded)
         if let Ok(key_b64) = dotenvy::var("CHATGPT_ENCRYPTION_KEY") {
@@ -228,7 +240,7 @@ impl ChatGptConnector {
     /// meaningful in the same way; the caller will then proceed to
     /// fs::read on those platforms (cass desktop encryption is
     /// macOS-only anyway, so this is mostly defensive).
-    #[cfg(unix)]
+    #[cfg(all(feature = "chatgpt", unix))]
     fn chatgpt_key_file_mode_is_safe(path: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
         let symlink_meta = match fs::symlink_metadata(path) {
@@ -264,7 +276,7 @@ impl ChatGptConnector {
         true
     }
 
-    #[cfg(not(unix))]
+    #[cfg(all(feature = "chatgpt", not(unix)))]
     fn chatgpt_key_file_mode_is_safe(_path: &Path) -> bool {
         // Windows: mode bits don't carry the same meaning. Fall through
         // to the read; ChatGPT desktop encryption is macOS-only
@@ -530,6 +542,7 @@ impl ChatGptConnector {
     }
 
     /// Decrypt an encrypted conversation file
+    #[cfg(feature = "chatgpt")]
     fn decrypt_file(&self, data: &[u8]) -> Result<Vec<u8>> {
         let key = self.encryption_key.ok_or_else(|| {
             anyhow::anyhow!(
@@ -575,21 +588,20 @@ impl ChatGptConnector {
             return Ok(None);
         };
 
-        // Decrypt if necessary
-        let content = if is_encrypted {
-            let decrypted = self.decrypt_file(&content_bytes)?;
-            String::from_utf8(decrypted).with_context(|| {
-                format!(
-                    "decrypted content is not valid UTF-8 from {}",
-                    path.display()
-                )
-            })?
+        let bytes = if is_encrypted {
+            #[cfg(feature = "chatgpt")]
+            {
+                self.decrypt_file(&content_bytes)?
+            }
+            #[cfg(not(feature = "chatgpt"))]
+            anyhow::bail!("ChatGPT encrypted history requires the chatgpt feature");
         } else {
-            String::from_utf8(content_bytes)
-                .with_context(|| format!("content is not valid UTF-8 from {}", path.display()))?
+            content_bytes
         };
+        let content = std::str::from_utf8(&bytes)
+            .with_context(|| format!("content is not valid UTF-8 from {}", path.display()))?;
 
-        let val: Value = serde_json::from_str(&content)
+        let val: Value = serde_json::from_str(content)
             .with_context(|| format!("parse JSON from {}", path.display()))?;
 
         Ok(Self::project_conversation(&val, path, is_encrypted))
@@ -1296,6 +1308,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[cfg(feature = "chatgpt")]
     fn connector_with_key_stores_key() {
         let key_bytes = [42u8; KEY_SIZE];
         let connector = ChatGptConnector {
@@ -1309,7 +1322,7 @@ mod tests {
     /// permission discipline. Mode 0644 / 0664 / any group-or-other
     /// permission MUST be refused; 0600 (and stricter) MUST pass.
     #[test]
-    #[cfg(unix)]
+    #[cfg(all(feature = "chatgpt", unix))]
     fn chatgpt_key_file_mode_is_safe_refuses_permissive_modes() {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new().unwrap();
@@ -1352,7 +1365,7 @@ mod tests {
     /// AND a TOCTOU surface (the symlink target can change between
     /// stat and read).
     #[test]
-    #[cfg(unix)]
+    #[cfg(all(feature = "chatgpt", unix))]
     fn chatgpt_key_file_mode_is_safe_refuses_symlinks() {
         let dir = TempDir::new().unwrap();
         let real_key = dir.path().join("real_key.bin");
@@ -1487,6 +1500,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[cfg(feature = "chatgpt")]
     fn decrypt_file_fails_without_key() {
         let connector = ChatGptConnector {
             encryption_key: None,
@@ -1504,6 +1518,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chatgpt")]
     fn decrypt_file_fails_for_too_short_data() {
         let connector = ChatGptConnector {
             encryption_key: Some([0u8; KEY_SIZE]),
@@ -1517,6 +1532,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chatgpt")]
     fn decrypt_file_fails_with_wrong_key() {
         let connector = ChatGptConnector {
             encryption_key: Some([0u8; KEY_SIZE]),

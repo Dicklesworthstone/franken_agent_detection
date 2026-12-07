@@ -301,7 +301,6 @@ mod conformance {
             ];
             assert_eq!(core_connectors.len(), 25);
 
-            #[cfg(feature = "chatgpt")]
             let _ = crate::ChatGptConnector::new();
             #[cfg(feature = "codebuff")]
             let _ = crate::CodebuffConnector::new();

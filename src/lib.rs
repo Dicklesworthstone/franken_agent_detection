@@ -49,7 +49,7 @@ pub use types::{
 // Re-export connector infrastructure at crate root.
 #[cfg(feature = "alma")]
 pub use connectors::alma::{AlmaConnector, is_alma_container};
-#[cfg(feature = "chatgpt")]
+#[cfg(feature = "connectors")]
 pub use connectors::chatgpt::ChatGptConnector;
 #[cfg(feature = "codebuff")]
 pub use connectors::codebuff::CodebuffConnector;
@@ -2849,7 +2849,6 @@ mod tests {
             let detection_only: HashSet<&str> = HashSet::from(["windsurf"]);
             let feature_gated: HashMap<&str, bool> = HashMap::from([
                 ("alma", cfg!(feature = "alma")),
-                ("chatgpt", cfg!(feature = "chatgpt")),
                 ("codebuff", cfg!(feature = "codebuff")),
                 ("crush", cfg!(feature = "crush")),
                 ("dsh", cfg!(feature = "dsh")),

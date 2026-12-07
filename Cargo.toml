@@ -41,10 +41,11 @@ dotenvy = { version = "0.15", optional = true }
 bloomfilter = { version = "3", optional = true }
 once_cell = { version = "1", optional = true }
 urlencoding = { version = "2", optional = true }
+# Stable source-qualified IDs for plaintext ChatGPT exports.
+base64 = { version = "0.23", optional = true }
 
 # --- Optional: ChatGPT encrypted conversations ---
 aes-gcm = { version = "0.11", optional = true }
-base64 = { version = "0.23", optional = true }
 blake3 = { version = "1", optional = true }
 url = { version = "2", optional = true }
 
@@ -71,9 +72,10 @@ connectors = [
     "dep:dotenvy",
     "dep:bloomfilter",
     "dep:once_cell",
+    "dep:base64",
 ]
 # ChatGPT: AES-256-GCM decryption for v2/v3 encrypted conversations
-chatgpt = ["connectors", "dep:aes-gcm", "dep:base64"]
+chatgpt = ["connectors", "dep:aes-gcm"]
 # Antigravity: optional titles/workspaces/parents from conversation_summaries.db.
 # JSONL transcripts and annotation titles remain available with `connectors`.
 antigravity-sqlite = ["connectors", "dep:frankensqlite", "dep:asupersync"]

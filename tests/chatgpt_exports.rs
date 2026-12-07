@@ -1,5 +1,5 @@
 //! Explicit `ChatGPT` exports share native normalization and truthful source receipts.
-#![cfg(feature = "chatgpt")]
+#![cfg(feature = "connectors")]
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
+#[cfg(feature = "chatgpt")]
 use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit},
@@ -19,13 +20,21 @@ use franken_agent_detection::{
 };
 use serde_json::{Value, json};
 
+#[cfg(feature = "chatgpt")]
 const KEY: [u8; 32] = [0x42; 32];
 const OLD: u64 = 1_700_000_000_000;
 const SINCE: i64 = 1_700_000_005_000;
 const NEW: u64 = 1_700_000_010_000;
 
 fn connector() -> ChatGptConnector {
-    ChatGptConnector::with_encryption_key(KEY)
+    #[cfg(feature = "chatgpt")]
+    {
+        ChatGptConnector::with_encryption_key(KEY)
+    }
+    #[cfg(not(feature = "chatgpt"))]
+    {
+        ChatGptConnector::new()
+    }
 }
 
 fn simple(id: Option<&str>, text: &str) -> Value {
@@ -547,6 +556,7 @@ fn oversized_and_vanished_exports_fail_without_delivery_or_completion() {
 }
 
 #[test]
+#[cfg(feature = "chatgpt")]
 fn native_conversations_named_like_an_export_keep_their_storage_version() {
     let temp = tempfile::tempdir().unwrap();
     for (name, encrypted) in [
@@ -806,4 +816,60 @@ fn saved_reasoning_summaries_retain_message_and_branch_identity() {
             }
         }
     }
+}
+
+#[cfg(not(feature = "chatgpt"))]
+#[test]
+fn plaintext_factory_skips_encrypted_stores_even_with_a_configured_key() {
+    const CHILD: &str = "FAD_CHATGPT_PLAINTEXT_FACTORY_ROOT";
+    if let Some(store) = std::env::var_os(CHILD).map(PathBuf::from) {
+        let factories = franken_agent_detection::get_connector_factories();
+        let mut matches = factories.iter().filter(|(slug, _)| *slug == "chatgpt");
+        let connector = matches.next().expect("base ChatGPT connector").1();
+        assert!(matches.next().is_none());
+        for root in [
+            store.clone(),
+            store.join("conversations-v3-locked/session.data"),
+        ] {
+            let ctx = context(&root);
+            let sources = connector.discover_source_files(&ctx).unwrap();
+            let conversations = connector.scan(&ctx).unwrap();
+            if root == store {
+                assert_eq!(sources.len(), 1);
+                assert_eq!(
+                    sources[0].source_path,
+                    store.join("conversations-plain/session.json")
+                );
+                assert_eq!(conversations.len(), 1);
+                assert_eq!(conversations[0].external_id.as_deref(), Some("plain"));
+            } else {
+                assert!(sources.is_empty());
+                assert!(conversations.is_empty());
+            }
+        }
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    for (directory, filename, id) in [
+        ("conversations-plain", "session.json", "plain"),
+        ("conversations-v3-locked", "session.data", "encrypted"),
+    ] {
+        let store = tmp.path().join(directory);
+        fs::create_dir(&store).unwrap();
+        fs::write(store.join(filename), simple(Some(id), "Prompt").to_string()).unwrap();
+    }
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "plaintext_factory_skips_encrypted_stores_even_with_a_configured_key",
+        ])
+        .env(CHILD, tmp.path())
+        .env(
+            "CHATGPT_ENCRYPTION_KEY",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        )
+        .status()
+        .unwrap();
+    assert!(status.success());
 }

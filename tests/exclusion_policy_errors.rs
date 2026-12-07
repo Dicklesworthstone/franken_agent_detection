@@ -11,7 +11,6 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[cfg(feature = "chatgpt")]
 use franken_agent_detection::connectors::chatgpt::ChatGptConnector;
 #[cfg(feature = "codebuff")]
 use franken_agent_detection::connectors::codebuff::CodebuffConnector;
@@ -62,7 +61,6 @@ const PROVIDERS: &[&str] = &[
     "openhands",
     "aider",
     "amp",
-    #[cfg(feature = "chatgpt")]
     "chatgpt",
     "copilot",
     "copilot_cli",
@@ -219,7 +217,6 @@ fn case(root: &Path, provider: &'static str) -> Case {
             ".local/share/amp",
             "thread-1.json".to_string(),
         ),
-        #[cfg(feature = "chatgpt")]
         "chatgpt" => (
             Box::new(ChatGptConnector::new()),
             "com.openai.chat",

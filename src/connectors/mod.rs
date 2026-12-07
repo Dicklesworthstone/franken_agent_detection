@@ -7,7 +7,6 @@ pub mod aider;
 pub mod alma;
 pub mod amp;
 pub mod antigravity;
-#[cfg(feature = "chatgpt")]
 pub mod chatgpt;
 pub mod claude_code;
 pub mod clawdbot;
@@ -285,7 +284,7 @@ pub fn franken_detection_for_connector(connector_slug: &str) -> Option<Detection
 /// Get all available connector factories.
 ///
 /// Returns a vec of (slug, constructor) pairs for every connector compiled into
-/// this build. Feature-gated connectors (such as chatgpt and opencode) are conditionally
+/// this build. Feature-gated connectors (such as opencode and goose) are conditionally
 /// included based on the enabled Cargo features.
 #[must_use]
 #[allow(clippy::type_complexity)]
@@ -354,7 +353,6 @@ pub fn get_connector_factories() -> Vec<(&'static str, fn() -> Box<dyn Connector
     v.push(("t3code", || Box::new(t3code::T3CodeConnector::new())));
     #[cfg(feature = "zcode")]
     v.push(("zcode", || Box::new(zcode::ZCodeConnector::new())));
-    #[cfg(feature = "chatgpt")]
     v.push(("chatgpt", || Box::new(chatgpt::ChatGptConnector::new())));
     #[cfg(feature = "goose")]
     v.push(("goose", || Box::new(goose::GooseConnector::new())));
