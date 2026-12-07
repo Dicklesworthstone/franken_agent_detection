@@ -640,25 +640,37 @@ fn parse_tool_call_arguments(payload: &Value) -> Option<Value> {
     }
 }
 
-/// Extract the textual output of a modern Codex `response_item` tool result.
-///
-/// `output` is almost always a plain string, but the Responses API can also
-/// nest it as `{"content":[{"text":...}]}`; handle both shapes and fall back to
-/// flattening so structured results still surface as searchable text.
-fn tool_output_text(payload: &Value) -> String {
-    let Some(output) = payload.get("output") else {
-        return String::new();
-    };
-    if let Some(text) = output.as_str() {
-        return text.to_string();
+/// Preserve ordinary text previews. A media-only Responses input or tool
+/// result still represents a real turn; retain its kind without copying the
+/// inline body into the message or its metadata.
+fn response_content(content: &Value) -> (String, bool) {
+    let text = flatten_content(content);
+    if !text.trim().is_empty() {
+        return (text, false);
     }
-    if let Some(content) = output.get("content") {
-        let flattened = flatten_content(content);
-        if !flattened.trim().is_empty() {
-            return flattened;
-        }
-    }
-    flatten_content(output)
+    let media = content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| {
+            let (kind, url) = match part.get("type")?.as_str()? {
+                "input_image" => ("[Image]", "image_url"),
+                "input_audio" => ("[Audio]", "audio_url"),
+                _ => return None,
+            };
+            [url, "file_id"]
+                .into_iter()
+                .any(|key| {
+                    part.get(key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| !value.is_empty())
+                })
+                .then_some(kind)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let media_only = !media.is_empty();
+    (media, media_only)
 }
 
 fn scan_codex_with_callback(
@@ -831,8 +843,11 @@ fn scan_codex_with_hooks(
 
                                 match payload_type {
                                     Some(
-                                        "web_search_call" | "local_shell_call" | "tool_search_call"
-                                        | "tool_search_output",
+                                        "web_search_call"
+                                        | "local_shell_call"
+                                        | "tool_search_call"
+                                        | "tool_search_output"
+                                        | "image_generation_call",
                                     ) => {
                                         if let Some(message) = response_items::parse(
                                             &val,
@@ -898,7 +913,10 @@ fn scan_codex_with_hooks(
                                     // first-class `tool` timeline entry; the
                                     // linking `call_id` is preserved in `extra`.
                                     Some("function_call_output" | "custom_tool_call_output") => {
-                                        let output_text = tool_output_text(payload);
+                                        let output = &payload["output"];
+                                        let (output_text, media_only) = response_content(
+                                            output.get("content").unwrap_or(output),
+                                        );
                                         if output_text.trim().is_empty() {
                                             continue;
                                         }
@@ -909,7 +927,7 @@ fn scan_codex_with_hooks(
                                             author: None,
                                             created_at: created,
                                             content: output_text,
-                                            extra: if compact_message_extra {
+                                            extra: if compact_message_extra || media_only {
                                                 CodexConnector::compact_message_extra(&val)
                                             } else {
                                                 val
@@ -933,10 +951,14 @@ fn scan_codex_with_hooks(
                                             usage_window.reset(messages.len());
                                         }
 
-                                        let content_str = payload
-                                            .get("content")
-                                            .map(flatten_content)
-                                            .unwrap_or_default();
+                                        let (content_str, media_only) =
+                                            if matches!(payload_type, None | Some("message"))
+                                                && payload.get("role").is_some_and(Value::is_string)
+                                            {
+                                                response_content(&payload["content"])
+                                            } else {
+                                                (flatten_content(&payload["content"]), false)
+                                            };
 
                                         if content_str.trim().is_empty() {
                                             continue;
@@ -969,7 +991,7 @@ fn scan_codex_with_hooks(
                                             author: None,
                                             created_at: created,
                                             content: content_str,
-                                            extra: if compact_message_extra {
+                                            extra: if compact_message_extra || media_only {
                                                 CodexConnector::compact_message_extra(&val)
                                             } else {
                                                 val

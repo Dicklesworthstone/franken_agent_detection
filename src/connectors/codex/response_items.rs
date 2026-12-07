@@ -166,6 +166,20 @@ pub(super) fn parse(
                 .cloned(),
             &web_detail(&payload["action"]),
         ),
+        Some("image_generation_call") => {
+            let prompt = label(payload, "revised_prompt");
+            // The result is encoded image data. Only retain native identity,
+            // status and the readable prompt, including for small rollouts.
+            invocation(
+                record,
+                created_at,
+                true,
+                "image_generation",
+                label(payload, "id"),
+                prompt.map(|text| json!({"revised_prompt": text})),
+                prompt.unwrap_or_default(),
+            )
+        }
         Some("local_shell_call") => {
             let action = &payload["action"];
             let detail = if label(action, "type") == Some("exec") {

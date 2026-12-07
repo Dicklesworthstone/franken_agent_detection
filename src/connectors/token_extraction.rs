@@ -754,6 +754,7 @@ pub(super) fn codex_raw_tool_call_count(extra: &Value) -> u32 {
                 "function_call"
                     | "custom_tool_call"
                     | "web_search_call"
+                    | "image_generation_call"
                     | "local_shell_call"
                     | "tool_search_call"
             )

@@ -392,3 +392,115 @@ fn public_raw_token_extraction_counts_native_calls_but_never_search_results() {
         assert_eq!(usage.tool_call_count, 0);
     }
 }
+
+#[test]
+fn raw_media_only_prompts_and_tool_returns_survive_without_copying_asset_bodies() {
+    let records = [
+        session(),
+        turn("turn-a"),
+        raw(
+            json!({"type":"message","role":"user","id":"prompt","content":[
+                {"type":"input_image","image_url":"data:image/png;base64,OPAQUE_IMAGE"},
+                {"type":"input_audio","file_id":"OPAQUE_FILE_ID"}
+            ]}),
+        ),
+        raw(
+            json!({"type":"function_call_output","call_id":"preview","output":[
+                {"type":"input_image","file_id":"OPAQUE_FILE_ID"},
+                {"type":"encrypted_content","encrypted_content":"OPAQUE_ENCRYPTED"}
+            ]}),
+        ),
+        raw(
+            json!({"type":"custom_tool_call_output","call_id":"tts","output":{"content":[
+                {"type":"input_audio","audio_url":"data:audio/wav;base64,OPAQUE_AUDIO"}
+            ]}}),
+        ),
+        raw(json!({"type":"message","role":"user","content":[
+            {"type":"input_text","text":"Compare these images"},
+            {"type":"input_image","file_id":"file-1"}
+        ]})),
+        raw(json!({"type":"message","role":"user","content":[
+            {"type":"input_audio","image_url":"malformed"},
+            {"type":"encrypted_content","encrypted_content":"opaque"}
+        ]})),
+    ];
+    for compact in [false, true] {
+        let conversation = scan(&records, compact);
+        let messages = &conversation.messages;
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].content, "[Image]\n[Audio]");
+        assert_eq!(messages[0].extra["cass"]["item_id"], "prompt");
+        assert_eq!(messages[1].role, "tool");
+        assert_eq!(messages[1].content, "[Image]");
+        assert_eq!(messages[1].extra["cass"]["call_id"], "preview");
+        assert_eq!(messages[2].content, "[Audio]");
+        assert_eq!(messages[2].extra["cass"]["call_id"], "tts");
+        assert_eq!(messages[3].content, "Compare these images");
+        for message in &messages[..3] {
+            assert!(message.invocations.is_empty());
+            assert!(!serde_json::to_string(message).unwrap().contains("OPAQUE"));
+        }
+    }
+}
+
+#[test]
+fn hosted_image_generation_replays_once_and_keeps_its_item_id_namespace() {
+    let image = raw(
+        json!({"type":"image_generation_call","id":"ig-one","status":"completed",
+        "revised_prompt":"Draw a tower","result":"OPAQUE_IMAGE_DATA"}),
+    );
+    let projected = completed(
+        "turn-a",
+        json!({"type":"ImageGeneration","id":"ig-one",
+        "status":"completed","revised_prompt":"Draw a tower","result":"OPAQUE_IMAGE_DATA",
+        "saved_path":"/history/tower.png"}),
+    );
+    assert_eq!(extract_codex_tokens(&image).tool_call_count, 1);
+    for compact in [false, true] {
+        for views in [
+            vec![image.clone()],
+            vec![image.clone(), projected.clone()],
+            vec![projected.clone(), image.clone()],
+        ] {
+            let mut records = vec![
+                session(),
+                turn("turn-a"),
+                raw(
+                    json!({"type":"function_call","call_id":"ig-one","name":"independent",
+                    "arguments":"{}"}),
+                ),
+            ];
+            records.extend(views);
+            records.push(raw(
+                json!({"type":"image_generation_call","id":null,"status":"in_progress",
+                "result":"","revised_prompt":null}),
+            ));
+            let conversation = scan(&records, compact);
+            assert_eq!(conversation.messages.len(), 3);
+            let generated = &conversation.messages[1];
+            assert_eq!(generated.invocations.len(), 1);
+            let invocation = &generated.invocations[0];
+            assert_eq!(invocation.name, "image_generation");
+            assert_eq!(invocation.call_id.as_deref(), Some("ig-one"));
+            assert_eq!(
+                invocation.arguments.as_ref().unwrap()["revised_prompt"],
+                "Draw a tower"
+            );
+            assert_eq!(
+                generated.extra["cass"]["response_item"]["status"],
+                "completed"
+            );
+            assert_eq!(generated.content, "[Tool: image_generation]\nDraw a tower");
+            assert!(
+                !serde_json::to_string(generated)
+                    .unwrap()
+                    .contains("OPAQUE_IMAGE_DATA")
+            );
+            assert_eq!(extract_codex_tokens(&generated.extra).tool_call_count, 1);
+            let idless = &conversation.messages[2];
+            assert_eq!(idless.content, "[Tool: image_generation]");
+            assert_eq!(idless.invocations[0].call_id, None);
+        }
+    }
+}
