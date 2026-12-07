@@ -278,7 +278,9 @@ fn extract_cline_sdk_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
 /// can include or exclude the separately reported cache count. The connector
 /// retains those source scalars under `cass.model_totals` for richer consumers.
 fn extract_copilot_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
-    if role == "tool" && extra.pointer("/cass/tool_result") == Some(&Value::Bool(true)) {
+    if (role == "tool" && extra.pointer("/cass/tool_result") == Some(&Value::Bool(true)))
+        || (role == "system" && extra.pointer("/cass/response_error") == Some(&Value::Bool(true)))
+    {
         return ExtractedTokenUsage {
             data_source: TokenDataSource::Suppressed,
             ..Default::default()

@@ -869,11 +869,52 @@ fn tool_result_text(part: &Value) -> Option<String> {
     (!texts.is_empty()).then(|| texts.join("\n"))
 }
 
+/// The legacy error key takes precedence on reload. VS Code clears redacted
+/// parts in `ChatResponseModel.complete` and hides filtered response parts in
+/// `chatListRenderer.renderChatResponseBasic`.
+fn response_error(request: &Value) -> Option<&Value> {
+    request
+        .get("responseErrorDetails")
+        .or_else(|| request.pointer("/result/errorDetails"))
+}
+
+fn visible_error_message<'a>(request: &Value, error: &'a Value) -> Option<&'a str> {
+    // Pending and NeedsInput states restore as Cancelled. In older stores
+    // the isCanceled flag applies when the serialized model state is absent.
+    let canceled = request
+        .pointer("/modelState/value")
+        .and_then(Value::as_i64)
+        .map_or_else(
+            || request["isCanceled"] == true,
+            |state| matches!(state, 0 | 2 | 4),
+        );
+    if canceled
+        || request
+            .pointer("/shouldBeRemovedOnSend/afterUndoStop")
+            .and_then(Value::as_str)
+            .is_some_and(|stop| !stop.is_empty())
+    {
+        return None;
+    }
+    error["message"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && *s != "Canceled")
+}
+
 fn response_messages(request: &Value, timestamp: Option<i64>) -> Vec<NormalizedMessage> {
     let assistant_row = || response_row(request, timestamp, "assistant", "copilot");
     let mut assistant = assistant_row();
     let mut messages = Vec::new();
-    for part in request["response"].as_array().into_iter().flatten() {
+    let error = response_error(request);
+    let hidden = error.is_some_and(|details| {
+        details["responseIsFiltered"] == true || details["responseIsRedacted"] == true
+    });
+    for part in request["response"]
+        .as_array()
+        .filter(|_| !hidden)
+        .into_iter()
+        .flatten()
+    {
         let text = match part.get("kind").and_then(Value::as_str) {
             None | Some("markdownContent") => part["value"].as_str(),
             Some("markdownVuln") => part.pointer("/content/value").and_then(Value::as_str),
@@ -942,6 +983,17 @@ fn response_messages(request: &Value, timestamp: Option<i64>) -> Vec<NormalizedM
         if !row.invocations.is_empty() {
             row.extra["cass"]["tool_call_count"] = Value::from(row.invocations.len());
         }
+    }
+    if let Some(error) = error
+        && let Some(content) = visible_error_message(request, error)
+    {
+        let mut diagnostic = response_row(request, timestamp, "system", "copilot");
+        diagnostic.content = content.to_owned();
+        diagnostic.extra["cass"]["response_error"] = Value::Bool(true);
+        if let Some(code) = error["code"].as_str().filter(|s| !s.is_empty()) {
+            diagnostic.extra["cass"]["error_code"] = Value::from(code);
+        }
+        messages.push(diagnostic);
     }
     messages
 }

@@ -676,3 +676,74 @@ fn output_projection_preserves_legacy_and_subagent_results_and_skips_hidden_payl
     }
     assert_eq!(api_output(&conversation), 0);
 }
+
+#[test]
+fn final_redaction_and_filtering_keep_the_visible_diagnostic_only() {
+    for flag in ["responseIsFiltered", "responseIsRedacted"] {
+        let mut row = request(Some("filtered"));
+        row["response"] = json!([
+            {"value": "unpublished response text"},
+            {"kind":"toolInvocationSerialized","toolId":"private-tool","toolCallId":"redacted-call","toolSpecificData":{"kind":"terminal","terminalCommandOutput":{"text":"unpublished output"}}},
+        ]);
+        row["completionTokens"] = json!(16);
+        let error = json!({flag: true, "message":"The response was withheld.", "code":"filtered",
+                           "confirmationButtons":[{"command":"not-rendered-here"}]});
+        let entries = [
+            json!({"kind":0,"v":session(vec![row])}),
+            json!({"kind":1,"k":["requests",0,"result"],"v":{"errorDetails":error}}),
+        ];
+        let log = entries
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let conversation = scan_bytes(log.as_bytes(), "jsonl");
+        let rows = &conversation.messages;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].role, "user");
+        assert_eq!(rows[1].role, "assistant");
+        assert!(rows[1].content.is_empty());
+        assert!(rows[1].invocations.is_empty());
+        assert_eq!(usage(&rows[1]).output_tokens, Some(16));
+        assert_eq!(rows[2].role, "system");
+        assert_eq!(rows[2].content, "The response was withheld.");
+        assert_eq!(rows[2].extra["cass"]["error_code"], "filtered");
+        assert_eq!(rows[2].extra["request_id"], "filtered");
+        assert_eq!(usage(&rows[2]).data_source, TokenDataSource::Suppressed);
+        let indexed = serde_json::to_string(&conversation).unwrap();
+        for hidden in [
+            "unpublished",
+            "private-tool",
+            "redacted-call",
+            "not-rendered-here",
+        ] {
+            assert!(!indexed.contains(hidden));
+        }
+    }
+}
+
+#[test]
+fn incomplete_replies_and_legacy_error_only_turns_retain_the_visible_explanation() {
+    let mut incomplete = request(Some("partial"));
+    incomplete["result"] =
+        json!({"errorDetails":{"responseIsIncomplete":true,"message":"Connection lost."}});
+    let mut failed = request(Some("legacy"));
+    failed["requestHiddenFromTranscript"] = json!(true);
+    failed["response"] = Value::Null;
+    failed["responseErrorDetails"] = json!({"message":"Quota exceeded.","code":"quota"});
+    failed["result"] = json!({"errorDetails":{"message":"Superseded error."}});
+    let mut canceled = request(Some("cancelled"));
+    canceled["modelState"] = json!({"value":2});
+    canceled["result"] = json!({"errorDetails":{"message":"Late error after cancellation."}});
+    let conversation = scan(vec![incomplete, failed, canceled]);
+    let diagnostics: Vec<_> = conversation
+        .messages
+        .iter()
+        .filter(|m| m.role == "system")
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(diagnostics, ["Connection lost.", "Quota exceeded."]);
+    assert_eq!(conversation.messages[1].content, "Answer text.");
+    assert_eq!(conversation.messages[2].extra["request_id"], "partial");
+    assert_eq!(conversation.messages[3].extra["request_id"], "legacy");
+}
