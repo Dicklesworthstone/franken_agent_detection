@@ -514,6 +514,13 @@ fn cline_storage_probe_roots_from_home(home: &std::path::Path) -> Vec<PathBuf> {
     roots
 }
 
+/// Aider passes its configured chat-history filename to Python's Path as-is.
+/// Keep a relative name tied to the caller's working directory.
+pub(crate) fn aider_env_history_file() -> Option<PathBuf> {
+    let raw = std::env::var_os("AIDER_CHAT_HISTORY_FILE").filter(|value| !value.is_empty())?;
+    std::path::absolute(raw).ok()
+}
+
 /// Continue's native global-home override, shared by detection and ingestion.
 /// `core/util/paths.ts` resolves relative paths against CWD and treats `~`
 /// literally. An empty value selects the ordinary home-directory default.
@@ -560,11 +567,11 @@ fn env_override_roots(slug: &str) -> Option<Vec<PathBuf>> {
             Some(vec![codebuff_env_config_dir()?.join("projects")])
         }
         "aider" => {
-            let root = read("CASS_AIDER_DATA_ROOT")?;
-            if root.is_empty() {
-                return None;
+            if let Some(root) = read_path("CASS_AIDER_DATA_ROOT") {
+                return Some(vec![root]);
             }
-            Some(vec![PathBuf::from(root)])
+            let file = aider_env_history_file()?;
+            Some(file.is_file().then_some(file).into_iter().collect())
         }
         "antigravity" => {
             let root = read("CASS_ANTIGRAVITY_DATA_ROOT")?;

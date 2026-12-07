@@ -253,8 +253,12 @@ Aider accepts an exact `.aider.chat.history.md` as its scan context, including
 an intentionally selected archived copy. A missing exact file yields no
 history. Directory contexts keep the existing Cass state-directory fallback,
 but names such as `cassie` and `cassette-player` remain scoped to that
-directory. `CASS_AIDER_DATA_ROOT` takes precedence over the context directory;
-explicit `ScanRoot`s take precedence over both.
+directory. Aider's native `AIDER_CHAT_HISTORY_FILE` selects a single file,
+including a custom filename or a relative path from the working directory.
+`CASS_AIDER_DATA_ROOT` takes precedence over the native setting, and explicit
+scan roots limit both to the selected scope. Overlapping roots share one
+history, with the most specific selection supplying its origin and workspace
+mapping.
 
 The `copilot` / `github-copilot` connector reads VS Code chat stores and
 extension exports. Copilot CLI histories belong to `copilot_cli`, including

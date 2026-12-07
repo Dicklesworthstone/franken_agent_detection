@@ -94,6 +94,7 @@ impl Fixture {
             .env(CHILD_ROOTS, serde_json::to_string(explicit_roots).unwrap())
             .env(CHILD_EXPECTED, serde_json::to_string(expected).unwrap())
             .env(CHILD_SINCE, serde_json::to_string(&since_ts).unwrap())
+            .env_remove("AIDER_CHAT_HISTORY_FILE")
             .env_remove("CASS_AIDER_DATA_ROOT");
         if let Some(override_root) = override_root {
             command.env("CASS_AIDER_DATA_ROOT", self.root.join(override_root));
@@ -378,4 +379,148 @@ fn native_announcements_attribute_only_subsequent_replies_in_the_same_run() {
     assert_eq!(replies[1].extra["model"], "claude-sonnet-4-5");
     assert!(replies[2].extra.get("model").is_none());
     assert!(conversation.metadata.get("model").is_none());
+}
+
+#[test]
+fn configured_chat_filename_is_exact_for_detection_and_all_scan_modes() {
+    const MODE: &str = "FAD_AIDER_FILENAME_MODE";
+    if let Ok(mode) = std::env::var(MODE) {
+        let cwd = std::env::current_dir().unwrap();
+        let selected = cwd.join("chosen/private log.md");
+        let connector = AiderConnector::new();
+        let default = ScanContext::local_default(cwd.join("cass-state"), None);
+        let detected = connector.detect();
+        if mode == "absent" || mode == "directory" {
+            assert!(!detected.detected);
+            assert!(
+                connector
+                    .discover_source_files(&default)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(connector.scan(&default).unwrap().is_empty());
+            return;
+        }
+        if mode == "cass-override" {
+            assert_eq!(detected.root_paths, [cwd.join("other")]);
+            assert_eq!(
+                connector.scan(&default).unwrap()[0].source_path,
+                cwd.join("other").join(HISTORY)
+            );
+            return;
+        }
+        assert_eq!(detected.root_paths, [selected.clone()]);
+        for ctx in [
+            default,
+            ScanContext::with_roots(cwd.clone(), vec![ScanRoot::local(selected.clone())], None),
+            ScanContext::with_roots(cwd.clone(), vec![ScanRoot::local(cwd.join("chosen"))], None),
+        ] {
+            let sources = connector.discover_source_files(&ctx).unwrap();
+            assert_eq!(sources.len(), 1);
+            assert_eq!(sources[0].source_path, selected);
+            let mut completed = Vec::new();
+            let mut delivered = Vec::new();
+            connector
+                .scan_with_source_boundaries(
+                    &ctx,
+                    &mut SourceScanHooks {
+                        should_scan_source: None,
+                        on_source_complete: Some(&mut |receipt| {
+                            assert_eq!(receipt.conversations_emitted, 1);
+                            completed.push(receipt.source.clone());
+                            Ok(())
+                        }),
+                    },
+                    &mut |conversation| {
+                        delivered.push(conversation.source_path);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(completed, sources);
+            assert_eq!(delivered, [selected.clone()]);
+        }
+        // A separate root can have the same custom filename on this or
+        // another host. The process-local environment does not select it.
+        for root in [
+            ScanRoot::local(cwd.join("unrelated")),
+            ScanRoot::remote(cwd.join("chosen"), Origin::remote("remote"), None),
+        ] {
+            let ctx = ScanContext::with_roots(cwd.clone(), vec![root], None);
+            assert!(connector.scan(&ctx).unwrap().is_empty());
+        }
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    for path in [
+        "chosen/private log.md",
+        "unrelated/private log.md",
+        "other/.aider.chat.history.md",
+        HISTORY,
+    ] {
+        let path = temp.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "#### User prompt\nAssistant reply\n").unwrap();
+    }
+    for (mode, path) in [
+        ("selected", "chosen/private log.md"),
+        ("absent", "missing/chat.md"),
+        ("directory", "other"),
+        ("cass-override", "chosen/private log.md"),
+    ] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "configured_chat_filename_is_exact_for_detection_and_all_scan_modes",
+                "--nocapture",
+            ])
+            .current_dir(temp.path())
+            .env(MODE, mode)
+            .env("AIDER_CHAT_HISTORY_FILE", path)
+            .env("HOME", temp.path())
+            .env_remove("CASS_AIDER_DATA_ROOT")
+            .env_remove("CASS_EXCLUDE_PATHS");
+        if mode == "cass-override" {
+            command.env("CASS_AIDER_DATA_ROOT", temp.path().join("other"));
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn exact_history_owns_alias_overlaps_and_workspace_rewrites() {
+    let temp = TempDir::new().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let file = project.join(HISTORY);
+    std::fs::write(&file, "#### Question\nAnswer\n").unwrap();
+    let alias = temp.path().join("broad-alias");
+    std::os::unix::fs::symlink(&project, &alias).unwrap();
+    let broad = ScanRoot::local(alias);
+    let exact = ScanRoot::remote(file.clone(), Origin::remote("project-host"), None)
+        .with_rewrite(project.to_str().unwrap(), "/mapped/project");
+    let connector = AiderConnector::new();
+    for roots in [
+        vec![broad.clone(), exact.clone()],
+        vec![exact.clone(), broad],
+    ] {
+        let ctx = ScanContext::with_roots(PathBuf::new(), roots, None);
+        let discovered = connector.discover_source_files(&ctx).unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].source_path, file);
+        assert_eq!(discovered[0].scan_root, file);
+        assert_eq!(discovered[0].origin, exact.origin);
+        let rows = connector.scan(&ctx).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].workspace.as_deref(),
+            Some(Path::new("/mapped/project"))
+        );
+    }
 }

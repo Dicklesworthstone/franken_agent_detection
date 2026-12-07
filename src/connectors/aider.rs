@@ -45,7 +45,8 @@ impl AiderConnector {
     }
 
     /// Find aider chat history files under the provided roots (limited depth to avoid wide scans).
-    fn find_chat_files(roots: &[&Path]) -> Vec<PathBuf> {
+    fn find_chat_files(roots: &[&Path], configured: Option<&Path>) -> Vec<PathBuf> {
+        let configured_identity = configured.and_then(|path| fs::canonicalize(path).ok());
         let mut files = Vec::new();
         for root in roots {
             if !root.exists() {
@@ -73,6 +74,13 @@ impl AiderConnector {
                     .file_name()
                     .to_str()
                     .is_some_and(|n| n == ".aider.chat.history.md")
+                    || configured.is_some_and(|path| {
+                        path.file_name() == Some(entry.file_name())
+                            && (entry.path() == path
+                                || configured_identity.as_ref().is_some_and(|identity| {
+                                    fs::canonicalize(entry.path()).as_ref().ok() == Some(identity)
+                                }))
+                    })
                 {
                     files.push(entry.path().to_path_buf());
                 }
@@ -298,7 +306,7 @@ impl AiderConnector {
         }))
     }
 
-    fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
+    fn source_roots(ctx: &ScanContext, configured: Option<&Path>) -> Vec<ScanRoot> {
         let mut roots: Vec<ScanRoot> = Vec::new();
 
         let mut add_root = |root: ScanRoot| {
@@ -332,6 +340,12 @@ impl AiderConnector {
                 && !override_root.trim().is_empty()
             {
                 add_root(ScanRoot::local(PathBuf::from(override_root.trim())));
+            } else if let Some(file) = configured {
+                // AIDER_CHAT_HISTORY_FILE names one file. A missing or invalid
+                // target does not authorize a walk of another project.
+                if file.is_file() {
+                    add_root(ScanRoot::local(file.to_path_buf()));
+                }
             } else if data_is_history_file || (!is_cass_db_dir && ctx.data_dir.is_dir()) {
                 // A named history file is an exact scope, including when it
                 // is missing. Expanding it to its parent can ingest unrelated
@@ -359,34 +373,51 @@ impl AiderConnector {
 
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
-        let roots: Vec<ScanRoot> = Self::source_roots(ctx)
-            .into_iter()
-            .filter(|root| !path_is_excluded(&root.path, &excluded_paths))
-            .collect();
-        let root_refs: Vec<&Path> = roots.iter().map(|root| root.path.as_path()).collect();
-        let files = Self::find_chat_files(&root_refs);
-
-        Ok(files
-            .into_iter()
-            .filter(|path| {
-                !path_is_excluded(path, &excluded_paths) && file_modified_since(path, ctx.since_ts)
-            })
-            .filter_map(|path| {
-                roots
-                    .iter()
-                    .find(|root| path.starts_with(&root.path))
-                    .map(|root| {
+        let configured = crate::aider_env_history_file();
+        let mut roots = Self::source_roots(ctx, configured.as_deref());
+        // A narrower watch (including an exact file) owns its origin and
+        // workspace mapping even when its directory alias is longer.
+        roots.sort_by_cached_key(|root| {
+            let resolved = fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
+            (
+                std::cmp::Reverse(resolved.components().count()),
+                root.path.clone(),
+            )
+        });
+        let mut seen = std::collections::HashSet::new();
+        let mut sources = Vec::new();
+        for root in roots {
+            if path_is_excluded(&root.path, &excluded_paths) {
+                continue;
+            }
+            let named_file = if root.origin.is_remote() {
+                None
+            } else {
+                configured.as_deref()
+            };
+            for path in Self::find_chat_files(&[&root.path], named_file) {
+                if path_is_excluded(&path, &excluded_paths)
+                    || !file_modified_since(&path, ctx.since_ts)
+                {
+                    continue;
+                }
+                let identity = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if seen.insert(identity) {
+                    sources.push(
                         DiscoveredSourceFile::new(
                             "aider",
-                            root,
+                            &root,
                             path,
                             DiscoveredSourceRole::PrimarySessionLog,
                             true,
                         )
-                        .with_fs_metadata()
-                    })
-            })
-            .collect())
+                        .with_fs_metadata(),
+                    );
+                }
+            }
+        }
+        sources.sort_by(|a, b| a.source_path.cmp(&b.source_path));
+        Ok(sources)
     }
 }
 
@@ -638,7 +669,7 @@ mod tests {
         let history_file = dir.path().join(".aider.chat.history.md");
         fs::write(&history_file, "# Chat\n> Hello").unwrap();
 
-        let files = AiderConnector::find_chat_files(&[dir.path()]);
+        let files = AiderConnector::find_chat_files(&[dir.path()], None);
         assert_eq!(files.len(), 1);
         assert!(
             files[0]
@@ -655,7 +686,7 @@ mod tests {
         fs::create_dir_all(&nested).unwrap();
         fs::write(nested.join(".aider.chat.history.md"), "# Chat").unwrap();
 
-        let files = AiderConnector::find_chat_files(&[dir.path()]);
+        let files = AiderConnector::find_chat_files(&[dir.path()], None);
         assert_eq!(files.len(), 1);
     }
 
@@ -666,7 +697,7 @@ mod tests {
         fs::write(dir.path().join("chat.md"), "# Chat").unwrap();
         fs::write(dir.path().join("README.md"), "# README").unwrap();
 
-        let files = AiderConnector::find_chat_files(&[dir.path()]);
+        let files = AiderConnector::find_chat_files(&[dir.path()], None);
         assert_eq!(files.len(), 0);
     }
 
@@ -685,7 +716,7 @@ mod tests {
         fs::create_dir_all(&deep).unwrap();
         fs::write(deep.join(".aider.chat.history.md"), "# Deep").unwrap();
 
-        let files = AiderConnector::find_chat_files(&[dir.path()]);
+        let files = AiderConnector::find_chat_files(&[dir.path()], None);
         // Should not find file beyond max_depth=5
         assert_eq!(files.len(), 0);
     }
@@ -693,7 +724,7 @@ mod tests {
     #[test]
     fn find_chat_files_returns_empty_for_nonexistent_root() {
         let nonexistent = PathBuf::from("/nonexistent/path/to/aider");
-        let files = AiderConnector::find_chat_files(&[&nonexistent]);
+        let files = AiderConnector::find_chat_files(&[&nonexistent], None);
         assert_eq!(files.len(), 0);
     }
 
@@ -705,7 +736,7 @@ mod tests {
         fs::write(dir1.path().join(".aider.chat.history.md"), "# Chat 1").unwrap();
         fs::write(dir2.path().join(".aider.chat.history.md"), "# Chat 2").unwrap();
 
-        let files = AiderConnector::find_chat_files(&[dir1.path(), dir2.path()]);
+        let files = AiderConnector::find_chat_files(&[dir1.path(), dir2.path()], None);
         assert_eq!(files.len(), 2);
     }
 
@@ -718,7 +749,7 @@ mod tests {
         fs::write(project.join("z").join(".aider.chat.history.md"), "# z").unwrap();
         fs::write(project.join("a").join(".aider.chat.history.md"), "# a").unwrap();
 
-        let files = AiderConnector::find_chat_files(&[dir.path()]);
+        let files = AiderConnector::find_chat_files(&[dir.path()], None);
         assert_eq!(files.len(), 2);
 
         let parents: Vec<_> = files
