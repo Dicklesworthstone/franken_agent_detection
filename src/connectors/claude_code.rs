@@ -600,6 +600,80 @@ fn flatten_claude_content(value: &Value) -> String {
     content
 }
 
+/// Count actual Anthropic image inputs without copying a data URL or base64 body.
+fn image_count(parts: &[Value]) -> usize {
+    parts
+        .iter()
+        .filter(|part| {
+            if part.get("type").and_then(Value::as_str) != Some("image") {
+                return false;
+            }
+            let Some(source) = part.get("source") else {
+                return false;
+            };
+            let key = match source.get("type").and_then(Value::as_str) {
+                Some("base64") => "data",
+                Some("url") => "url",
+                Some("file") => "file_id",
+                _ => return false,
+            };
+            source
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        })
+        .count()
+}
+
+fn image_label(count: usize) -> String {
+    if count == 1 {
+        "[Image]".to_owned()
+    } else {
+        format!("[{count} images]")
+    }
+}
+
+/// Native image prompts and screenshot results are user-role envelopes.
+/// Keep the image on its owning message. The envelope can contain a second
+/// full copy under toolUseResult, so never copy it into media-turn extras.
+fn project_message(raw: &Value, role: &str, content: Option<&Value>) -> (String, Option<Value>) {
+    let mut text = content.map(flatten_claude_content).unwrap_or_default();
+    let Some(parts) = content.and_then(Value::as_array).filter(|_| role == "user") else {
+        return (text, None);
+    };
+    let direct = image_count(parts);
+    let contains_result_image = parts.iter().any(|block| {
+        block.get("type").and_then(Value::as_str) == Some("tool_result")
+            && block
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|p| image_count(p) > 0)
+    });
+    if direct == 0 && !contains_result_image {
+        return (text, None);
+    }
+    if direct > 0 && text.trim().is_empty() {
+        text = image_label(direct);
+    }
+    let mut extra = Map::new();
+    if direct > 0 {
+        extra.insert("image_count".into(), Value::from(direct));
+    }
+    for key in ["uuid", "parentUuid", "requestId"] {
+        if let Some(id) = raw.get(key).and_then(Value::as_str) {
+            extra.insert(key.to_owned(), Value::from(id));
+        }
+    }
+    if let Some(id) = raw
+        .pointer("/message/id")
+        .or_else(|| raw.get("id"))
+        .and_then(Value::as_str)
+    {
+        extra.insert("cass".into(), serde_json::json!({"message_id": id}));
+    }
+    (text, Some(Value::Object(extra)))
+}
+
 /// Tool results ride inside user content arrays in both JSONL envelopes and
 /// JSON snapshots. Emit their readable output as separate tool messages; no
 /// assistant usage or invocation is copied onto a result.
@@ -615,19 +689,29 @@ fn push_tool_results(
         if block.get("type").and_then(Value::as_str) != Some("tool_result") {
             continue;
         }
-        let result_text = match block.get("content") {
-            Some(Value::String(text)) => text.clone(),
-            Some(Value::Array(parts)) => parts
-                .iter()
-                .filter(|part| {
-                    matches!(
-                        part.get("type").and_then(Value::as_str),
-                        None | Some("text")
-                    )
-                })
-                .filter_map(extract_content_part)
-                .collect::<Vec<_>>()
-                .join("\n"),
+        let (result_text, images) = match block.get("content") {
+            Some(Value::String(text)) => (text.clone(), 0),
+            Some(Value::Array(parts)) => {
+                let images = image_count(parts);
+                let text = parts
+                    .iter()
+                    .filter_map(|part| match part.get("type").and_then(Value::as_str) {
+                        None | Some("text") => extract_content_part(part),
+                        Some("tool_reference") => part
+                            .get("tool_name")
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.trim().is_empty())
+                            .map(|name| format!("[Tool reference: {name}]")),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if text.trim().is_empty() && images > 0 {
+                    (image_label(images), images)
+                } else {
+                    (text, images)
+                }
+            }
             _ => continue,
         };
         if result_text.trim().is_empty() {
@@ -638,6 +722,9 @@ fn push_tool_results(
             "source".to_string(),
             Value::String("tool_result".to_string()),
         );
+        if images > 0 {
+            extra.insert("image_count".into(), Value::from(images));
+        }
         if let Some(id) = block.get("tool_use_id").and_then(Value::as_str) {
             extra.insert("tool_use_id".to_string(), Value::String(id.to_string()));
         }
@@ -939,7 +1026,7 @@ fn scan_claude_with_readers<R: BufRead>(
                         .get("message")
                         .and_then(|m| m.get("content"))
                         .or_else(|| val.get("content"));
-                    let content_str = content_val.map(flatten_claude_content).unwrap_or_default();
+                    let (content_str, image_extra) = project_message(&val, role, content_val);
 
                     push_tool_results(content_val, created, &mut messages);
 
@@ -962,7 +1049,9 @@ fn scan_claude_with_readers<R: BufRead>(
                         author,
                         created_at: created,
                         content: content_str,
-                        extra: if compact_message_extra {
+                        extra: if let Some(extra) = image_extra {
+                            extra
+                        } else if compact_message_extra {
                             ClaudeCodeConnector::compact_message_extra(&val)
                         } else {
                             val
@@ -1057,8 +1146,7 @@ fn scan_claude_with_readers<R: BufRead>(
                             .or_else(|| item.get("content"))
                             .or_else(|| item.get("text"));
                         push_tool_results(content_val, created, &mut messages);
-                        let content_str =
-                            content_val.map(flatten_claude_content).unwrap_or_default();
+                        let (content_str, image_extra) = project_message(item, role, content_val);
 
                         if content_str.trim().is_empty() {
                             continue;
@@ -1078,7 +1166,9 @@ fn scan_claude_with_readers<R: BufRead>(
                                 .map(String::from),
                             created_at: created,
                             content: content_str,
-                            extra: if compact_message_extra {
+                            extra: if let Some(extra) = image_extra {
+                                extra
+                            } else if compact_message_extra {
                                 ClaudeCodeConnector::compact_message_extra(item)
                             } else {
                                 item.clone()

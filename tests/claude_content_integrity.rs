@@ -328,3 +328,70 @@ fn outer_envelope_model_fallback_agrees_before_and_after_compaction() {
         }
     }
 }
+
+#[test]
+fn screenshot_prompts_and_structured_tool_results_keep_their_owners_without_payloads() {
+    // Claude Code saves screenshots both in the Anthropic tool_result block and
+    // sometimes in its toolUseResult envelope (anthropics/claude-code#67313).
+    // The ToolSearch result follows the client tool_reference shape (#22455).
+    let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"binary-never-index"}});
+    let reference = json!({"type":"tool_reference","tool_name":"mcp__project__lookup"});
+    let rows = [
+        json!({"type":"user","uuid":"prompt-uuid","timestamp": 1_730_000_000_000_i64,
+            "message":{"role":"user","id":"image-prompt","content":[image, image]},
+            "attachments":[{"data":"binary-never-index"}]}),
+        reply(
+            json!([{"type":"tool_use","id":"shot-1","name":"Screenshot","input":{}},
+                     {"type":"tool_use","id":"search-1","name":"ToolSearch","input":{}}]),
+        ),
+        json!({"type":"user","timestamp":1_730_000_001_000_i64,"message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"shot-1","is_error":false,"content":[image]},
+            {"type":"tool_result","tool_use_id":"search-1","content":[reference,{"type":"text","text":"loaded"}]}
+        ]},"toolUseResult":{"base64":"binary-never-index"}}),
+        json!({"type":"user","uuid":"mixed-uuid","message":{"role":"user","content":[
+            {"type":"text","text":"Here is the result."},image,
+            {"type":"tool_result","tool_use_id":"shot-2","content":[{"type":"text","text":"partial"},image]}
+        ]},"toolUseResult":{"again":"binary-never-index"}}),
+        json!({"type":"user","message":{"role":"user","content":[
+            {"type":"image","source":{"type":"base64","data":""}},
+            {"type":"tool_result","tool_use_id":"bad","content":[{"type":"tool_reference","tool_name":""}]}
+        ]}}),
+    ];
+
+    for (jsonl, compact) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (_dir, ctx) = fixture(&rows, jsonl, compact);
+        let conversation = one_conversation(&ctx);
+        let messages = &conversation.messages;
+        let contents: Vec<_> = messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.content.as_str()))
+            .collect();
+        assert_eq!(
+            contents,
+            [
+                ("user", "[2 images]"),
+                ("assistant", "[Tool: Screenshot]\n[Tool: ToolSearch]"),
+                ("tool", "[Image]"),
+                ("tool", "[Tool reference: mcp__project__lookup]\nloaded"),
+                ("tool", "partial"),
+                ("user", "Here is the result."),
+            ]
+        );
+        assert_eq!(messages[0].created_at, Some(1_730_000_000_000));
+        assert_eq!(messages[0].extra["image_count"], 2);
+        assert_eq!(messages[0].extra["cass"]["message_id"], "image-prompt");
+        assert_eq!(messages[0].extra["uuid"], "prompt-uuid");
+        assert_eq!(messages[1].invocations.len(), 2);
+        assert_eq!(messages[2].extra["tool_use_id"], "shot-1");
+        assert_eq!(messages[2].extra["image_count"], 1);
+        assert_eq!(messages[2].extra["is_error"], false);
+        assert_eq!(messages[2].created_at, Some(1_730_000_001_000));
+        assert_eq!(messages[3].extra["tool_use_id"], "search-1");
+        assert!(messages[3].invocations.is_empty());
+        assert_eq!(messages[4].extra["image_count"], 1);
+        assert_eq!(messages[5].extra["image_count"], 1);
+        for message in messages {
+            assert!(!message.extra.to_string().contains("binary-never-index"));
+        }
+    }
+}
