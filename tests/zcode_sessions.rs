@@ -471,7 +471,7 @@ fn zcode_skips_malformed_json_without_discarding_healthy_messages_or_sessions() 
 }
 
 #[test]
-fn zcode_incremental_scan_accounts_for_part_and_turn_updates_and_preserves_millisecond_units() {
+fn zcode_incremental_scan_uses_commit_freshness_and_preserves_millisecond_units() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("db.sqlite");
     let connection = database(&path);
@@ -487,10 +487,19 @@ fn zcode_incremental_scan_accounts_for_part_and_turn_updates_and_preserves_milli
         .unwrap();
     turn(&connection, "turn-update", "turn", "turn-update-user");
     drop(connection);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_millis(u64::try_from(AT + 100).unwrap()),
+        )
+        .unwrap();
     let conversations = ZCodeConnector::new()
         .scan(&context(&path, Some(AT + 5)))
         .unwrap();
-    assert_eq!(conversations.len(), 2);
+    assert_eq!(conversations.len(), 3);
     assert!(
         conversations
             .iter()
@@ -498,7 +507,7 @@ fn zcode_incremental_scan_accounts_for_part_and_turn_updates_and_preserves_milli
     );
     assert!(
         ZCodeConnector::new()
-            .scan(&context(&path, Some(AT + 101)))
+            .scan(&context(&path, Some(AT + 2_000)))
             .unwrap()
             .is_empty()
     );

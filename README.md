@@ -1135,6 +1135,16 @@ mirroring, regardless of the provider label; `is_zcode_container` supports that
 check even when a newer transcript schema is not yet readable. OpenCode rejects
 ZCode containers instead of claiming their overlapping table names.
 
+ZCode incremental scans use database and WAL commit freshness and reconstruct
+complete conversations in one read transaction. Corrections to old replies,
+titles and usage are retained even when their recorded timestamps do not change.
+Exact database and sidecar selections remain scoped to the owning store,
+including removed WAL events. Excluding the database, WAL, SHM or rollback
+journal skips the whole store before schema admission. Failed stores require a
+retry after healthy histories have streamed; consumer errors stop immediately.
+Source boundaries retain the conservative streaming fallback because an earlier
+database-only receipt cannot certify a WAL that appears later.
+
 Bonsai indexes its per-session SQLite databases under the platform configuration
 directory, including `~/Library/Application Support` on macOS. Authored prompts
 and host-injected context remain separately searchable as user and system

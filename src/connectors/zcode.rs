@@ -19,6 +19,8 @@ use serde_json::{Value, json};
 
 use super::Connector;
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
+use super::source_read::SourceFailures;
+use super::sqlite_source::{SqliteSource, sidecar_path};
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
 use super::utils::{
     dedupe_path_key, env_var_nonempty, excluded_scan_paths_from_env, path_is_excluded,
@@ -59,12 +61,8 @@ impl ZCodeConnector {
         if root.as_os_str().is_empty() || forbidden_path(root) {
             return Vec::new();
         }
-        if root.is_file()
-            || root
-                .extension()
-                .is_some_and(|ext| ext == "sqlite" || ext == "sqlite3" || ext == "db")
-        {
-            return vec![root.to_path_buf()];
+        if let Some(database) = selected_database(root) {
+            return vec![database];
         }
         vec![
             root.join("db.sqlite"),
@@ -74,18 +72,14 @@ impl ZCodeConnector {
         ]
     }
 
-    fn sources(ctx: &ScanContext) -> Result<Vec<(ScanRoot, PathBuf)>> {
+    fn sources(ctx: &ScanContext) -> Result<Vec<ZCodeSource>> {
         let exclusions = excluded_scan_paths_from_env()?;
         let mut candidates = Vec::new();
         if ctx.use_default_detection() {
             if forbidden_path(&ctx.data_dir) {
                 return Ok(Vec::new());
             }
-            let explicit_file = ctx.data_dir.is_file()
-                || ctx
-                    .data_dir
-                    .extension()
-                    .is_some_and(|ext| ext == "sqlite" || ext == "sqlite3" || ext == "db");
+            let explicit_file = selected_database(&ctx.data_dir).is_some();
             let scoped = Self::db_paths_for_root(&ctx.data_dir)
                 .into_iter()
                 .filter(|path| path.is_file())
@@ -114,15 +108,97 @@ impl ZCodeConnector {
                 );
             }
         }
-        let mut seen = HashSet::new();
-        candidates.retain(|(root, path)| {
-            !path_is_excluded(&root.path, &exclusions)
-                && !path_is_excluded(path, &exclusions)
-                && !forbidden_path(path)
-                && seen.insert(dedupe_path_key(path))
-                && is_zcode_database(path)
+
+        // Select ownership before filtering freshness. Exact watcher events
+        // retain their provenance even when a directory alias selected the
+        // same physical database first.
+        let mut positions: HashMap<PathBuf, usize> = HashMap::new();
+        let mut sources: Vec<ZCodeSource> = Vec::new();
+        for (root, path) in candidates {
+            if forbidden_path(&path) {
+                continue;
+            }
+            let Some(source) = ZCodeSource::new(root, path, &exclusions) else {
+                continue;
+            };
+            let key = std::fs::canonicalize(&source.sqlite.database.source_path)
+                .unwrap_or_else(|_| dedupe_path_key(&source.sqlite.database.source_path));
+            if let Some(&index) = positions.get(&key) {
+                if root_specificity(&source.sqlite.root)
+                    > root_specificity(&sources[index].sqlite.root)
+                {
+                    sources[index] = source;
+                }
+            } else {
+                positions.insert(key, sources.len());
+                sources.push(source);
+            }
+        }
+        sources.retain(|source| source.sqlite.modified_since(ctx));
+        Ok(sources)
+    }
+}
+
+/// Recognize exact database and sidecar events before inspecting existence,
+/// so a removed WAL or missing database cannot widen to another store.
+fn selected_database(path: &Path) -> Option<PathBuf> {
+    if path.is_dir() {
+        return None;
+    }
+    if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            if let Some(database) = name.strip_suffix(suffix).filter(|name| !name.is_empty()) {
+                return Some(path.with_file_name(database));
+            }
+        }
+    }
+    (path.is_file()
+        || path
+            .extension()
+            .is_some_and(|ext| ext == "sqlite" || ext == "sqlite3" || ext == "db"))
+    .then(|| path.to_path_buf())
+}
+
+fn root_specificity(root: &ScanRoot) -> (bool, usize) {
+    let path = std::fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
+    (
+        selected_database(&root.path).is_some(),
+        path.components().count(),
+    )
+}
+
+/// Retain rollback-journal discovery alongside the shared database/WAL source
+/// while applying exclusions to the whole database before any schema query.
+struct ZCodeSource {
+    sqlite: SqliteSource,
+    journal: Option<DiscoveredSourceFile>,
+}
+
+impl ZCodeSource {
+    fn new(root: ScanRoot, path: PathBuf, exclusions: &[PathBuf]) -> Option<Self> {
+        let resolved = std::fs::canonicalize(&path).unwrap_or_else(|_| dedupe_path_key(&path));
+        let journal = sidecar_path(&resolved, "-journal");
+        if path_is_excluded(&journal, exclusions)
+            || path_is_excluded(&sidecar_path(&path, "-journal"), exclusions)
+        {
+            return None;
+        }
+        let sqlite = SqliteSource::new("zcode", root, path, exclusions)?;
+        let journal = journal.is_file().then(|| {
+            DiscoveredSourceFile::new(
+                "zcode",
+                &sqlite.root,
+                journal,
+                DiscoveredSourceRole::MetadataSidecar,
+                true,
+            )
+            .with_fs_metadata()
         });
-        Ok(candidates)
+        Some(Self { sqlite, journal })
+    }
+
+    fn files(&self) -> impl Iterator<Item = &DiscoveredSourceFile> {
+        self.sqlite.files().chain(self.journal.iter())
     }
 }
 
@@ -182,27 +258,45 @@ fn forbidden_path(path: &Path) -> bool {
     }) || components.windows(2).any(|pair| pair == ["v2", "logs"])
 }
 
-fn open_database(path: &Path) -> Result<Connection> {
+fn open_database(path: &Path) -> Result<Option<Connection>> {
     ensure!(
         !forbidden_path(path),
         "not a ZCode transcript database path"
     );
-    let mut header = [0_u8; 16];
-    File::open(path)?.read_exact(&mut header)?;
-    ensure!(&header == b"SQLite format 3\0", "not a SQLite database");
-    let connection = open_with_flags(
+    let mut header = Vec::with_capacity(16);
+    File::open(path)?.take(16).read_to_end(&mut header)?;
+    if header != b"SQLite format 3\0" {
+        // Hosts can hand the same exact transcript event to every connector.
+        // Ordinary JSON/log files are foreign formats, including short files.
+        // A database-named source with a damaged header must still request a
+        // retry, and actual open/read failures are never converted to skips.
+        ensure!(
+            !path
+                .extension()
+                .is_some_and(|ext| ext == "sqlite" || ext == "sqlite3" || ext == "db"),
+            "not a SQLite database"
+        );
+        return Ok(None);
+    }
+    open_with_flags(
         path.to_string_lossy().as_ref(),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
-    .with_context(|| format!("failed to open ZCode database {}", path.display()))?;
-    validate_schema(&connection)?;
-    Ok(connection)
+    .map(Some)
+    .with_context(|| format!("failed to open ZCode database {}", path.display()))
 }
 
 /// Schema-aware admission; no path or filename alone identifies `ZCode`.
 #[must_use]
 pub fn is_zcode_database(path: &Path) -> bool {
-    path.is_file() && open_database(path).is_ok()
+    path.is_file()
+        && open_database(path)
+            .and_then(|connection| {
+                connection.map_or(Ok(false), |connection| {
+                    connection.read_transaction(supports_schema)
+                })
+            })
+            .unwrap_or(false)
 }
 
 /// Recognize the mixed-content container even when its transcript schema is
@@ -242,7 +336,7 @@ pub fn is_zcode_container(path: &Path) -> Result<bool> {
     Ok(!columns.is_empty())
 }
 
-fn validate_schema(connection: &Connection) -> Result<()> {
+fn supports_schema(connection: &Connection) -> Result<bool> {
     // These literals are the entire SQL identifier surface. Neither filenames
     // nor persisted content can become an interpolated table/column name.
     const TABLES: &[(&str, &[&str])] = &[
@@ -316,21 +410,32 @@ fn validate_schema(connection: &Connection) -> Result<()> {
         ),
         ("zcode_database_identity", &[]),
     ];
+    let tables: HashSet<String> = connection
+        .query_map_collect(
+            "SELECT name FROM sqlite_master WHERE type = 'table'",
+            params![],
+            |row| row.get_typed(0),
+        )?
+        .into_iter()
+        .collect();
     for (table, required) in TABLES {
+        if !tables.contains(*table) {
+            return Ok(false);
+        }
         let columns = connection.query_map_collect(
             &format!("PRAGMA table_info(\"{table}\")"),
             params![],
             |row| row.get_typed::<String>(1),
         )?;
-        ensure!(
-            !columns.is_empty()
-                && required
-                    .iter()
-                    .all(|name| columns.iter().any(|column| column.as_str() == *name)),
-            "unsupported ZCode schema: table {table} or required columns missing"
-        );
+        if columns.is_empty()
+            || !required
+                .iter()
+                .all(|name| columns.iter().any(|column| column.as_str() == *name))
+        {
+            return Ok(false);
+        }
     }
-    Ok(())
+    Ok(true)
 }
 
 impl Connector for ZCodeConnector {
@@ -370,67 +475,70 @@ impl Connector for ZCodeConnector {
         let skip_subagents = env_var_nonempty("CASS_SKIP_SUBAGENTS").is_some_and(|value| {
             matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
         });
-        for (root, path) in Self::sources(ctx)? {
-            let connection = open_database(&path)?;
-            connection.read_transaction(|connection| {
-                let sessions = load_sessions(connection)?;
-                for session in sessions {
-                    if let Some(tick) = &ctx.progress_tick {
-                        tick();
+        let mut failures = SourceFailures::default();
+        for source in Self::sources(ctx)? {
+            let path = &source.sqlite.database.source_path;
+            let root = &source.sqlite.root;
+            ctx.tick();
+            let mut consumer_error = None;
+            let result = open_database(path).and_then(|connection| {
+                let Some(connection) = connection else {
+                    return Ok(());
+                };
+                connection.read_transaction(|connection| {
+                    if !supports_schema(connection)? {
+                        return Ok(());
                     }
-                    if skip_subagents && session.parent_id.is_some() {
-                        continue;
-                    }
-                    if let Some(mut conversation) =
-                        load_conversation(connection, &path, session, ctx)?
-                    {
-                        conversation.metadata["origin"] = serde_json::to_value(&root.origin)?;
-                        if let Some(workspace) = &conversation.workspace {
-                            conversation.workspace = Some(PathBuf::from(
-                                root.rewrite_workspace(&workspace.to_string_lossy(), Some("zcode")),
-                            ));
+                    let sessions = load_sessions(connection)?;
+                    for session in sessions {
+                        ctx.tick();
+                        if skip_subagents && session.parent_id.is_some() {
+                            continue;
                         }
-                        on_conversation(conversation)?;
+                        if let Some(mut conversation) =
+                            load_conversation(connection, path, session, ctx)?
+                        {
+                            conversation.metadata["origin"] = serde_json::to_value(&root.origin)?;
+                            root.apply_workspace_rewrite(&mut conversation);
+                            if let Err(error) = on_conversation(conversation) {
+                                consumer_error = Some(error);
+                                anyhow::bail!("ZCode conversation consumer stopped");
+                            }
+                        }
                     }
-                }
-                Ok::<(), anyhow::Error>(())
-            })?;
+                    Ok(())
+                })
+            });
+            // A consumer error is cancellation, not a failed source. Preserve
+            // the exact error and stop before reading another conversation.
+            if let Some(error) = consumer_error {
+                return Err(error);
+            }
+            if let Err(error) = result {
+                failures.record(path, error);
+            }
         }
-        Ok(())
+        failures.finish("zcode")
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
-        let exclusions = excluded_scan_paths_from_env()?;
         let mut files = Vec::new();
-        for (root, path) in Self::sources(ctx)? {
-            files.push(
-                DiscoveredSourceFile::new(
-                    "zcode",
-                    &root,
-                    path.clone(),
-                    DiscoveredSourceRole::SqliteDatabase,
-                    true,
-                )
-                .with_fs_metadata(),
-            );
-            for suffix in ["-wal", "-shm", "-journal"] {
-                let mut sidecar = path.as_os_str().to_os_string();
-                sidecar.push(suffix);
-                let sidecar = PathBuf::from(sidecar);
-                if sidecar.is_file() && !path_is_excluded(&sidecar, &exclusions) {
-                    files.push(
-                        DiscoveredSourceFile::new(
-                            "zcode",
-                            &root,
-                            sidecar,
-                            DiscoveredSourceRole::MetadataSidecar,
-                            true,
-                        )
-                        .with_fs_metadata(),
-                    );
-                }
+        let mut failures = SourceFailures::default();
+        for source in Self::sources(ctx)? {
+            let path = &source.sqlite.database.source_path;
+            // Discovery must retain schema admission: this database also
+            // contains runtime state, and a matching filename is insufficient.
+            match open_database(path).and_then(|connection| {
+                connection.map_or(Ok(false), |connection| {
+                    connection.read_transaction(supports_schema)
+                })
+            }) {
+                Ok(true) => files.extend(source.files().cloned()),
+                Ok(false) => {}
+                Err(error) => failures.record(path, error),
             }
         }
+        failures.finish("zcode")?;
         Ok(files)
     }
 }
@@ -700,7 +808,10 @@ fn load_conversation(
     for turn in &turns {
         latest = latest.max(turn.completed_at.unwrap_or(turn.started_at));
     }
-    if messages.is_empty() || ctx.since_ts.is_some_and(|since| latest < since) {
+    // Freshness belongs to the database/WAL commit, not provider timestamps.
+    // Corrections to an old reply, title or usage record may retain every
+    // saved timestamp, so every selected store replays complete conversations.
+    if messages.is_empty() {
         return Ok(None);
     }
     attach_turn_fallbacks(&mut messages, &turns);
