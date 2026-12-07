@@ -663,6 +663,9 @@ struct Key {
 }
 
 fn keys(message: &NormalizedMessage) -> Vec<Key> {
+    if super::response_items::is_agent_message(message) {
+        return Vec::new();
+    }
     let extra = &message.extra["cass"];
     let call = !message.invocations.is_empty() || message.role == "tool";
     // Hosted web and image generation completion IDs are the original ResponseItem IDs, even

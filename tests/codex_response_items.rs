@@ -34,7 +34,7 @@ fn raw(payload: Value) -> Value {
 fn completed(turn: &str, item: Value) -> Value {
     json!({"type":"event_msg","timestamp":"2025-12-18T11:33:22Z","payload":{
         "type":"item_completed","thread_id":THREAD,"turn_id":turn,"item":item,
-        "completed_at_ms":1766057602000
+        "completed_at_ms":1_766_057_602_000_i64
     }})
 }
 
@@ -501,6 +501,72 @@ fn hosted_image_generation_replays_once_and_keeps_its_item_id_namespace() {
             let idless = &conversation.messages[2];
             assert_eq!(idless.content, "[Tool: image_generation]");
             assert_eq!(idless.invocations[0].call_id, None);
+        }
+    }
+}
+
+#[test]
+fn inter_agent_mail_preserves_addressing_and_plaintext_without_model_attribution() {
+    let mail = |id, parts| {
+        raw(json!({"type":"agent_message","id":id,
+        "author":"worker-a","recipient":"coordinator","content":parts}))
+    };
+    let count = |n| {
+        json!({"type":"event_msg","payload":{"type":"token_count",
+        "input_tokens":n,"output_tokens":2}})
+    };
+    let records = [
+        session(),
+        turn("turn-a"),
+        raw(json!({"type":"message","role":"assistant","id":"reply","content":"Local reply"})),
+        count(10),
+        mail(
+            "mail-1",
+            json!([{"type":"input_text","text":"Verified the migration."},
+                             {"type":"input_text","text":"Two tables changed."}]),
+        ),
+        count(12),
+        mail(
+            "mail-2",
+            json!([{"type":"input_text","text":"Forwarded job"},
+            {"type":"encrypted_content","encrypted_content":"OPAQUE_MAIL_BODY"}]),
+        ),
+        mail(
+            "mail-3",
+            json!([{"type":"encrypted_content","encrypted_content":"OPAQUE_MAIL_BODY"}]),
+        ),
+        mail(
+            "mail-4",
+            json!([{"type":"future_body","text":"OPAQUE_FUTURE"}]),
+        ),
+    ];
+    for compact in [false, true] {
+        let conversation = scan(&records, compact);
+        assert_eq!(conversation.messages.len(), 4);
+        let reply = &conversation.messages[0];
+        assert_eq!(extract_codex_tokens(&reply.extra).input_tokens, Some(12));
+        let mail = &conversation.messages[1..];
+        assert_eq!(
+            mail[0].content,
+            "Verified the migration.\nTwo tables changed."
+        );
+        assert_eq!(
+            mail[1].content,
+            "Forwarded job\n[Encrypted agent message content]"
+        );
+        assert_eq!(mail[2].content, "[Encrypted agent message content]");
+        for (index, message) in mail.iter().enumerate() {
+            let native = &message.extra["cass"]["response_item"];
+            assert_eq!(native["recipient"], "coordinator");
+            assert_eq!(native["content_complete"], index == 0);
+            assert_eq!(message.role, "assistant");
+            assert_eq!(message.author.as_deref(), Some("worker-a"));
+            assert!(message.invocations.is_empty());
+            let usage = extract_codex_tokens(&message.extra);
+            assert!(usage.model_name.is_none());
+            assert!(usage.provider.is_none());
+            assert!(usage.input_tokens.is_none());
+            assert!(!serde_json::to_string(message).unwrap().contains("OPAQUE"));
         }
     }
 }

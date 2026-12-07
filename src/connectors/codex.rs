@@ -87,7 +87,7 @@ impl UsageWindow {
             if duplicate_projections.contains(&index) || !matches_scope(message) {
                 continue;
             }
-            if message.role != "assistant" {
+            if message.role != "assistant" || response_items::is_agent_message(message) {
                 continue;
             }
             // Fresh reasoning is model activity, but a reasoning helper row
@@ -160,7 +160,7 @@ impl ModelContext {
     }
 
     fn annotate(&self, message: &mut NormalizedMessage, model_in_scope: bool) {
-        if message.role != "assistant" {
+        if message.role != "assistant" || response_items::is_agent_message(message) {
             return;
         }
         let model = self.model.as_deref().filter(|_| {
@@ -843,7 +843,8 @@ fn scan_codex_with_hooks(
 
                                 match payload_type {
                                     Some(
-                                        "web_search_call"
+                                        "agent_message"
+                                        | "web_search_call"
                                         | "local_shell_call"
                                         | "tool_search_call"
                                         | "tool_search_output"

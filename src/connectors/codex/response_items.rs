@@ -147,6 +147,56 @@ fn invocation(
     }
 }
 
+/// These are messages delivered by another agent, not sampled output from the
+/// active model. Keep the sender/recipient even when raw extras are compacted.
+pub(super) fn is_agent_message(message: &NormalizedMessage) -> bool {
+    message.extra["cass"]["response_item"]["type"] == "agent_message"
+}
+
+fn agent_message(
+    record: &Value,
+    created_at: Option<i64>,
+    compact: bool,
+) -> Option<NormalizedMessage> {
+    let payload = &record["payload"];
+    let sender = label(payload, "author")?;
+    let recipient = label(payload, "recipient")?;
+    let mut parts = Vec::new();
+    let mut complete = true;
+    for part in payload.get("content")?.as_array()? {
+        match (
+            label(part, "type"),
+            part.get("text").and_then(Value::as_str),
+        ) {
+            (Some("input_text"), Some(text)) => parts.push(text),
+            (Some("encrypted_content"), _) if label(part, "encrypted_content").is_some() => {
+                parts.push("[Encrypted agent message content]");
+                complete = false;
+            }
+            _ => complete = false,
+        }
+    }
+    let content = parts.join("\n");
+    if content.trim().is_empty() {
+        return None;
+    }
+    let mut extra = metadata(record, compact || !complete, 0);
+    let native = &mut extra["cass"]["response_item"];
+    native["author"] = Value::from(sender);
+    native["recipient"] = Value::from(recipient);
+    native["content_complete"] = Value::from(complete);
+    Some(NormalizedMessage {
+        idx: 0,
+        role: "assistant".to_owned(),
+        author: Some(sender.to_owned()),
+        created_at,
+        content,
+        extra,
+        invocations: Vec::new(),
+        snippets: Vec::new(),
+    })
+}
+
 pub(super) fn parse(
     record: &Value,
     created_at: Option<i64>,
@@ -154,6 +204,7 @@ pub(super) fn parse(
 ) -> Option<NormalizedMessage> {
     let payload = &record["payload"];
     let message = match label(payload, "type") {
+        Some("agent_message") => return agent_message(record, created_at, compact),
         Some("web_search_call") => invocation(
             record,
             created_at,
