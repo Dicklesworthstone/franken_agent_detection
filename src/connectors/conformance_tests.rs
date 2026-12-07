@@ -759,6 +759,7 @@ mod conformance {
                 let cross_source_connectors: &[&str] = &[
                     "bonsai",
                     "t3code",
+                    "alma",
                     "antigravity",
                     "cline",
                     "codebuff",
@@ -968,6 +969,15 @@ mod conformance {
                         "{\"type\":\"session\",\"id\":\"0192aa11-0000-7000-8000-000000000001\",\"cwd\":\"/work\",\"version\":3}\n{\"type\":\"message\",\"id\":\"m1\",\"message\":{\"role\":\"user\",\"content\":\"Hello OMP\"}}\n",
                     );
                     r
+                }
+                #[cfg(feature = "alma")]
+                "alma" => {
+                    let path = base.join("chat_threads.db");
+                    crate::connectors::sqlite_sync::Connection::open(path.to_str().unwrap())
+                        .unwrap()
+                        .execute_batch(include_str!("../../fixtures/alma/session.sql"))
+                        .unwrap();
+                    path
                 }
                 #[cfg(feature = "t3code")]
                 "t3code" => {
@@ -1372,6 +1382,7 @@ mod conformance {
                 let cross_source_connectors: &[&str] = &[
                     "bonsai",
                     "t3code",
+                    "alma",
                     "antigravity",
                     "cline",
                     "codebuff",

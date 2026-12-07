@@ -47,6 +47,8 @@ pub use types::{
     reindex_messages,
 };
 // Re-export connector infrastructure at crate root.
+#[cfg(feature = "alma")]
+pub use connectors::alma::{AlmaConnector, is_alma_container};
 #[cfg(feature = "chatgpt")]
 pub use connectors::chatgpt::ChatGptConnector;
 #[cfg(feature = "codebuff")]
@@ -155,6 +157,7 @@ const CODEX_SESSION_STORES: [&str; 2] = ["sessions", "archived_sessions"];
 
 const KNOWN_CONNECTORS: &[&str] = &[
     "aider",
+    "alma",
     "amp",
     "antigravity",
     "bonsai",
@@ -208,6 +211,7 @@ pub fn canonical_connector_slug(slug: &str) -> Option<&'static str> {
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
         "aider" | "aider-cli" => Some("aider"),
+        "alma" => Some("alma"),
         "amp" | "amp-cli" => Some("amp"),
         "antigravity" | "agy" | "antigravity-cli" | "antigravity-ide" => Some("antigravity"),
         "chatgpt" | "chat-gpt" | "chatgpt-desktop" => Some("chatgpt"),
@@ -913,6 +917,7 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
 
     match slug {
+        "alma" => out.extend(alma_database()),
         "t3code" => out.extend(t3_home()),
         "craft_agent" => out.extend(craft_config_dir()),
         "aider" => {
@@ -1522,6 +1527,37 @@ fn zcode_detection_entry(roots: Option<&[PathBuf]>) -> InstalledAgentDetectionEn
     }
 }
 
+// Only the macOS 0.4.977 location has been verified. On other platforms a
+// caller can select the database explicitly and pass the same schema check.
+pub(crate) fn alma_database() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        dirs::config_dir().map(|dir| dir.join("alma/chat_threads.db"))
+    } else {
+        None
+    }
+}
+
+fn alma_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
+    #[cfg(feature = "alma")]
+    {
+        detect_roots(
+            "alma",
+            &connectors::alma::detect_paths(roots),
+            "Alma schema",
+        )
+    }
+    #[cfg(not(feature = "alma"))]
+    {
+        let _ = roots;
+        InstalledAgentDetectionEntry {
+            slug: "alma".into(),
+            detected: false,
+            evidence: vec!["compiled without the `alma` cargo feature".into()],
+            root_paths: Vec::new(),
+        }
+    }
+}
+
 fn t3_home() -> Option<PathBuf> {
     let home = dirs::home_dir();
     if let Some(raw) = std::env::var("T3CODE_HOME")
@@ -1599,6 +1635,9 @@ fn craft_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
 }
 
 fn entry_from_detect(slug: &'static str) -> InstalledAgentDetectionEntry {
+    if slug == "alma" {
+        return alma_detection_entry(&default_probe_roots(slug));
+    }
     if slug == "dsh" {
         return dsh_detection_entry(&default_probe_roots(slug));
     }
@@ -1624,6 +1663,9 @@ fn entry_from_detect(slug: &'static str) -> InstalledAgentDetectionEntry {
 }
 
 fn entry_from_override(slug: &'static str, roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
+    if slug == "alma" {
+        return alma_detection_entry(roots);
+    }
     if slug == "dsh" {
         return dsh_detection_entry(roots);
     }
@@ -1711,7 +1753,7 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
                 "craft_agent" => Vec::new(), // config directory also holds encrypted credentials
                 "codebuff" => vec![tilde(&[".config", "manicode", "projects"])],
                 // Mixed-content store: never copy it as a raw remote source.
-                "zcode" | "t3code" => Vec::new(),
+                "alma" | "zcode" | "t3code" => Vec::new(),
                 "aider" => vec![tilde(&[".aider.chat.history.md"]), tilde(&[".aider"])],
                 "amp" => vec![
                     tilde(&[".local", "share", "amp"]),
@@ -2741,6 +2783,10 @@ mod tests {
 
         // 2. Every known connector has default probe roots.
         for slug in KNOWN_CONNECTORS {
+            if *slug == "alma" && !cfg!(target_os = "macos") {
+                assert!(default_probe_roots(slug).is_empty());
+                continue;
+            }
             assert!(
                 !default_probe_roots(slug).is_empty(),
                 "connector {slug} must have at least one default probe root"
@@ -2773,7 +2819,13 @@ mod tests {
                 !paths.is_empty()
                     || matches!(
                         slug,
-                        "craft_agent" | "shelley" | "pi_durable" | "bonsai" | "zcode" | "t3code"
+                        "alma"
+                            | "craft_agent"
+                            | "shelley"
+                            | "pi_durable"
+                            | "bonsai"
+                            | "zcode"
+                            | "t3code"
                     ),
                 "connector {slug} has empty tilde paths"
             );
@@ -2796,6 +2848,7 @@ mod tests {
             // `connectors/`). Everything else must register a factory.
             let detection_only: HashSet<&str> = HashSet::from(["windsurf"]);
             let feature_gated: HashMap<&str, bool> = HashMap::from([
+                ("alma", cfg!(feature = "alma")),
                 ("chatgpt", cfg!(feature = "chatgpt")),
                 ("codebuff", cfg!(feature = "codebuff")),
                 ("crush", cfg!(feature = "crush")),

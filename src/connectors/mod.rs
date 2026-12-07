@@ -3,6 +3,8 @@
 //! Utilities, data structures, and scan primitives used by all 15 connectors.
 
 pub mod aider;
+#[cfg(feature = "alma")]
+pub mod alma;
 pub mod amp;
 pub mod antigravity;
 #[cfg(feature = "chatgpt")]
@@ -54,6 +56,7 @@ pub mod shelley;
 mod source_read;
 mod sqlite_source;
 #[cfg(any(
+    feature = "alma",
     feature = "antigravity-sqlite",
     feature = "cursor",
     feature = "opencode",
@@ -337,6 +340,8 @@ pub fn get_connector_factories() -> Vec<(&'static str, fn() -> Box<dyn Connector
         ("grok", || Box::new(grok::GrokConnector::new())),
         ("devin", || Box::new(devin::DevinConnector::new())),
     ];
+    #[cfg(feature = "alma")]
+    v.push(("alma", || Box::new(alma::AlmaConnector::new())));
     #[cfg(feature = "dsh")]
     v.push(("dsh", || Box::new(dsh::DshConnector::new())));
     #[cfg(feature = "grok-bot")]
