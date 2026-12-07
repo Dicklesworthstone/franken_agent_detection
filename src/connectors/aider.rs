@@ -3,8 +3,12 @@
 //! Aider stores markdown chat history at:
 //! - `<project>/.aider.chat.history.md`
 //!
-//! User messages are prefixed with `>` (blockquote style); everything else is
-//! assistant or system output.
+//! Aider writes each user prompt line as `#### <text>`, its own status and
+//! tool output (the launch command, model banner, "Applied edit to …", token
+//! counts, confirmations) as `> ` blockquotes, and the model's replies as
+//! plain markdown (`aider/io.py`: `user_input`, `tool_output`, `ai_output`).
+//! Each run starts with `# aider chat started at …`. Markers inside a fenced
+//! block stay content.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -266,76 +270,7 @@ impl AiderConnector {
             Err(error) => return Err(error.into()),
         };
         let content = text.trim_start_matches('\u{feff}');
-        let mut messages = Vec::new();
-        let mut current_role = "system";
-        let mut current_content = String::new();
-        let mut msg_idx: i64 = 0;
-        let mut active_model: Option<String> = None;
-        let mut in_code_block = false;
-
-        for line in content.lines() {
-            if let Some(model) = Self::extract_model_from_line(line) {
-                active_model = Some(model);
-            }
-            let trimmed_start = line.trim_start();
-            let is_quote_user = !in_code_block && line.trim().starts_with('>');
-            let is_heading_user = !in_code_block && trimmed_start.starts_with("#### ");
-
-            if is_quote_user || is_heading_user {
-                // Only push previous content if switching from non-user role
-                if current_role != "user" && !current_content.trim().is_empty() {
-                    messages.push(Self::build_message(
-                        msg_idx,
-                        current_role,
-                        current_content.trim().to_string(),
-                        active_model.as_deref(),
-                    ));
-                    msg_idx += 1;
-                    current_content.clear();
-                }
-                current_role = "user";
-
-                // Only strip the prefix "> " / ">" or "#### " but preserve other whitespace
-                // to maintain indentation (e.g. for code blocks in prompts).
-                let stripped = if is_heading_user {
-                    trimmed_start.strip_prefix("#### ").unwrap_or(trimmed_start)
-                } else {
-                    trimmed_start
-                        .strip_prefix("> ")
-                        .or_else(|| trimmed_start.strip_prefix('>'))
-                        .unwrap_or(trimmed_start)
-                };
-                current_content.push_str(stripped.trim_end());
-            } else {
-                if current_role == "user" && !line.trim().is_empty() {
-                    if !current_content.trim().is_empty() {
-                        messages.push(Self::build_message(
-                            msg_idx,
-                            "user",
-                            current_content.trim().to_string(),
-                            active_model.as_deref(),
-                        ));
-                        msg_idx += 1;
-                        current_content.clear();
-                    }
-                    current_role = "assistant";
-                }
-                if trimmed_start.starts_with("```") {
-                    in_code_block = !in_code_block;
-                }
-                current_content.push_str(line);
-            }
-            current_content.push('\n');
-        }
-
-        if !current_content.trim().is_empty() {
-            messages.push(Self::build_message(
-                msg_idx,
-                current_role,
-                current_content.trim().to_string(),
-                active_model.as_deref(),
-            ));
-        }
+        let (messages, active_model) = parse_history_messages(content);
 
         let mtime = fs::metadata(path)?.modified()?;
         let ts = i64::try_from(
@@ -544,6 +479,107 @@ impl Connector for AiderConnector {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryBlock {
+    /// `# aider chat started at …` and anything before the first prompt.
+    Preamble,
+    /// `#### ` prompt lines.
+    User,
+    /// `> ` lines: Aider's own status and tool output.
+    Status,
+    /// Plain markdown: the model's reply.
+    Assistant,
+}
+
+impl HistoryBlock {
+    const fn role(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Preamble | Self::Status => "system",
+        }
+    }
+}
+
+/// Splits an Aider chat history into messages by its line markers.
+///
+/// Markers inside fenced code blocks stay content: a reply may quote `> ` or
+/// `#### `. Model headings update the active model on every line, including
+/// inside a fence, and each flushed message keeps invocation and model
+/// metadata from [`AiderConnector::build_message`].
+fn parse_history_messages(content: &str) -> (Vec<NormalizedMessage>, Option<String>) {
+    let mut messages = Vec::new();
+    let mut block = HistoryBlock::Preamble;
+    let mut text = String::new();
+    let mut in_fence = false;
+    let mut active_model: Option<String> = None;
+
+    for line in content.lines() {
+        if let Some(model) = AiderConnector::extract_model_from_line(line) {
+            active_model = Some(model);
+        }
+        let fence = line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~");
+        let session_start = line.starts_with("# aider chat started at");
+        if session_start {
+            // Each run writes this header; an unclosed fence cannot span it.
+            in_fence = false;
+        }
+        let (next, body) = if session_start {
+            (Some(HistoryBlock::Preamble), line)
+        } else if in_fence {
+            (None, line)
+        } else if let Some(prompt) = line
+            .strip_prefix("#### ")
+            .or_else(|| (line.trim_end() == "####").then_some(""))
+        {
+            (Some(HistoryBlock::User), prompt.trim_end())
+        } else if let Some(status) = line.strip_prefix("> ").or_else(|| line.strip_prefix('>')) {
+            (Some(HistoryBlock::Status), status.trim_end())
+        } else if !line.trim().is_empty()
+            && matches!(block, HistoryBlock::User | HistoryBlock::Status)
+        {
+            (Some(HistoryBlock::Assistant), line)
+        } else {
+            (None, line)
+        };
+        if fence {
+            in_fence = !in_fence;
+        }
+        if let Some(next) = next {
+            // The launch banner's status lines belong to the session header.
+            let continues = (next == block && next != HistoryBlock::Preamble)
+                || (block == HistoryBlock::Preamble && next == HistoryBlock::Status);
+            if !continues {
+                if !text.trim().is_empty() {
+                    let role = block.role();
+                    let idx = i64::try_from(messages.len()).unwrap_or(i64::MAX);
+                    messages.push(AiderConnector::build_message(
+                        idx,
+                        role,
+                        text.trim().to_string(),
+                        active_model.as_deref(),
+                    ));
+                }
+                text.clear();
+                block = next;
+            }
+        }
+        text.push_str(body);
+        text.push('\n');
+    }
+    if !text.trim().is_empty() {
+        let role = block.role();
+        let idx = i64::try_from(messages.len()).unwrap_or(i64::MAX);
+        messages.push(AiderConnector::build_message(
+            idx,
+            role,
+            text.trim().to_string(),
+            active_model.as_deref(),
+        ));
+    }
+    (messages, active_model)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,7 +718,7 @@ mod tests {
     fn parse_chat_history_parses_user_messages() {
         let dir = TempDir::new().unwrap();
         let history_file = dir.path().join(".aider.chat.history.md");
-        fs::write(&history_file, "> Hello, Aider!\n> How are you?").unwrap();
+        fs::write(&history_file, "#### Hello, Aider!  \n#### How are you?  \n").unwrap();
 
         let connector = AiderConnector::new();
         let conv = connector.parse_chat_history(&history_file).unwrap();
@@ -697,7 +733,7 @@ mod tests {
     fn parse_chat_history_parses_assistant_messages() {
         let dir = TempDir::new().unwrap();
         let history_file = dir.path().join(".aider.chat.history.md");
-        let content = "> User message\nAssistant response here.\nMore response.";
+        let content = "#### User message  \nAssistant response here.\nMore response.";
         fs::write(&history_file, content).unwrap();
 
         let connector = AiderConnector::new();
@@ -713,7 +749,7 @@ mod tests {
     fn parse_chat_history_handles_conversation_flow() {
         let dir = TempDir::new().unwrap();
         let history_file = dir.path().join(".aider.chat.history.md");
-        let content = "> First user message\nFirst assistant response\n\n> Second user message\nSecond assistant response";
+        let content = "#### First user message  \nFirst assistant response\n\n#### Second user message  \nSecond assistant response";
         fs::write(&history_file, content).unwrap();
 
         let connector = AiderConnector::new();
@@ -784,7 +820,7 @@ mod tests {
     fn parse_chat_history_assigns_sequential_indices() {
         let dir = TempDir::new().unwrap();
         let history_file = dir.path().join(".aider.chat.history.md");
-        let content = "> First\nResponse 1\n> Second\nResponse 2";
+        let content = "#### First\nResponse 1\n#### Second\nResponse 2";
         fs::write(&history_file, content).unwrap();
 
         let connector = AiderConnector::new();
@@ -800,7 +836,7 @@ mod tests {
     fn parse_chat_history_sets_author_to_role() {
         let dir = TempDir::new().unwrap();
         let history_file = dir.path().join(".aider.chat.history.md");
-        let content = "> User says\nAssistant says";
+        let content = "#### User says\nAssistant says";
         fs::write(&history_file, content).unwrap();
 
         let connector = AiderConnector::new();
@@ -879,7 +915,7 @@ mod tests {
     fn scan_finds_and_parses_history_files() {
         let dir = TempDir::new().unwrap();
         let history_file = dir.path().join(".aider.chat.history.md");
-        fs::write(&history_file, "> Hello Aider\nHello! How can I help?").unwrap();
+        fs::write(&history_file, "#### Hello Aider\nHello! How can I help?").unwrap();
 
         let connector = AiderConnector::new();
         let ctx = ScanContext::local_default(dir.path().to_path_buf(), None);
@@ -941,7 +977,7 @@ mod tests {
     fn parse_chat_history_handles_multiline_user_message() {
         let dir = TempDir::new().unwrap();
         let history_file = dir.path().join(".aider.chat.history.md");
-        let content = "> Line 1\n> Line 2\n> Line 3\nAssistant response";
+        let content = "#### Line 1  \n#### Line 2  \n#### Line 3  \nAssistant response";
         fs::write(&history_file, content).unwrap();
 
         let connector = AiderConnector::new();
@@ -957,7 +993,7 @@ mod tests {
     fn parse_chat_history_handles_code_blocks() {
         let dir = TempDir::new().unwrap();
         let history_file = dir.path().join(".aider.chat.history.md");
-        let content = "> Add a function\nHere's the code:\n```python\ndef hello():\n    print(\"Hello\")\n```\nDone!";
+        let content = "#### Add a function\nHere's the code:\n```python\ndef hello():\n    print(\"Hello\")\n```\nDone!";
         fs::write(&history_file, content).unwrap();
 
         let connector = AiderConnector::new();
@@ -972,7 +1008,7 @@ mod tests {
     fn parse_chat_history_handles_special_characters() {
         let dir = TempDir::new().unwrap();
         let history_file = dir.path().join(".aider.chat.history.md");
-        let content = "> What does `foo()` do?\nThe function `foo()` returns \"bar\".";
+        let content = "#### What does `foo()` do?\nThe function `foo()` returns \"bar\".";
         fs::write(&history_file, content).unwrap();
 
         let connector = AiderConnector::new();
@@ -1006,7 +1042,7 @@ mod tests {
         // Create a 1MB file with repeated user/assistant exchanges
         let mut content = String::new();
         for i in 0..1000 {
-            let _ = writeln!(content, "> User message number {i}");
+            let _ = writeln!(content, "#### User message number {i}");
             let _ = writeln!(content, "Assistant response number {i}\n");
         }
         fs::write(&history_file, &content).unwrap();
@@ -1037,7 +1073,8 @@ mod tests {
     fn parse_chat_history_only_user_messages_no_assistant() {
         let dir = TempDir::new().unwrap();
         let history_file = dir.path().join(".aider.chat.history.md");
-        let content = "> First user message\n> Second user message\n> Third user message";
+        let content =
+            "#### First user message  \n#### Second user message  \n#### Third user message  ";
         fs::write(&history_file, content).unwrap();
 
         let connector = AiderConnector::new();
@@ -1052,7 +1089,7 @@ mod tests {
     fn parse_chat_history_only_assistant_no_user() {
         let dir = TempDir::new().unwrap();
         let history_file = dir.path().join(".aider.chat.history.md");
-        // No ">" prefix = not a user message; starts as system role
+        // No "#### " prompt yet: text before the first prompt is the system preamble
         let content = "Just some text without any quote markers\nMore text here";
         fs::write(&history_file, content).unwrap();
 
@@ -1120,7 +1157,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let history_file = dir.path().join(".aider.chat.history.md");
         // Mix of \r\n (Windows) and \n (Unix) line endings
-        let content = "> Hello\r\n> World\r\nAssistant response\nMore response\r\n";
+        let content = "#### Hello  \r\n#### World  \r\nAssistant response\nMore response\r\n";
         fs::write(&history_file, content).unwrap();
 
         let connector = AiderConnector::new();
@@ -1189,5 +1226,87 @@ All tests passed!
             Some("claude-3-7-sonnet-20250219")
         );
         assert_eq!(usage.provider.as_deref(), Some("anthropic"));
+    }
+
+    /// The layout aider/io.py writes: header, banner and confirmations as
+    /// `> ` status, prompts as `#### ` lines ending in two spaces, replies plain.
+    const REAL_HISTORY: &str = "\n# aider chat started at 2026-11-21 09:14:02\n\n\
+> /usr/local/bin/aider --model sonnet  \n\
+> Aider v0.86.1  \n\
+> Model: claude-sonnet-4-5 with diff edit format  \n\
+\n\
+#### the refresh token is stored in localStorage  \n\
+#### move it to an httpOnly cookie  \n\
+\n\
+> Add src/auth/session.ts to the chat? (Y)es/(N)o [Yes]: y  \n\
+\n\
+Storing it in a cookie keeps it out of reach of page scripts.\n\
+\n\
+```markdown\n\
+#### not a prompt: a heading inside a fenced block\n\
+> not status either\n\
+```\n\
+\n\
+> Applied edit to src/auth/session.ts  \n\
+\n\
+#### also clear it on logout  \n\
+\n\
+Done: logout now expires the cookie.\n";
+
+    #[test]
+    fn parse_history_reads_aider_markers_as_aider_writes_them() {
+        let messages = parse_history_messages(REAL_HISTORY).0;
+        let roles: Vec<&str> = messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(
+            roles,
+            [
+                "system",
+                "user",
+                "system",
+                "assistant",
+                "system",
+                "user",
+                "assistant"
+            ]
+        );
+        assert!(messages[0].content.starts_with("# aider chat started at"));
+        assert!(messages[0].content.contains("Aider v0.86.1"));
+        assert_eq!(
+            messages[1].content,
+            "the refresh token is stored in localStorage\nmove it to an httpOnly cookie"
+        );
+        assert!(messages[2].content.starts_with("Add src/auth/session.ts"));
+        assert!(messages[3].content.contains("#### not a prompt"));
+        assert!(messages[3].content.contains("> not status either"));
+        assert_eq!(messages[4].content, "Applied edit to src/auth/session.ts");
+        assert_eq!(messages[5].content, "also clear it on logout");
+        let idx: Vec<i64> = messages.iter().map(|m| m.idx).collect();
+        assert_eq!(idx, [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn parse_history_banner_only_session_is_one_system_message() {
+        // A run that stopped before the first prompt, as aider leaves it.
+        let content = "\n# aider chat started at 2025-12-01 20:07:47\n\n\
+> aider --no-git --message hello world  \n> Aider v0.86.1  \n";
+        let messages = parse_history_messages(content).0;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, "system");
+    }
+
+    #[test]
+    fn parse_history_each_session_header_starts_a_new_preamble() {
+        let content = "# aider chat started at 2026-01-01 10:00:00\n#### one\nreply one\n\
+```\nunclosed fence\n\
+# aider chat started at 2026-01-02 10:00:00\n#### two\nreply two\n";
+        let roles: Vec<String> = parse_history_messages(content)
+            .0
+            .into_iter()
+            .map(|m| m.role)
+            .collect();
+        assert_eq!(
+            roles,
+            ["system", "user", "assistant", "system", "user", "assistant"]
+        );
     }
 }

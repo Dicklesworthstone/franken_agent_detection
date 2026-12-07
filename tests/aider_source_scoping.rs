@@ -51,7 +51,7 @@ impl Fixture {
             let path = parent.join(HISTORY);
             std::fs::write(
                 &path,
-                format!("> User in {directory}\nAssistant in {directory}\n"),
+                format!("#### User in {directory}\nAssistant in {directory}\n"),
             )
             .unwrap();
             path
