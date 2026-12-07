@@ -69,7 +69,7 @@ pub use connectors::grok_bot::GrokBotConnector;
 #[cfg(feature = "hermes")]
 pub use connectors::hermes::HermesConnector;
 #[cfg(feature = "maka")]
-pub use connectors::maka::MakaConnector;
+pub use connectors::maka::{MakaConnector, is_maka_container};
 #[cfg(feature = "opencode")]
 pub use connectors::opencode::OpenCodeConnector;
 #[cfg(feature = "connectors")]

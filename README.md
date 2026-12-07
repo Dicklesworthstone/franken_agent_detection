@@ -1090,7 +1090,9 @@ in journal order, and associates recorded usage with the owning turn. It checks
 chunked records against their SHA-256 digests. Detection requires the session
 and migration tables. Deleted sessions are omitted and `CASS_SKIP_SUBAGENTS`
 filters child sessions. The database also contains capability grants and other
-operational data. Hosts must exclude the database and sidecars from raw mirroring.
+operational data. Hosts must exclude the database and sidecars from raw mirroring
+with `is_maka_container`, including renamed copies and sidecars selected under
+another provider. The connector accepts local sources only.
 Streaming delivers healthy sessions even when another session in the same
 workspace has damaged metadata or transcript records. Such a scan still returns
 an error identifying the failed session so the caller can retry it; consumer

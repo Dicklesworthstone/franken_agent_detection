@@ -89,7 +89,7 @@ opencode = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersyn
 alma = ["connectors", "dep:frankensqlite", "dep:asupersync", "dep:urlencoding", "serde_json/raw_value"]
 
 # Apache Maka desktop workspace transcripts, including SHA-256-verified chunks.
-maka = ["connectors", "dep:frankensqlite", "dep:asupersync", "dep:sha2"]
+maka = ["connectors", "dep:frankensqlite", "dep:asupersync", "dep:sha2", "dep:urlencoding"]
 t3code = ["connectors", "dep:frankensqlite", "dep:asupersync"]
 # ZCode CLI/Desktop: schema-admitted session SQLite (cass #573).
 zcode = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]

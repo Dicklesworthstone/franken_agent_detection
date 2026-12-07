@@ -6,14 +6,16 @@ mod records;
 mod store;
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
-use frankensqlite::compat::OpenFlags;
+use anyhow::{Context, Result, ensure};
+use frankensqlite::compat::{OpenFlags, RowExt};
 
-use super::source_read::SourceFailures;
+use super::source_read::{SourceFailures, SourceSnapshot};
 use super::sqlite_source::{SqliteSource, sidecar_path};
-use super::sqlite_sync::{Connection, open_with_flags};
+use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
 use super::utils::{excluded_scan_paths_from_env, path_is_excluded};
 use super::{
     Connector, DiscoveredSourceFile, ScanContext, ScanRoot, franken_detection_for_connector,
@@ -88,7 +90,10 @@ fn sources(roots: &[ScanRoot], ctx: Option<&ScanContext>) -> Result<Vec<SqliteSo
     let mut ordered: Vec<_> = roots.iter().collect();
     ordered.sort_by_key(|root| std::cmp::Reverse(root.path.components().count()));
     for root in ordered {
-        if root.origin.is_remote() || path_is_excluded(&root.path, &excluded) {
+        if root.origin.is_remote()
+            || root.mirrored_source_path.is_some()
+            || path_is_excluded(&root.path, &excluded)
+        {
             continue;
         }
         for path in selected_paths(&root.path, &excluded)? {
@@ -116,6 +121,170 @@ fn open(path: &Path) -> Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .with_context(|| format!("open Maka workspace {}", path.display()))
+}
+
+fn owning_database(path: &Path) -> Result<PathBuf> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Maka container candidate needs a UTF-8 filename")?;
+    Ok(["-wal", "-shm", "-journal"]
+        .into_iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| path.to_owned(), |name| path.with_file_name(name)))
+}
+
+fn native_location(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == DATABASE)
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(workspace_list)
+}
+
+fn guard_quiescent(path: &Path) -> Result<bool> {
+    let length = |suffix| -> Result<Option<u64>> {
+        let sidecar = sidecar_path(path, suffix);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(metadata) => {
+                ensure!(
+                    metadata.is_file(),
+                    "unexpected Maka sidecar {}",
+                    sidecar.display()
+                );
+                Ok(Some(metadata.len()))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("inspect {}", sidecar.display())),
+        }
+    };
+    ensure!(
+        length("-journal")?.unwrap_or(0) == 0,
+        "Maka rollback journal needs retry"
+    );
+    let wal = length("-wal")?.unwrap_or(0);
+    let shm = length("-shm")?;
+    ensure!(
+        wal == 0 || shm.is_some(),
+        "Maka WAL is missing its SHM; retry after the writer settles"
+    );
+    Ok(wal == 0 && shm.is_none())
+}
+
+fn container_schema(path: &Path) -> Result<bool> {
+    let source = SqliteSource::new(SLUG, ScanRoot::local(path.to_owned()), path.to_owned(), &[])
+        .context("expected a readable regular database file")?;
+    let snapshots = source
+        .files()
+        .map(SourceSnapshot::capture)
+        .collect::<Result<Vec<_>>>()?;
+    let verify = || -> Result<()> {
+        let current =
+            SqliteSource::new(SLUG, ScanRoot::local(path.to_owned()), path.to_owned(), &[])
+                .context("Maka database disappeared during classification; retry required")?;
+        ensure!(
+            current
+                .files()
+                .map(|file| &file.source_path)
+                .eq(source.files().map(|file| &file.source_path)),
+            "Maka sidecar bundle changed during classification; retry required"
+        );
+        for (file, snapshot) in source.files().zip(&snapshots) {
+            snapshot.check(&file.source_path)?;
+        }
+        Ok(())
+    };
+    let mut header = Vec::with_capacity(16);
+    fs::File::open(path)?.take(16).read_to_end(&mut header)?;
+    verify()?;
+    if header != b"SQLite format 3\0" {
+        return Ok(false);
+    }
+    let quiet = guard_quiescent(path)?;
+    let option = if quiet {
+        "immutable=1"
+    } else {
+        "readonly_shm=1"
+    };
+    let encoded = urlencoding::encode(path.to_str().context("Maka database path is not UTF-8")?);
+    let db = open_with_flags(
+        &format!("file:{encoded}?mode=ro&{option}"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    db.execute("PRAGMA query_only=ON")?;
+    db.read_transaction(|db| {
+        // Classify the container independently of supported transcript columns.
+        // Schema names suffice; operational rows and capability grants stay unread.
+        let kinds = db.query_map_collect(
+            "SELECT type FROM sqlite_master WHERE type IN ('table','view')
+             AND lower(name) IN ('session_metadata','session_messages')",
+            &[],
+            |row| row.get_typed::<String>(0),
+        )?;
+        verify()?;
+        ensure!(
+            guard_quiescent(path)? == quiet,
+            "Maka database activity changed during classification; retry required"
+        );
+        if kinds.is_empty() {
+            return Ok(false);
+        }
+        ensure!(
+            kinds.len() == 2 && kinds.iter().all(|kind| kind == "table"),
+            "ambiguous Maka session schema; keep this container out of raw mirroring"
+        );
+        Ok(true)
+    })
+}
+
+/// Check a database or `SQLite` sidecar before raw mirroring under any provider.
+/// Native `Maka/workspaces/<workspace>/runtime.sqlite` paths remain protected
+/// across schema changes. Renamed copies are identified by their session tables.
+///
+/// Errors indicate that the file could not be classified safely. Callers must
+/// withhold that candidate and retry, including incomplete or changing WAL bundles.
+pub fn is_maka_container(path: &Path) -> Result<bool> {
+    let owner = owning_database(path)?;
+    if native_location(&owner) {
+        return Ok(true);
+    }
+    // Resolve the selected leaf first: an alias may point directly at a WAL.
+    let resolved = match fs::canonicalize(path) {
+        Ok(resolved) => owning_database(&resolved)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // A deleted sidecar still belongs to its existing database. A
+            // direct dangling alias can retain the sidecar's original name.
+            match fs::read_link(path) {
+                Ok(target) => {
+                    let target = if target.is_absolute() {
+                        target
+                    } else {
+                        path.parent().unwrap_or_else(|| Path::new(".")).join(target)
+                    };
+                    owning_database(&target)?
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                    ) =>
+                {
+                    owner
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if native_location(&resolved) {
+        return Ok(true);
+    }
+    let canonical = fs::canonicalize(resolved)?;
+    if native_location(&canonical) {
+        return Ok(true);
+    }
+    container_schema(&canonical)
 }
 
 pub(crate) fn detect_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
