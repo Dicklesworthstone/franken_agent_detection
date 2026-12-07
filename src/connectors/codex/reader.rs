@@ -44,11 +44,73 @@ fn admit_rollout_len(len: u64, budget: u64) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) struct RolloutReader<'a> {
+/// Keep the opened object alive through conversation delivery. A path-only
+/// size/mtime receipt can accidentally certify a same-sized replacement.
+pub(super) struct RolloutSnapshot<'a> {
     path: &'a Path,
-    /// The opened file, for the end-of-read snapshot check.
     file: File,
     before: Metadata,
+}
+
+impl<'a> RolloutSnapshot<'a> {
+    pub(super) fn open(path: &'a Path) -> Result<Self> {
+        let file =
+            File::open(path).with_context(|| format!("open Codex rollout {}", path.display()))?;
+        let before = file.metadata().context("inspect opened Codex rollout")?;
+        if !before.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Codex rollout is not a regular file",
+            )
+            .into());
+        }
+        Ok(Self { path, file, before })
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        let after = self
+            .file
+            .metadata()
+            .context("recheck opened Codex rollout")?;
+        let named = fs::metadata(self.path).context("recheck Codex rollout path")?;
+        if !same_snapshot(&self.before, &after)? || !same_snapshot(&self.before, &named)? {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Codex rollout changed while reading; retry this source",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Legacy JSON has the same opened-source guarantees as JSONL. Bound the
+    /// handle at its admitted length, even if a writer keeps appending.
+    pub(super) fn read_legacy(&self) -> Result<Option<String>> {
+        if self.before.len() > MAX_SCAN_FILE_BYTES {
+            return Ok(None);
+        }
+        let mut content = String::new();
+        let count = self
+            .file
+            .try_clone()
+            .context("duplicate opened Codex rollout handle")?
+            .take(self.before.len())
+            .read_to_string(&mut content)
+            .with_context(|| format!("read legacy Codex rollout {}", self.path.display()))?;
+        if count as u64 != self.before.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Codex rollout was truncated while reading; retry this source",
+            )
+            .into());
+        }
+        self.validate()?;
+        Ok(Some(content))
+    }
+}
+
+pub(super) struct RolloutReader<'a> {
+    snapshot: RolloutSnapshot<'a>,
     /// A compressed rollout's records are its decoded text, so the decoder's
     /// clean end, not the file length, says the whole file was read.
     compressed: bool,
@@ -62,24 +124,16 @@ impl<'a> RolloutReader<'a> {
         compressed: bool,
         progress_tick: Option<&'a (dyn Fn() + Send + Sync)>,
     ) -> Result<Self> {
-        let file =
-            File::open(path).with_context(|| format!("open Codex rollout {}", path.display()))?;
-        let before = file.metadata().context("inspect opened Codex rollout")?;
-        if !before.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Codex rollout is not a regular file",
-            )
-            .into());
-        }
+        let snapshot = RolloutSnapshot::open(path)?;
         let budget = codex_rollout_byte_budget();
-        admit_rollout_len(before.len(), budget)?;
+        admit_rollout_len(snapshot.before.len(), budget)?;
         // Bound the underlying reader, not the result of read_line: even a
         // newline-free record or a concurrent appender cannot grow it forever.
-        let source = file
+        let source = snapshot
+            .file
             .try_clone()
             .context("duplicate opened Codex rollout handle")?
-            .take(before.len());
+            .take(snapshot.before.len());
         let input: Box<dyn BufRead + 'a> = if compressed {
             Box::new(
                 compressed_input(source, budget)
@@ -89,9 +143,7 @@ impl<'a> RolloutReader<'a> {
             Box::new(BufReader::new(source))
         };
         Ok(Self {
-            path,
-            file,
-            before,
+            snapshot,
             compressed,
             records: Records::new(input, progress_tick),
             finished: false,
@@ -105,7 +157,7 @@ impl<'a> RolloutReader<'a> {
         let record = self
             .records
             .next_record()
-            .with_context(|| format!("read Codex rollout {}", self.path.display()))?;
+            .with_context(|| format!("read Codex rollout {}", self.snapshot.path.display()))?;
         if record.is_none() {
             // The caller accumulates a source privately until this validated
             // EOF. Nothing from a failed source may reach its consumer sink.
@@ -120,7 +172,8 @@ impl<'a> RolloutReader<'a> {
         recovery: Option<fn(&Path) -> bool>,
     ) -> Self {
         if !self.compressed {
-            self.records.incomplete_tail_recovery = recovery.map(|policy| (self.path, policy));
+            self.records.incomplete_tail_recovery =
+                recovery.map(|policy| (self.snapshot.path, policy));
         }
         self
     }
@@ -128,26 +181,19 @@ impl<'a> RolloutReader<'a> {
     fn validate_snapshot(&self) -> Result<()> {
         // The decoder ends cleanly only after a complete frame with no input
         // left, so a compressed rollout cut short has already failed.
-        if !self.compressed && self.records.bytes_read != self.before.len() {
+        if !self.compressed && self.records.bytes_read != self.snapshot.before.len() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "Codex rollout was truncated while reading; retry this source",
             )
             .into());
         }
-        let after = self
-            .file
-            .metadata()
-            .context("recheck opened Codex rollout")?;
-        let named = fs::metadata(self.path).context("recheck Codex rollout path")?;
-        if !same_snapshot(&self.before, &after)? || !same_snapshot(&self.before, &named)? {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Codex rollout changed while reading; retry this source",
-            )
-            .into());
-        }
-        Ok(())
+        self.snapshot.validate()
+    }
+
+    pub(super) fn into_snapshot(self) -> RolloutSnapshot<'a> {
+        debug_assert!(self.finished);
+        self.snapshot
     }
 }
 
@@ -276,8 +322,13 @@ fn same_snapshot(before: &Metadata, after: &Metadata) -> io::Result<bool> {
     #[cfg(unix)]
     let same = {
         use std::os::unix::fs::MetadataExt;
-        same && before.dev() == after.dev() && before.ino() == after.ino()
+        same && before.dev() == after.dev()
+            && before.ino() == after.ino()
+            && before.ctime() == after.ctime()
+            && before.ctime_nsec() == after.ctime_nsec()
     };
+    #[cfg(not(unix))]
+    let same = same && before.created().ok() == after.created().ok();
     Ok(same)
 }
 

@@ -27,7 +27,7 @@ use super::scan::{
 };
 use super::utils::{
     dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, is_injected_context_message,
-    path_is_excluded, read_capped,
+    path_is_excluded,
 };
 use super::{
     Connector, extract_invocations_from_content_blocks, flatten_content,
@@ -759,6 +759,7 @@ fn scan_codex_with_hooks(
             let mut model_context = ModelContext::default();
             let mut native_history = completed_items::NativeHistory::default();
 
+            let snapshot;
             if matches!(
                 format,
                 RolloutFormat::Jsonl | RolloutFormat::CompressedJsonl
@@ -1174,13 +1175,21 @@ fn scan_codex_with_hooks(
                         native_history.observe_message(next_message + offset, message);
                     }
                 }
+                snapshot = reader.into_snapshot();
                 user_prompts.finish(&mut messages);
                 completed_items::coalesce(&mut messages);
                 crate::types::reindex_messages(&mut messages);
             } else {
                 // Legacy single-file rollouts can be huge; enforce the
                 // project's 100MB scan cap (chatgpt policy).
-                let content = match read_capped(&file) {
+                snapshot = match reader::RolloutSnapshot::open(&file) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        read_failures.record(&file, error);
+                        continue;
+                    }
+                };
+                let content = match snapshot.read_legacy() {
                     Ok(Some(content)) => content,
                     Ok(None) => {
                         tracing::warn!(
@@ -1190,7 +1199,7 @@ fn scan_codex_with_hooks(
                         continue;
                     }
                     Err(error) => {
-                        read_failures.record(&file, error.into());
+                        read_failures.record(&file, error);
                         continue;
                     }
                 };
@@ -1198,7 +1207,15 @@ fn scan_codex_with_hooks(
                 let content = content.trim_start_matches('\u{feff}');
                 let val: Value = match serde_json::from_str(content) {
                     Ok(v) => v,
-                    Err(_) => continue,
+                    Err(_) => {
+                        // Malformed historical JSON stays skippable, but a
+                        // changed source must be retried even when its old
+                        // snapshot could not be parsed.
+                        if let Err(error) = snapshot.validate() {
+                            read_failures.record(&file, error);
+                        }
+                        continue;
+                    }
                 };
 
                 session_cwd = val
@@ -1244,6 +1261,10 @@ fn scan_codex_with_hooks(
                 crate::types::reindex_messages(&mut messages);
             }
 
+            if let Err(error) = snapshot.validate() {
+                read_failures.record(&file, error);
+                continue;
+            }
             if messages.is_empty() {
                 continue;
             }
@@ -1285,8 +1306,9 @@ fn scan_codex_with_hooks(
             on_conversation(conv)?;
 
             // Source complete: the rollout's conversation was delivered.
-            // Withheld when the file changed while being parsed.
-            if !discovered.fs_metadata_changed() {
+            // Validate the opened object as well as the public receipt fields.
+            // A callback may have replaced a file while preserving size/mtime.
+            if snapshot.validate().is_ok() && !discovered.fs_metadata_changed() {
                 hooks.complete(&SourceCompletion {
                     source: discovered,
                     required_sidecars: Vec::new(),
