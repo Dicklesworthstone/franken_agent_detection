@@ -469,3 +469,80 @@ fn exclusions_cover_fallback_summary_and_group_cwd_before_parsing() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn home_copies_read_only_the_admitted_grok_store() {
+    const CHILD: &str = "FAD_GROK_HOME_COPY_TEST";
+    if let Some(directory) = std::env::var_os(CHILD) {
+        let temp = PathBuf::from(directory);
+        let connector = GrokConnector::new();
+        for (container, source, copied) in [
+            ("basename", "/home/operator", "basename/operator"),
+            ("contents", "/home/operator/", "contents"),
+        ] {
+            let root = ScanRoot::remote(temp.join(container), Origin::remote("host"), None)
+                .with_mirrored_source_path(source)
+                .with_rewrite("/remote", "/mapped");
+            let ctx = ScanContext::with_roots(PathBuf::new(), vec![root], None);
+            let expected = temp
+                .join(copied)
+                .join(".grok/sessions")
+                .join(GROUP)
+                .join("keep/updates.jsonl");
+            let discovered = connector.discover_source_files(&ctx).unwrap();
+            assert_eq!(discovered.len(), 1, "{source}");
+            assert_eq!(discovered[0].source_path, expected);
+            let histories = connector.scan(&ctx).unwrap();
+            assert_eq!(histories.len(), 1);
+            assert_eq!(histories[0].external_id.as_deref(), Some("keep"));
+            assert_eq!(histories[0].source_path, expected);
+            assert_eq!(
+                histories[0].workspace.as_deref(),
+                Some(Path::new("/mapped/project"))
+            );
+        }
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let mut excluded = Vec::new();
+    for copied in ["basename/operator", "contents"] {
+        let group = temp.path().join(copied).join(".grok/sessions").join(GROUP);
+        transcript(&group, "keep");
+        excluded.push(transcript(&group, "excluded"));
+        transcript(
+            &temp.path().join(copied).join(".other/sessions/group"),
+            "unrelated",
+        );
+        #[cfg(unix)]
+        {
+            let outside = transcript(&temp.path().join("unselected"), "outside");
+            std::os::unix::fs::symlink(outside, group.join("linked")).unwrap();
+        }
+    }
+    transcript(
+        &temp.path().join("basename/.grok/sessions/group"),
+        "transport-sibling",
+    );
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "home_copies_read_only_the_admitted_grok_store",
+            "--nocapture",
+        ])
+        .env(CHILD, temp.path())
+        .env(
+            "CASS_EXCLUDE_PATHS",
+            excluded
+                .iter()
+                .map(|path| path.to_str().unwrap())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -65,6 +65,7 @@ use crate::types::{
 
 /// Normalized agent slug emitted for every Grok Build conversation.
 const AGENT_SLUG: &str = "grok";
+const SESSION_STORE: &[&str] = &[".grok", "sessions"];
 
 /// Connector for xAI's Grok Build (`grok`) coding agent.
 pub struct GrokConnector;
@@ -203,46 +204,72 @@ fn source_identity(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// A qualified copy cannot borrow .cwd from outside its copied subtree.
+/// Original names supply identity, while the local copy bounds filesystem reads.
 struct GrokRoot {
     root: ScanRoot,
-    metadata_boundary: Option<PathBuf>,
+    copy_boundary: Option<PathBuf>,
     original_group: Option<String>,
+    original_session: Option<String>,
 }
 
 impl GrokRoot {
     fn local(path: PathBuf) -> Self {
         Self {
             root: ScanRoot::local(path),
-            metadata_boundary: None,
+            copy_boundary: None,
             original_group: None,
+            original_session: None,
         }
     }
 
     fn from_scan_root(root: &ScanRoot) -> Option<Self> {
-        if root.origin.is_remote()
-            && let Some(source) = root.mirrored_source_path.as_deref()
-        {
-            let path = root.mirrored_store(&[".grok", "sessions"])?;
-            let parts: Vec<_> = source
-                .split(['/', '\\'])
-                .filter(|part| !part.is_empty())
-                .collect();
-            let original_group = parts
-                .windows(2)
-                .position(|pair| pair == [".grok", "sessions"])
-                .and_then(|index| parts.get(index + 2))
-                .map(|group| (*group).to_string());
+        if root.origin.is_remote() && root.mirrored_source_path.is_some() {
+            let suffix = root
+                .mirrored_source_suffix(SESSION_STORE)
+                .unwrap_or_default();
+            let selected = match suffix.as_slice() {
+                [_, _, "updates.jsonl" | "chat_history.jsonl"] => {
+                    root.mirrored_file_in_store(SESSION_STORE)?
+                }
+                [] | [_] | [_, _] => root.with_path(root.mirrored_store(SESSION_STORE)?),
+                _ => return None,
+            };
             return Some(Self {
-                root: root.with_path(path.clone()),
-                metadata_boundary: Some(source_identity(&path)),
-                original_group,
+                copy_boundary: Some(source_identity(&selected.path)),
+                root: selected,
+                original_group: suffix.first().map(|name| (*name).to_owned()),
+                original_session: suffix.get(1).map(|name| (*name).to_owned()),
             });
         }
         Some(Self {
             root: root.clone(),
-            metadata_boundary: None,
+            copy_boundary: None,
             original_group: None,
+            original_session: None,
+        })
+    }
+
+    fn session_dirs(&self) -> Vec<PathBuf> {
+        if self.original_session.is_some() {
+            // A copied session (including a contents-only copy) is terminal.
+            // For a lone transcript its containing directory is transport only.
+            if self.root.mirrored_source_path.is_some() {
+                return self
+                    .root
+                    .path
+                    .parent()
+                    .map(Path::to_owned)
+                    .into_iter()
+                    .collect();
+            }
+            return vec![self.root.path.clone()];
+        }
+        GrokConnector::session_dirs(&self.root.path)
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.copy_boundary.as_ref().is_none_or(|boundary| {
+            path.starts_with(&self.root.path) && source_identity(path).starts_with(boundary)
         })
     }
 }
@@ -255,38 +282,36 @@ struct SessionFiles {
     summary: Option<PathBuf>,
     cwd: Option<PathBuf>,
     original_group: Option<String>,
+    original_session: Option<String>,
 }
 
 impl SessionFiles {
     fn select(directory: &Path, root: &GrokRoot, excluded: &[PathBuf]) -> Option<Self> {
         let updates = directory.join("updates.jsonl");
-        if path_is_excluded(directory, excluded) || path_is_excluded(&updates, excluded) {
+        if path_is_excluded(directory, excluded)
+            || (root.contains(&updates) && path_is_excluded(&updates, excluded))
+        {
             return None;
         }
-        let admitted =
-            |path: PathBuf| (path.is_file() && !path_is_excluded(&path, excluded)).then_some(path);
+        let admitted = |path: PathBuf| {
+            (root.contains(&path) && path.is_file() && !path_is_excluded(&path, excluded))
+                .then_some(path)
+        };
         let updates = admitted(updates);
         let history = admitted(directory.join("chat_history.jsonl"));
         if updates.is_none() && history.is_none() {
             return None;
         }
-        let cwd = directory.parent().and_then(|group| {
-            let path = group.join(".cwd");
-            if root
-                .metadata_boundary
-                .as_ref()
-                .is_some_and(|boundary| !source_identity(group).starts_with(boundary))
-            {
-                return None;
-            }
-            admitted(path)
-        });
+        let cwd = directory
+            .parent()
+            .and_then(|group| admitted(group.join(".cwd")));
         Some(Self {
             updates,
             history,
             summary: admitted(directory.join("summary.json")),
             cwd,
             original_group: root.original_group.clone(),
+            original_session: root.original_session.clone(),
         })
     }
 
@@ -359,7 +384,7 @@ fn selected_sessions(ctx: &ScanContext) -> Result<Vec<SelectedSession>> {
         let event = GrokConnector::file_event_scope(&root.root.path);
         let scope = event.map_or(root.root.path.as_path(), |(scope, _)| scope);
         let priority = (source_identity(scope).components().count(), event.is_some());
-        for directory in GrokConnector::session_dirs(&root.root.path) {
+        for directory in root.session_dirs() {
             let Some(files) = SessionFiles::select(&directory, &root, &excluded) else {
                 continue;
             };
@@ -906,6 +931,7 @@ fn parse_session_with_readers<R: BufRead>(
         .and_then(|s| s.pointer("/info/id"))
         .and_then(Value::as_str)
         .map(String::from)
+        .or_else(|| files.original_session.clone())
         .or_else(|| {
             session_dir
                 .file_name()
