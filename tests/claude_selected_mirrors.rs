@@ -107,6 +107,7 @@ fn assert_transcript(root: ScanRoot, file: &Path, expected_id: &str, parent: Opt
 fn selected_project_subtrees_preserve_full_store_identity_across_copy_layouts() {
     for store in [
         ".claude/projects",
+        ".config/claude/projects",
         ".config/claude-code/projects",
         "custom-xdg/claude-code/projects",
     ] {
@@ -197,6 +198,8 @@ fn application_store_and_home_copies_expand_only_known_session_stores() {
         ("~/.claude", "projects/project/main.jsonl"),
         ("~/.claude/projects", "project/main.jsonl"),
         ("~/.config", "claude-code/projects/project/main.jsonl"),
+        ("~/.config/claude", "projects/project/main.jsonl"),
+        ("/home/alice", ".config/claude/projects/project/main.jsonl"),
         ("/custom/xdg/claude-code", "projects/project/main.jsonl"),
         ("/home/alice", ".claude/projects/project/main.jsonl"),
         (
@@ -451,4 +454,149 @@ fn exclusions_and_overlapping_selections_match_discovery_and_streaming() {
     let connector = ClaudeCodeConnector::new();
     assert_eq!(connector.discover_source_files(&ctx).unwrap().len(), 1);
     assert_eq!(connector.scan(&ctx).unwrap().len(), 1);
+}
+
+#[test]
+fn local_profiles_projects_and_watch_roots_share_the_same_transcript_identity() {
+    let connector = ClaudeCodeConnector::new();
+    let temp = tempfile::tempdir().unwrap();
+    for name in [".claude", ".config/claude", ".config/claude-code"] {
+        let profile = temp.path().join(name);
+        let projects = profile.join("projects");
+        // A nested project may itself be named "projects".
+        let project = projects.join("project-a").join("projects");
+        let file = project.join("main.jsonl");
+        put(&file);
+        put(&profile.join("plugins/unrelated.jsonl"));
+        fs::write(profile.join(".credentials.json"), b"{}").unwrap();
+        for selection in [&profile, &projects, &project, &file] {
+            for ctx in [
+                ScanContext::local_default(selection.clone(), None),
+                context(ScanRoot::local(selection.clone())),
+            ] {
+                let sources = connector.discover_source_files(&ctx).unwrap();
+                assert_eq!(sources.len(), 1, "{ctx:?}");
+                assert_eq!(sources[0].source_path, file);
+                let rows = connector.scan(&ctx).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    rows[0].external_id.as_deref().map(Path::new),
+                    Some(Path::new("project-a/projects/main.jsonl"))
+                );
+                let mut completions = Vec::new();
+                connector
+                    .scan_with_source_boundaries(
+                        &ctx,
+                        &mut SourceScanHooks {
+                            should_scan_source: None,
+                            on_source_complete: Some(&mut |completion| {
+                                completions.push(completion.source.clone());
+                                Ok(())
+                            }),
+                        },
+                        &mut |_| Ok(()),
+                    )
+                    .unwrap();
+                assert_eq!(completions, sources);
+            }
+        }
+    }
+}
+
+#[test]
+fn custom_export_directories_keep_their_selected_root_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("my-repository/claude-code");
+    let file = root.join("sample/session.jsonl");
+    put(&file);
+    let ctx = context(ScanRoot::local(root));
+    let rows = ClaudeCodeConnector::new().scan(&ctx).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].source_path, file);
+    assert_eq!(
+        rows[0].external_id.as_deref().map(Path::new),
+        Some(Path::new("sample/session.jsonl"))
+    );
+}
+
+#[test]
+fn remote_probe_roots_select_claude_transcript_directories() {
+    let (_, roots) = franken_agent_detection::default_probe_paths_tilde()
+        .into_iter()
+        .find(|(slug, _)| *slug == "claude")
+        .unwrap();
+    for store in [
+        "~/.claude/projects",
+        "~/.config/claude/projects",
+        "~/.config/claude-code/projects",
+    ] {
+        assert!(roots.iter().any(|root| root == store));
+    }
+    assert!(!roots.iter().any(|root| matches!(
+        root.as_str(),
+        "~/.claude" | "~/.config/claude" | "~/.config/claude-code"
+    )));
+}
+
+#[cfg(unix)]
+#[test]
+fn automatic_scans_and_detected_roots_agree_for_legacy_and_redirected_profiles() {
+    const EXPECTED: &str = "FAD_CLAUDE_DETECTED_TRANSCRIPT";
+    if let Some(file) = std::env::var_os(EXPECTED) {
+        let file = PathBuf::from(file);
+        let connector = ClaudeCodeConnector::new();
+        let detection = connector.detect();
+        assert!(detection.detected);
+        // An ordinary indexer data directory requests automatic discovery.
+        for path in std::iter::once(PathBuf::from("indexer-data")).chain(detection.root_paths) {
+            let ctx = ScanContext::local_default(path, None);
+            let sources = connector.discover_source_files(&ctx).unwrap();
+            assert_eq!(sources.len(), 1, "{ctx:?}");
+            assert_eq!(sources[0].source_path, file);
+            let rows = connector.scan(&ctx).unwrap();
+            assert_eq!(rows.len(), 1, "{ctx:?}");
+            assert_eq!(rows[0].source_path, file);
+            assert_eq!(rows[0].external_id.as_deref(), Some("project/main.jsonl"));
+        }
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    for (name, layout) in [
+        ("legacy", ".config/claude"),
+        ("default-xdg", ".config/claude-code"),
+        ("xdg", "custom-xdg/claude-code"),
+        ("redirected", "account-a"),
+    ] {
+        let home = temp.path().join(name);
+        let profile = home.join(layout);
+        let file = profile.join("projects/project/main.jsonl");
+        put(&file);
+        put(&profile.join("plugins/unrelated.jsonl"));
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "automatic_scans_and_detected_roots_agree_for_legacy_and_redirected_profiles",
+            ])
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CASS_EXCLUDE_PATHS")
+            .env(EXPECTED, &file);
+        if name == "redirected" {
+            put(&home.join(".claude/projects/unselected/other.jsonl"));
+            command.env("CLAUDE_CONFIG_DIR", profile);
+        } else if name == "xdg" {
+            command.env("XDG_CONFIG_HOME", home.join("custom-xdg"));
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

@@ -909,6 +909,10 @@ fn claude_default_probe_roots(
     };
     out.push(home.join(".claude"));
     out.push(home.join(".config").join("claude"));
+    let default_xdg = home.join(".config/claude-code");
+    if !out.contains(&default_xdg) {
+        out.push(default_xdg);
+    }
     let claude_support = home
         .join("Library")
         .join("Application Support")
@@ -1887,8 +1891,8 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
                 ])],
                 "claude" => vec![
                     tilde(&[".claude", "projects"]),
-                    tilde(&[".claude"]),
-                    tilde(&[".config", "claude"]),
+                    tilde(&[".config", "claude", "projects"]),
+                    tilde(&[".config", "claude-code", "projects"]),
                     tilde(&[
                         "Library",
                         "Application Support",

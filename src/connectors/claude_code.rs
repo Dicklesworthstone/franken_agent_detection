@@ -133,6 +133,10 @@ impl ClaudeCodeConnector {
             || PathBuf::from(".claude/projects"),
             |home| home.join(".claude/projects"),
         ));
+        if let Some(home) = home_dir {
+            roots.push(home.join(".config/claude/projects"));
+            roots.push(home.join(".config/claude-code/projects"));
+        }
         roots.extend(Self::desktop_session_roots_resolved(home_dir));
         roots.sort();
         roots.dedup();
@@ -249,11 +253,34 @@ impl ClaudeCodeConnector {
     }
 
     fn source_roots(ctx: &ScanContext) -> Vec<SessionRoot> {
-        let looks_like_root = |path: &PathBuf| path.join("projects").exists();
+        let configured = env_path_nonempty("CLAUDE_CONFIG_DIR");
+        let xdg = env_path_nonempty("XDG_CONFIG_HOME").map(|base| base.join("claude-code"));
+        let profile = |path: &Path| {
+            Some(path) == configured.as_deref()
+                || path.ends_with(".claude")
+                || Some(path) == xdg.as_deref()
+                || path.ends_with(".config/claude-code")
+                || path.ends_with(".config/claude")
+        };
+        // Take the outermost qualified store: a project or session directory
+        // may itself have a name such as ".claude" or "projects".
+        let projects = |path: &Path| {
+            path.ancestors()
+                .filter(|ancestor| {
+                    ancestor.ends_with("projects") && ancestor.parent().is_some_and(&profile)
+                })
+                .last()
+                .map(Path::to_owned)
+        };
 
-        let roots: Vec<ScanRoot> = if ctx.use_default_detection() {
-            if looks_like_root(&ctx.data_dir) {
-                vec![ScanRoot::local(ctx.data_dir.clone())]
+        let roots = if ctx.use_default_detection() {
+            let path = &ctx.data_dir;
+            if profile(path)
+                || projects(path).is_some()
+                || Self::path_is_desktop_sidecar(path)
+                || path.join("projects").is_dir()
+            {
+                vec![ScanRoot::local(path.clone())]
             } else {
                 Self::projects_root_candidates()
                     .into_iter()
@@ -267,7 +294,17 @@ impl ClaudeCodeConnector {
         let mut roots: Vec<_> = roots
             .into_iter()
             .flat_map(|root| {
-                mirror::selected(&root).unwrap_or_else(|| vec![SessionRoot::native(root)])
+                mirror::selected(&root).unwrap_or_else(|| {
+                    let store = projects(&root.path);
+                    // A profile also contains credentials, settings, plugins
+                    // and other unrelated JSON. Only projects holds history.
+                    let root = if store.is_none() && profile(&root.path) {
+                        root.with_path(root.path.join("projects"))
+                    } else {
+                        root
+                    };
+                    vec![SessionRoot::native(root, store)]
+                })
             })
             .collect();
         roots.sort_by(|a, b| a.root.path.cmp(&b.root.path));
@@ -1196,12 +1233,10 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
-    /// Create a test-ready Claude directory structure.
-    /// Includes a `projects` marker subdir so `looks_like_root()` returns true
-    /// and the connector scans only the temp dir instead of the real ~/.claude/projects.
+    /// A native transcript store scoped to the temporary installation.
     fn make_test_claude_dir(base: &std::path::Path) -> PathBuf {
-        let claude_dir = base.join(".claude");
-        fs::create_dir_all(claude_dir.join("projects")).unwrap();
+        let claude_dir = base.join(".claude/projects");
+        fs::create_dir_all(&claude_dir).unwrap();
         claude_dir
     }
 
@@ -1220,7 +1255,6 @@ mod tests {
         let base = TempDir::new().unwrap();
         let claude_dir = make_test_claude_dir(base.path());
         let session_dir = claude_dir
-            .join("projects")
             .join("-data-projects-demo")
             .join("11111111-2222-3333-4444-555555555555");
         let subagents = session_dir
@@ -1252,10 +1286,7 @@ mod tests {
     fn scan_prefers_ai_title_over_first_line_truncation() {
         let base = TempDir::new().unwrap();
         let claude_dir = make_test_claude_dir(base.path());
-        let session_dir = claude_dir
-            .join("projects")
-            .join("-data-projects-demo")
-            .join("aaaa-bbbb");
+        let session_dir = claude_dir.join("-data-projects-demo").join("aaaa-bbbb");
         fs::create_dir_all(&session_dir).unwrap();
         fs::write(
             session_dir.join("cccc-dddd.jsonl"),
@@ -2747,7 +2778,7 @@ mod tests {
     fn scan_with_explicit_file_only_reads_that_file_and_keeps_projects_relative_external_id() {
         let dir = TempDir::new().unwrap();
         let claude_dir = make_test_claude_dir(dir.path());
-        let project_dir = claude_dir.join("projects").join("project-a");
+        let project_dir = claude_dir.join("project-a");
         fs::create_dir_all(project_dir.join("subagents")).unwrap();
 
         let target_file = project_dir.join("target.jsonl");

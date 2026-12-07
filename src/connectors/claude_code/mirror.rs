@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use super::{ClaudeCodeConnector, ScanRoot};
 
 const PROJECTS: &[&str] = &[".claude", "projects"];
+const LEGACY_CONFIG_PROJECTS: &[&str] = &[".config", "claude", "projects"];
 const XDG_PROJECTS: &[&str] = &["claude-code", "projects"];
 const DEFAULT_XDG_PROJECTS: &[&str] = &[".config", "claude-code", "projects"];
 const DESKTOP: &[&str] = &[
@@ -29,9 +30,10 @@ pub(super) struct SessionRoot {
 }
 
 impl SessionRoot {
-    pub(super) fn native(root: ScanRoot) -> Self {
-        // Keep existing local identities, including configured/custom stores.
-        let identity_root = if root.path.is_file() {
+    pub(super) fn native(root: ScanRoot, projects: Option<PathBuf>) -> Self {
+        let identity_root = if let Some(projects) = projects {
+            projects
+        } else if root.path.is_file() {
             ClaudeCodeConnector::projects_root_for_explicit_file(&root.path)
                 .or_else(|| root.path.parent().map(Path::to_path_buf))
                 .unwrap_or_else(|| root.path.clone())
@@ -101,6 +103,7 @@ fn resolve(root: &ScanRoot, source: &str) -> Vec<SessionRoot> {
         .with_mirrored_source_path(source.replace('\\', "/"));
     let stores = [
         (PROJECTS, false),
+        (LEGACY_CONFIG_PROJECTS, false),
         (XDG_PROJECTS, false),
         (DESKTOP, true),
         (LOCAL_AGENT, true),
@@ -155,6 +158,7 @@ fn resolve(root: &ScanRoot, source: &str) -> Vec<SessionRoot> {
     let mut roots = Vec::new();
     for (store, desktop) in [
         (PROJECTS, false),
+        (LEGACY_CONFIG_PROJECTS, false),
         (DEFAULT_XDG_PROJECTS, false),
         (XDG_PROJECTS, false),
         (DESKTOP, true),

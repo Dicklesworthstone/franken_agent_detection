@@ -158,7 +158,7 @@ fn supports_home_mirror(store: &[&str]) -> bool {
             store,
             [".codex", "sessions" | "archived_sessions"]
                 | [".claude", "projects"]
-                | [".config", "claude-code", "projects"]
+                | [".config", "claude-code" | "claude", "projects"]
                 | [
                     "Library",
                     "Application Support",
