@@ -158,6 +158,7 @@ fn supports_home_mirror(store: &[&str]) -> bool {
             store,
             [".hermes"]
                 | [".codex", "sessions" | "archived_sessions"]
+                | [".windsurf", "transcripts"]
                 | [".gemini", "tmp"]
                 | [".cache", ".gemini", "tmp"]
                 | [".claude", "projects"]

@@ -102,7 +102,7 @@ pub use connectors::{
     normalize_model, omp::OmpConnector, openclaw::OpenClawConnector, openhands::OpenHandsConnector,
     parse_timestamp, percent_decode_utf8, pi_agent::PiAgentConnector,
     pi_durable::PiDurableConnector, prime_agent::PrimeAgentConnector, qwen::QwenConnector,
-    token_extraction, unwrap_skill_invocations, vibe::VibeConnector,
+    token_extraction, unwrap_skill_invocations, vibe::VibeConnector, windsurf::WindsurfConnector,
 };
 
 use serde::{Deserialize, Serialize};
@@ -1430,6 +1430,7 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
             maybe_push(&mut out, &[".vibe", "logs", "session"]);
         }
         "windsurf" => {
+            maybe_push(&mut out, &[".windsurf", "transcripts"]);
             maybe_push(&mut out, &[".windsurf"]);
             maybe_push(&mut out, &[".config", "windsurf"]);
         }
@@ -2239,7 +2240,11 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
                     tilde(&[".qwen"]),
                 ],
                 "vibe" => vec![tilde(&[".vibe", "logs", "session"]), tilde(&[".vibe"])],
-                "windsurf" => vec![tilde(&[".windsurf"]), tilde(&[".config", "windsurf"])],
+                "windsurf" => vec![
+                    tilde(&[".windsurf", "transcripts"]),
+                    tilde(&[".windsurf"]),
+                    tilde(&[".config", "windsurf"]),
+                ],
                 _ => vec![],
             };
             (slug, paths)
@@ -2937,21 +2942,9 @@ mod tests {
         }
 
         // 4. The compiled factory registry covers every scanning connector.
-        // Detection-only slugs (no scan implementation) are enumerated so a
-        // new full connector can't be forgotten: add it to
-        // `get_connector_factories` or to this allowlist. Connectors that
-        // live behind their own cargo feature (SQLite/crypto deps) register
-        // only when compiled in, so they are checked against `cfg!` rather
-        // than assumed present — this leg must hold for `--features
-        // connectors`, `--all-features`, and every mix in between. The
-        // factory list itself only exists with `connectors` (`default = []`),
-        // so the leg is gated; checks 1-3 still run under a plain
-        // `cargo test`.
+        // Connectors with optional dependencies register when their feature is enabled.
         #[cfg(feature = "connectors")]
         {
-            // Slugs with no scan implementation at all (no module under
-            // `connectors/`). Everything else must register a factory.
-            let detection_only: HashSet<&str> = HashSet::from(["windsurf"]);
             let feature_gated: HashMap<&str, bool> = HashMap::from([
                 ("alma", cfg!(feature = "alma")),
                 ("codebuff", cfg!(feature = "codebuff")),
@@ -2985,13 +2978,6 @@ mod tests {
                 );
             }
             for slug in KNOWN_CONNECTORS {
-                if detection_only.contains(slug) {
-                    assert!(
-                        !factory_slugs.contains(slug),
-                        "connector {slug} has a factory and must leave the detection-only allowlist"
-                    );
-                    continue;
-                }
                 match feature_gated.get(slug) {
                     Some(false) => assert!(
                         !factory_slugs.contains(slug),

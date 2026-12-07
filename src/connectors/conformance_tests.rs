@@ -907,6 +907,14 @@ mod conformance {
                     r
                 }
                 "craft_agent" => manifest.join("fixtures/craft_agent"),
+                "windsurf" => {
+                    let root = base.join(".windsurf/transcripts");
+                    write_fixture_file(
+                        &root.join("trajectory.jsonl"),
+                        r#"{"type":"user_input","status":"done","user_input":{"user_response":"Hello Cascade"}}"#,
+                    );
+                    root
+                }
                 "mcode" => {
                     let dir = base.join("minimax-session");
                     write_fixture_file(
@@ -1557,7 +1565,7 @@ mod conformance {
                             r.with_agent_rewrite(
                                 orig_ws,
                                 "/wrong-agent-workspace",
-                                vec!["windsurf".to_string()],
+                                vec!["unrelated-agent".to_string()],
                             )
                             .with_agent_rewrite(
                                 orig_ws,

@@ -1511,6 +1511,18 @@ pub fn extract_tokens_for_agent(
     let resolved_slug = crate::canonical_connector_slug(agent_slug).unwrap_or(agent_slug);
     let extracted = match resolved_slug {
         "claude_code" | "claude" => extract_claude_code_tokens(extra),
+        "windsurf" => {
+            let invoked = role == "assistant"
+                && extra
+                    .pointer("/cass/tool_call_count")
+                    .and_then(Value::as_u64)
+                    == Some(1);
+            ExtractedTokenUsage {
+                has_tool_calls: invoked,
+                tool_call_count: u32::from(invoked),
+                ..Default::default()
+            }
+        }
         "codex" => extract_codex_tokens(extra),
         "dsh" => extract_dsh_tokens(extra),
         "maka" => extract_maka_tokens(extra),

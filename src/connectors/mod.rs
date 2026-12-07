@@ -82,6 +82,7 @@ pub mod t3code;
 pub mod token_extraction;
 pub mod utils;
 pub mod vibe;
+pub mod windsurf;
 pub mod workspace_cache;
 #[cfg(feature = "zcode")]
 pub mod zcode;
@@ -312,6 +313,7 @@ pub fn get_connector_factories() -> Vec<(&'static str, fn() -> Box<dyn Connector
         }),
         ("clawdbot", || Box::new(clawdbot::ClawdbotConnector::new())),
         ("vibe", || Box::new(vibe::VibeConnector::new())),
+        ("windsurf", || Box::new(windsurf::WindsurfConnector::new())),
         ("amp", || Box::new(amp::AmpConnector::new())),
         ("antigravity", || {
             Box::new(antigravity::AntigravityConnector::new())

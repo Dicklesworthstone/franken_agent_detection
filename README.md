@@ -1103,12 +1103,20 @@ selected owner's metadata scope and exclusion policy.
 | `pi_durable` | Pi durable harness | `main.jsonl` commit logs; `session.sqlite` with `pi-durable` |
 | `prime_agent` | Prime Agent | session JSONL |
 | `shelley` | Shelley | `shelley.db` |
-| `windsurf` | Windsurf | detection only |
+| `windsurf` | Windsurf Cascade | Plaintext hook transcripts in `~/.windsurf/transcripts` |
 | `mcode` | MiniMax Code | Manifest-validated v2 transcripts, with local runtime catalog metadata under the `mcode` feature |
 | `maka` | Apache Maka | Reads the desktop workspace `runtime.sqlite` session projection with the `maka` feature |
 | `alma` | Alma desktop 0.4.977 | Local `chat_threads.db` with the `alma` feature |
 | `t3code` | T3 Code | Workspace threads from V1 and V2 SQLite projections with the `t3code` feature |
 | `zcode` | ZCode CLI / Desktop | `~/.zcode/cli/db/db.sqlite` and explicit database overrides |
+
+Windsurf indexes the plaintext JSONL files saved by Cascade's
+`post_cascade_response_with_transcript` hook. Each trajectory retains its native
+filename ID, user prompts, planner replies, command output, file actions, and
+recorded MCP invocations. Search can ingest a complete home, the transcript
+store, or a single watched trajectory, including remote copies. It reads existing
+snapshots locally. Windsurf's encrypted trajectory database is outside this
+reader's coverage.
 
 MiniMax Code reads the v2 format documented for CLI and Desktop 0.8.3 in
 [CASS #591](https://github.com/Dicklesworthstone/coding_agent_session_search/issues/591).
