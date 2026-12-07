@@ -1361,7 +1361,10 @@ fn normalize_store(store: &DurableStore, identity: &StoreIdentity) -> Vec<Normal
                 } else {
                     Vec::new()
                 };
-                if content.trim().is_empty() && invocations.is_empty() {
+                let usage_only = content.trim().is_empty() && invocations.is_empty();
+                if usage_only
+                    && (role != "assistant" || !super::pi_wire::has_pi_usage(message.get("usage")))
+                {
                     continue;
                 }
                 let created_at = message.get("timestamp").and_then(super::parse_timestamp);
@@ -1389,6 +1392,9 @@ fn normalize_store(store: &DurableStore, identity: &StoreIdentity) -> Vec<Normal
                 let mut cass = Map::new();
                 cass.insert("entry_kind".into(), Value::from(kind));
                 cass.insert("source_role".into(), Value::from(source_role));
+                if usage_only {
+                    cass.insert("usage_only".into(), Value::Bool(true));
+                }
                 cass.insert("entry_id".into(), Value::from(entry_id));
                 cass.insert("conversation_id".into(), Value::from(conversation_id));
                 if model.len() > 1 {
@@ -1463,7 +1469,7 @@ fn normalize_store(store: &DurableStore, identity: &StoreIdentity) -> Vec<Normal
                     && m.extra.pointer("/cass/source_role").and_then(Value::as_str) == Some("user")
             })
             .or_else(|| messages.iter().find(|m| m.role == "user"))
-            .or_else(|| messages.first())
+            .or_else(|| messages.iter().find(|m| !m.content.trim().is_empty()))
             .map(|m| {
                 m.content
                     .lines()

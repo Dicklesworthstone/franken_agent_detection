@@ -1153,6 +1153,14 @@ searchable), and each message records whether it is on the active branch and
 in the active model context, with summaries, injected context and shell runs
 labeled by kind.
 
+Pi and OMP preserve standalone operation usage, including cache warming, as
+empty-content system messages marked `extra.cass.usage_only`, with their category
+in `extra.cass.usage_kind`. Their own model, provider and counters remain in
+`extra`, and `extra.cass.in_active_context` is false. Pi, OMP and the durable-store
+connectors also retain empty assistant replies with valid usage, including
+aborted calls. `extract_tokens_for_agent` counts each producer usage record once,
+including cache-only consumption and reported zero counters.
+
 For `pi_agent_rust`, an explicitly empty saved `leafId` selects the root: archived
 messages remain searchable but none belongs to the active context. Session-wide
 `pi.session.workdir.v1` records resolve a reattached workspace independently of

@@ -647,6 +647,18 @@ fn tool_invocations(content: Option<&Value>) -> Vec<crate::types::NormalizedInvo
     invocations
 }
 
+/// Valid zero counters are meaningful recorded usage as well.
+pub(super) fn has_pi_usage(usage: Option<&Value>) -> bool {
+    ["input", "output", "cacheRead", "cacheWrite"]
+        .iter()
+        .any(|key| {
+            usage
+                .and_then(|value| value.get(*key))
+                .and_then(Value::as_i64)
+                .is_some_and(|count| count >= 0)
+        })
+}
+
 /// What one tree entry contributes as a normalized message, before
 /// provenance is attached.
 struct EmittedEntry {
@@ -663,8 +675,8 @@ struct EmittedEntry {
     provenance: serde_json::Map<String, Value>,
 }
 
-/// Map one tree entry to its normalized message, if it carries searchable
-/// text. `model_state` is the entry's branch-local `(provider, model)`.
+/// Map one tree entry to its normalized message, preserving reported API usage
+/// even when the entry has no searchable text. `model_state` is the entry's branch-local `(provider, model)`.
 #[allow(clippy::too_many_lines)]
 fn emit_entry(
     entry: &WireEntry,
@@ -728,7 +740,10 @@ fn emit_entry(
                     .unwrap_or_default(),
             };
             if content.trim().is_empty() {
-                return None;
+                if raw_role != "assistant" || !has_pi_usage(msg.get("usage")) {
+                    return None;
+                }
+                provenance.insert("usage_only".into(), Value::Bool(true));
             }
             // Assistant attribution: the message's own model first, then the
             // selection inherited along this entry's own branch.
@@ -750,6 +765,34 @@ fn emit_entry(
                 author: author.flatten(),
                 invocations,
                 created_at,
+                raw: value.clone(),
+                provenance,
+            })
+        }
+        "usage" => {
+            // Pi's appendUsage records separate operations such as cache warming.
+            // They carry their own charge and never contribute model context.
+            let kind = value.get("kind")?.as_str()?.trim();
+            let provider = value.get("provider")?.as_str()?.trim();
+            let model = value.get("model")?.as_str()?.trim();
+            if kind.is_empty()
+                || provider.is_empty()
+                || model.is_empty()
+                || !has_pi_usage(value.get("usage"))
+            {
+                return None;
+            }
+            provenance.insert("usage_only".into(), Value::Bool(true));
+            provenance.insert("usage_kind".into(), Value::from(kind));
+            provenance.insert("provider".into(), Value::from(provider));
+            provenance.insert("model".into(), Value::from(model));
+            Some(EmittedEntry {
+                role: "system".into(),
+                source_role: "usage".into(),
+                content: String::new(),
+                author: None,
+                invocations: Vec::new(),
+                created_at: entry_ts,
                 raw: value.clone(),
                 provenance,
             })
@@ -865,6 +908,12 @@ fn emit_entry(
 ///   edit `omitted` or `replaced` the message for the model;
 /// - `model` / `provider`: the selection inherited along the entry's own
 ///   branch.
+///
+/// Standalone `usage` entries become empty-content system messages, retaining
+/// their operation category in `extra.cass.usage_kind` and their reported
+/// counters in `extra.usage`. Empty assistant messages with valid usage also
+/// remain available to token extraction. Both carry `extra.cass.usage_only`,
+/// and standalone operations have `in_active_context = false`.
 ///
 /// System messages (prompt sections and tool declarations) and compaction
 /// system checkpoints are never indexed as conversation text.
@@ -1126,6 +1175,7 @@ pub(crate) fn try_parse_session_records<S: AsRef<str>>(
                     Some("aborted" | "error" | "deferred")
                 ));
         let in_active_context = tree.in_active_context[idx]
+            && entry.entry_type() != "usage"
             && !excluded_from_requests
             && (entry.entry_type() != "compaction" || tree.context_compaction == Some(idx));
 
@@ -1202,7 +1252,12 @@ pub(crate) fn try_parse_session_records<S: AsRef<str>>(
                 .or_else(|| messages.iter().find(|m| m.role == "user"))
                 .map(|m| first_line_truncated(&m.content))
         })
-        .or_else(|| messages.first().map(|m| first_line_truncated(&m.content)));
+        .or_else(|| {
+            messages
+                .iter()
+                .find(|m| !m.content.trim().is_empty())
+                .map(|m| first_line_truncated(&m.content))
+        });
 
     // The conversation-level selection is the ACTIVE branch's, i.e. the
     // state at pi's current leaf.
