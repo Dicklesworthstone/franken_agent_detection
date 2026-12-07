@@ -9,6 +9,17 @@ use franken_agent_detection::{
     detect_installed_agents, extract_tokens_for_agent,
 };
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex
+}
+
 fn context(root: &Path) -> ScanContext {
     ScanContext::with_roots(root.into(), vec![ScanRoot::local(root.into())], None)
 }
@@ -100,7 +111,6 @@ fn projects_only_the_ordered_session_transcript_and_attributes_usage_once() {
 fn chunked_user_record_requires_all_verified_chunks() {
     use franken_agent_detection::connectors::sqlite_sync::ConnectionExt;
     use frankensqlite::params;
-    use sha2::{Digest, Sha256};
     let temp = tempfile::tempdir().unwrap();
     let db = temp.path().join("runtime.sqlite");
     fixture(&db);
@@ -113,21 +123,14 @@ fn chunked_user_record_requires_all_verified_chunks() {
     writer
         .execute_compat(
             "INSERT INTO session_message_payloads VALUES ('s',0,?1,?2)",
-            params![
-                i64::try_from(body.len()).unwrap(),
-                format!("{:x}", Sha256::digest(&body))
-            ],
+            params![i64::try_from(body.len()).unwrap(), sha256_hex(&body)],
         )
         .unwrap();
     for (i, chunk) in body.chunks(64 * 1024).enumerate() {
         writer
             .execute_compat(
                 "INSERT INTO session_message_chunks VALUES ('s',0,?1,?2,?3)",
-                params![
-                    i64::try_from(i).unwrap(),
-                    chunk.to_vec(),
-                    format!("{:x}", Sha256::digest(chunk))
-                ],
+                params![i64::try_from(i).unwrap(), chunk.to_vec(), sha256_hex(chunk)],
             )
             .unwrap();
     }

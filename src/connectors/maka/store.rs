@@ -4,11 +4,21 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, ensure};
 use frankensqlite::{compat::RowExt, params};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::{NormalizedConversation, SLUG, ScanContext, SqliteSource, records};
 use crate::connectors::sqlite_sync::{Connection, ConnectionExt};
 use crate::connectors::utils::{MAX_SCAN_FILE_BYTES, env_var_nonempty};
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex
+}
 
 pub(super) struct Schema {
     tombstones: bool,
@@ -188,13 +198,13 @@ fn read_chunks(
             |r| Ok((r.get_typed(0)?, r.get_typed(1)?)),
         )?;
         ensure!(
-            format!("{:x}", Sha256::digest(&chunk)) == hash,
+            sha256_hex(&chunk) == hash,
             "Maka chunk checksum mismatch at sequence {seq}"
         );
         data.extend_from_slice(&chunk);
     }
     ensure!(
-        format!("{:x}", Sha256::digest(&data)) == digest,
+        sha256_hex(&data) == digest,
         "Maka payload checksum mismatch at sequence {seq}"
     );
     Ok(data)
