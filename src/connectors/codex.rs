@@ -1,6 +1,7 @@
 mod completed_items;
 mod reader;
 mod response_items;
+mod sources;
 mod user_prompts;
 
 pub use reader::{
@@ -10,6 +11,7 @@ pub use reader::{
 #[cfg(feature = "codex-zstd")]
 pub use reader::{compressed_rollout_declared_len, decompressed_rollout};
 
+use sources::RolloutRoot;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
@@ -381,29 +383,11 @@ impl CodexConnector {
         dirs::home_dir().unwrap_or_default().join(".codex")
     }
 
-    fn sessions_dir(home: &Path) -> PathBuf {
-        let sessions = home.join("sessions");
-        if sessions.exists() {
-            sessions
-        } else {
-            home.to_path_buf()
-        }
-    }
-
     fn is_rollout_file(path: &Path) -> bool {
         RolloutFormat::of(path).is_some()
     }
 
-    fn sessions_dir_for_explicit_file(path: &Path) -> Option<PathBuf> {
-        path.ancestors()
-            .find(|ancestor| {
-                ancestor.file_name().and_then(|name| name.to_str()) == Some("sessions")
-            })
-            .map(Path::to_path_buf)
-    }
-
     fn rollout_files(root: &Path) -> Vec<PathBuf> {
-        let mut out = Vec::new();
         let mut stores: Vec<_> = CODEX_SESSION_STORES
             .into_iter()
             .map(|store| root.join(store))
@@ -412,6 +396,11 @@ impl CodexConnector {
         if stores.is_empty() {
             stores.push(root.to_path_buf());
         }
+        Self::files_in_stores(stores)
+    }
+
+    fn files_in_stores(stores: Vec<PathBuf>) -> Vec<PathBuf> {
+        let mut out = Vec::new();
         for entry in stores
             .into_iter()
             .flat_map(|dir| WalkDir::new(dir).into_iter().flatten())
@@ -466,7 +455,7 @@ impl CodexConnector {
         })
     }
 
-    fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
+    fn source_roots(ctx: &ScanContext) -> Vec<RolloutRoot> {
         let is_codex_dir = ctx.data_dir.to_str().is_some_and(|s| {
             s.contains(".codex") || s.ends_with("/codex") || s.ends_with("\\codex")
         }) && CODEX_SESSION_STORES
@@ -480,29 +469,31 @@ impl CodexConnector {
             } else {
                 Self::home()
             };
-            roots.push(ScanRoot::local(home));
+            roots.push(RolloutRoot::native(ScanRoot::local(home), 0));
         } else {
             for root in &ctx.scan_roots {
                 if root.origin.is_remote() && root.mirrored_source_path.is_some() {
-                    if let Some(path) = root.mirrored_file().filter(|p| Self::is_rollout_file(p)) {
-                        roots.push(root.with_path(path));
-                    } else {
-                        for store in CODEX_SESSION_STORES {
-                            if let Some(path) = root.mirrored_store(&[".codex", store]) {
-                                roots.push(root.with_path(path));
-                            }
-                        }
-                    }
+                    roots.extend(RolloutRoot::mirrored(root));
                 } else {
                     let mut paths = Vec::new();
                     Self::append_explicit_roots(&mut paths, &root.path);
-                    roots.extend(paths.into_iter().map(|path| root.with_path(path)));
+                    let depth = root.path.components().count();
+                    roots.extend(
+                        paths
+                            .into_iter()
+                            .map(|path| RolloutRoot::native(root.with_path(path), depth)),
+                    );
                 }
             }
         }
 
-        roots.sort_by(|a, b| a.path.cmp(&b.path));
-        roots.dedup_by(|a, b| a.path == b.path);
+        // Claim overlapping files for the narrowest selection first.
+        roots.sort_by(|a, b| {
+            b.rank()
+                .cmp(&a.rank())
+                .then_with(|| a.root.path.cmp(&b.root.path))
+        });
+        roots.dedup_by(|a, b| a.root.path == b.root.path);
         roots
     }
 
@@ -512,25 +503,9 @@ impl CodexConnector {
         let mut out = Vec::new();
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
 
-        for root in roots {
-            let explicit_file = root
-                .path
-                .is_file()
-                .then_some(root.path.clone())
-                .filter(|path| Self::is_rollout_file(path));
-            let home = explicit_file
-                .as_ref()
-                .and_then(|path| path.parent().map(Path::to_path_buf))
-                .unwrap_or_else(|| root.path.clone());
-            if !home.exists() {
-                continue;
-            }
-
-            let files = explicit_file
-                .clone()
-                .map_or_else(|| Self::rollout_files(&home), |path| vec![path]);
-
-            for file in files {
+        for selection in roots {
+            let root = &selection.root;
+            for file in selection.files() {
                 // Explicit-file roots bypass rollout_files(), so filter here.
                 if excluded_paths.excludes(&file) {
                     continue;
@@ -547,7 +522,7 @@ impl CodexConnector {
                 out.push(
                     DiscoveredSourceFile::new(
                         "codex",
-                        &root,
+                        root,
                         file,
                         DiscoveredSourceRole::PrimarySessionLog,
                         true,
@@ -707,7 +682,7 @@ fn scan_codex_with_hooks(
     on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
 ) -> Result<()> {
     let excluded_paths = CodexScanExclusions::from_env()?;
-    let roots: Vec<ScanRoot> = CodexConnector::source_roots(ctx);
+    let roots = CodexConnector::source_roots(ctx);
 
     if roots.is_empty() {
         return Ok(());
@@ -716,29 +691,9 @@ fn scan_codex_with_hooks(
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
     let mut read_failures = SourceReadFailures::default();
 
-    for root in roots {
-        let explicit_file = root
-            .path
-            .is_file()
-            .then_some(root.path.clone())
-            .filter(|path| CodexConnector::is_rollout_file(path));
-        let home = explicit_file
-            .as_ref()
-            .and_then(|path| path.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| root.path.clone());
-        if !home.exists() {
-            continue;
-        }
-
-        let files = explicit_file
-            .clone()
-            .map_or_else(|| CodexConnector::rollout_files(&home), |path| vec![path]);
-        let sessions_dir = explicit_file
-            .as_ref()
-            .and_then(|path| CodexConnector::sessions_dir_for_explicit_file(path))
-            .unwrap_or_else(|| CodexConnector::sessions_dir(&home));
-
-        'sources: for file in files {
+    for selection in roots {
+        let root = &selection.root;
+        'sources: for file in selection.files() {
             // Excluded sources must not reach pre-parse hooks or completions.
             if excluded_paths.excludes(&file) {
                 continue;
@@ -755,7 +710,7 @@ fn scan_codex_with_hooks(
             // Pre-parse identity, mirrored from discover_sources() (FAD#22).
             let discovered = DiscoveredSourceFile::new(
                 "codex",
-                &root,
+                root,
                 file.clone(),
                 DiscoveredSourceRole::PrimarySessionLog,
                 true,
@@ -791,33 +746,7 @@ fn scan_codex_with_hooks(
                     "codex compacting per-message extra payloads for large session"
                 );
             }
-            // Keep the archive component for archive-only homes and distinguish
-            // a same-named live file. Explicit-file scans use the same ID.
-            let archive_base = source_path
-                .ancestors()
-                .skip(1)
-                .find(|dir| {
-                    dir.file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| CODEX_SESSION_STORES.contains(&name))
-                })
-                .filter(|dir| dir.ends_with("archived_sessions"))
-                .and_then(Path::parent);
-            let external_id = source_path
-                .strip_prefix(archive_base.unwrap_or(&sessions_dir))
-                .ok()
-                .and_then(|rel| {
-                    rollout_session_path(rel)
-                        .to_str()
-                        .map(std::string::ToString::to_string)
-                })
-                .or_else(|| {
-                    source_path.file_name().and_then(|name| {
-                        rollout_session_path(Path::new(name))
-                            .to_str()
-                            .map(std::string::ToString::to_string)
-                    })
-                });
+            let external_id = selection.external_id(&source_path);
             let mut messages = Vec::new();
             let mut started_at = None;
             let mut ended_at = None;
