@@ -878,22 +878,7 @@ fn extract_gemini_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
         .and_then(Value::as_u64)
         .and_then(|count| u32::try_from(count).ok())
         .unwrap_or_else(|| {
-            extra
-                .get("toolCalls")
-                .and_then(Value::as_array)
-                .map_or(0, |calls| {
-                    u32::try_from(
-                        calls
-                            .iter()
-                            .filter(|call| {
-                                call.get("name")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|name| !name.trim().is_empty())
-                            })
-                            .count(),
-                    )
-                    .unwrap_or(u32::MAX)
-                })
+            u32::try_from(super::gemini::tool_call_count(extra)).unwrap_or(u32::MAX)
         });
     let mut extracted = ExtractedTokenUsage {
         model_name,

@@ -262,6 +262,32 @@ fn visible_user_prompts_survive_expansion_multimodal_parts_and_replay() {
 }
 
 #[test]
+fn main_session_uses_recorded_workspace_before_paths_mentioned_in_chat() {
+    let prompt = message(
+        "prompt",
+        "user",
+        "Review the log: Working directory: /other/project",
+    );
+    let dirs = json!(["/projects/primary", "/projects/additional"]);
+    let mut legacy = header();
+    legacy["directories"] = dirs.clone();
+    legacy["messages"] = json!([prompt]);
+    let records = [header(), prompt, json!({"$set": {"directories": dirs}})];
+
+    for fixture in [
+        Fixture::new(&records),
+        Fixture::from_bytes_with_extension(serde_json::to_vec(&legacy).unwrap(), None, "json"),
+    ] {
+        let conversation = fixture.scan_all_routes();
+        assert_eq!(
+            conversation.workspace,
+            Some(PathBuf::from("/projects/primary"))
+        );
+        assert_eq!(conversation.metadata["directories"], dirs);
+    }
+}
+
+#[test]
 fn repeated_message_ids_replace_in_place_without_merging_distinct_replies() {
     let mut draft = message("reply", "gemini", "Draft answer");
     draft["tokens"] = json!({"input": 100, "output": 3, "total": 103});
@@ -809,7 +835,12 @@ fn thought_and_tool_normalization_preserve_compaction_memory_contract() {
             assert_eq!(message.extra["model"], "gemini-2.5-pro");
             assert!(!message.content.contains("BINARY_MARKER"));
             if size >= COMPACT_THRESHOLD {
-                assert_eq!(message.extra, json!({"model": "gemini-2.5-pro"}));
+                let expected = if message.invocations.is_empty() {
+                    json!({"model": "gemini-2.5-pro"})
+                } else {
+                    json!({"model": "gemini-2.5-pro", "cass": {"tool_call_count": 1}})
+                };
+                assert_eq!(message.extra, expected);
                 assert!(serde_json::to_vec(&message.extra).unwrap().len() < 1024);
             }
         }
@@ -819,5 +850,57 @@ fn thought_and_tool_normalization_preserve_compaction_memory_contract() {
             assert_eq!(conversation.messages[1].extra, records[2]);
             assert_eq!(conversation.messages[2].extra, records[3]);
         }
+    }
+}
+
+#[test]
+fn modern_model_parts_preserve_native_calls_and_thoughts_in_order() {
+    // convertSessionToClientHistory in gemini-cli 8ba1fdb takes function
+    // calls and thoughts from content when present. toolCalls may describe
+    // the very same execution as it is updated by the scheduler.
+    let only_call = json!({"id": "call-only", "type": "gemini", "content": {
+        "functionCall": {"id": "one", "name": "list_directory", "args": {"path": "."}}
+    }});
+    let mixed = json!({
+        "id": "mixed", "type": "gemini",
+        "content": [
+            {"thought": true, "text": "Inspect the file", "thoughtSignature": "opaque"},
+            {"text": "Reading now"},
+            {"functionCall": {"name": "read_file", "id": "two", "args": {"path": "current.rs"}}},
+            {"text": "Then compare"},
+            {"functionCall": {"name": "read_file", "id": "three", "args": {"path": "next.rs"}}}
+        ],
+        "thoughts": [{"description": "duplicate reasoning"}],
+        "toolCalls": [{"id": "two", "name": "read_file", "args": {"path": "old.rs"},
+                       "result": {"functionResponse": {"response": {"output": "file contents"}}}}],
+    });
+    let records = [header(), only_call.clone(), mixed.clone()];
+    for fixture in [
+        Fixture::legacy(&[only_call, mixed]),
+        Fixture::new(&records),
+        Fixture::from_bytes(encode(&records), Some(COMPACT_THRESHOLD)),
+    ] {
+        let conv = fixture.scan_all_routes();
+        assert_eq!(conv.messages.len(), 2);
+        assert_eq!(conv.messages[0].content, "[Tool: list_directory]");
+        let reply = &conv.messages[1];
+        assert_eq!(
+            reply.content,
+            "[Thinking] Inspect the file\nReading now\n[Tool: read_file]\n[Tool result: read_file] file contents\nThen compare\n[Tool: read_file]"
+        );
+        assert_eq!(reply.invocations.len(), 2);
+        assert_eq!(reply.invocations[0].call_id.as_deref(), Some("two"));
+        assert_eq!(
+            reply.invocations[0].arguments,
+            Some(json!({"path": "current.rs"}))
+        );
+        assert_eq!(reply.invocations[1].call_id.as_deref(), Some("three"));
+        let usage = franken_agent_detection::token_extraction::extract_tokens_for_agent(
+            "gemini",
+            &reply.extra,
+            &reply.content,
+            &reply.role,
+        );
+        assert_eq!(usage.tool_call_count, 2);
     }
 }

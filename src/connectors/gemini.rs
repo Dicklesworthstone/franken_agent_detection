@@ -511,6 +511,11 @@ impl GeminiConnector {
             out.insert("attachments".to_string(), attachments);
         }
 
+        let calls = tool_call_count(raw);
+        if calls != 0 {
+            out.insert("cass".into(), serde_json::json!({"tool_call_count": calls}));
+        }
+
         Value::Object(out)
     }
 
@@ -786,6 +791,77 @@ fn append_gemini_tool_result(
     }
 }
 
+fn gemini_call_name(call: &Value) -> Option<&str> {
+    call.get("name")?
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+}
+
+fn gemini_call_id(call: &Value) -> Option<&str> {
+    call.get("id")?.as_str().filter(|id| !id.trim().is_empty())
+}
+
+fn append_gemini_call(
+    content: &mut String,
+    invocations: &mut Vec<NormalizedInvocation>,
+    call: &Value,
+    result: Option<&Value>,
+) {
+    let Some(name) = gemini_call_name(call) else {
+        return;
+    };
+    append_gemini_text(content, "[Tool: ");
+    content.push_str(name);
+    content.push(']');
+    invocations.push(NormalizedInvocation {
+        kind: "tool".to_owned(),
+        name: name.to_owned(),
+        raw_name: None,
+        call_id: gemini_call_id(call).map(str::to_owned),
+        arguments: call.get("args").cloned(),
+    });
+    if let Some(result) = result {
+        let mut has_result = false;
+        append_gemini_tool_result(content, result, name, &mut has_result);
+    }
+}
+
+fn gemini_content_parts(raw: &Value) -> &[Value] {
+    match raw.get("content") {
+        Some(Value::Array(parts)) => parts,
+        Some(part) => std::slice::from_ref(part),
+        None => &[],
+    }
+}
+
+fn native_gemini_call(part: &Value) -> Option<&Value> {
+    part.get("functionCall")
+        .filter(|call| gemini_call_name(call).is_some())
+}
+
+fn gemini_thought_text(part: &Value) -> Option<&str> {
+    if part.get("thought").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    part.get("text")?
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+}
+
+pub(super) fn tool_call_count(raw: &Value) -> usize {
+    let native = gemini_content_parts(raw)
+        .iter()
+        .filter_map(native_gemini_call)
+        .count();
+    if native > 0 {
+        native
+    } else {
+        raw.get("toolCalls")
+            .and_then(Value::as_array)
+            .map_or(0, |calls| calls.iter().filter_map(gemini_call_name).count())
+    }
+}
+
 /// One native Gemini message can carry only thoughts or tools. Keep its
 /// readable parts and structured calls in one normalized message, so its
 /// identity and any native usage metadata are not copied to extra rows.
@@ -809,13 +885,18 @@ fn normalize_gemini_message_content(
     {
         return (display, Vec::new());
     }
-    let plain = raw.get("content").map(part_text).unwrap_or_default();
     if role != "assistant" {
-        return (plain, Vec::new());
+        return (
+            raw.get("content").map(part_text).unwrap_or_default(),
+            Vec::new(),
+        );
     }
 
+    let parts = gemini_content_parts(raw);
+    let has_native_calls = parts.iter().any(|part| native_gemini_call(part).is_some());
+    let has_native_thoughts = parts.iter().any(|part| gemini_thought_text(part).is_some());
     let mut content = String::new();
-    if let Some(thoughts) = raw.get("thoughts").and_then(Value::as_array) {
+    if !has_native_thoughts && let Some(thoughts) = raw.get("thoughts").and_then(Value::as_array) {
         for thought in thoughts {
             let subject = thought
                 .get("subject")
@@ -837,42 +918,47 @@ fn normalize_gemini_message_content(
             }
         }
     }
-    if content.is_empty() {
-        // Preserve the text-only path's single allocation, even for a large
-        // body. Only prepend into a new string when real thoughts need it.
-        content = plain;
-    } else {
-        append_gemini_text(&mut content, &plain);
-    }
-
     let mut invocations = Vec::new();
-    if let Some(calls) = raw.get("toolCalls").and_then(Value::as_array) {
-        for call in calls {
-            let Some(name) = call
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|name| !name.trim().is_empty())
-            else {
-                continue;
-            };
-            append_gemini_text(&mut content, "[Tool: ");
-            content.push_str(name);
-            content.push(']');
-            invocations.push(NormalizedInvocation {
-                kind: "tool".to_owned(),
-                name: name.to_owned(),
-                raw_name: None,
-                call_id: call
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.trim().is_empty())
-                    .map(str::to_owned),
-                arguments: call.get("args").cloned(),
-            });
-            if let Some(result) = call.get("result") {
-                let mut has_result = false;
-                append_gemini_tool_result(&mut content, result, name, &mut has_result);
+    let recorded_calls = raw
+        .get("toolCalls")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    if has_native_calls || has_native_thoughts {
+        // Modern Gemini keeps the model's ordered parts in content. The
+        // scheduler can enrich the same call in toolCalls with its result.
+        let results: HashMap<_, _> = recorded_calls
+            .iter()
+            .filter_map(|call| {
+                Some((
+                    (gemini_call_id(call)?, gemini_call_name(call)?),
+                    call.get("result")?,
+                ))
+            })
+            .collect();
+        for part in parts {
+            if let Some(call) = native_gemini_call(part) {
+                let result = gemini_call_id(call)
+                    .zip(gemini_call_name(call))
+                    .and_then(|key| results.get(&key).copied());
+                append_gemini_call(&mut content, &mut invocations, call, result);
+            } else if let Some(thought) = gemini_thought_text(part) {
+                append_gemini_text(&mut content, "[Thinking] ");
+                content.push_str(thought);
+            } else if let Some(text) = super::utils::extract_content_part(part) {
+                append_gemini_text(&mut content, &text);
             }
+        }
+    } else {
+        let plain = raw.get("content").map(part_text).unwrap_or_default();
+        if content.is_empty() {
+            content = plain;
+        } else {
+            append_gemini_text(&mut content, &plain);
+        }
+    }
+    if !has_native_calls {
+        for call in recorded_calls {
+            append_gemini_call(&mut content, &mut invocations, call, call.get("result"));
         }
     }
     unwrap_skill_invocations(&mut invocations);
@@ -1085,10 +1171,12 @@ fn scan_gemini_with_hooks(
                         .map(|s| s.chars().take(100).collect())
                 });
 
-            // Try to extract actual workspace from message content first
-            // Gemini stores by hash, but messages often contain the real project path
-            let workspace = subagent_parent
-                .and_then(|_| directories.first().map(PathBuf::from))
+            // Gemini saves WorkspaceContext directories in insertion order,
+            // starting with the project root. Main sessions can acquire this
+            // metadata on a directory update, after the initial header.
+            let workspace = directories
+                .first()
+                .map(PathBuf::from)
                 .or_else(|| extract_workspace_from_content(&messages))
                 .or_else(|| {
                     // Fallback to parent directory structure
