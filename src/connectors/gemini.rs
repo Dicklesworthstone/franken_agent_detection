@@ -1171,10 +1171,12 @@ fn scan_gemini_with_hooks(
                         .map(|s| s.chars().take(100).collect())
                 });
 
-            // Try to extract actual workspace from message content first
-            // Gemini stores by hash, but messages often contain the real project path
-            let workspace = subagent_parent
-                .and_then(|_| directories.first().map(PathBuf::from))
+            // Gemini saves WorkspaceContext directories in insertion order,
+            // starting with the project root. Main sessions can acquire this
+            // metadata on a directory update, after the initial header.
+            let workspace = directories
+                .first()
+                .map(PathBuf::from)
                 .or_else(|| extract_workspace_from_content(&messages))
                 .or_else(|| {
                     // Fallback to parent directory structure

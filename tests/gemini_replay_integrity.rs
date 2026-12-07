@@ -262,6 +262,32 @@ fn visible_user_prompts_survive_expansion_multimodal_parts_and_replay() {
 }
 
 #[test]
+fn main_session_uses_recorded_workspace_before_paths_mentioned_in_chat() {
+    let prompt = message(
+        "prompt",
+        "user",
+        "Review the log: Working directory: /other/project",
+    );
+    let dirs = json!(["/projects/primary", "/projects/additional"]);
+    let mut legacy = header();
+    legacy["directories"] = dirs.clone();
+    legacy["messages"] = json!([prompt]);
+    let records = [header(), prompt, json!({"$set": {"directories": dirs}})];
+
+    for fixture in [
+        Fixture::new(&records),
+        Fixture::from_bytes_with_extension(serde_json::to_vec(&legacy).unwrap(), None, "json"),
+    ] {
+        let conversation = fixture.scan_all_routes();
+        assert_eq!(
+            conversation.workspace,
+            Some(PathBuf::from("/projects/primary"))
+        );
+        assert_eq!(conversation.metadata["directories"], dirs);
+    }
+}
+
+#[test]
 fn repeated_message_ids_replace_in_place_without_merging_distinct_replies() {
     let mut draft = message("reply", "gemini", "Draft answer");
     draft["tokens"] = json!({"input": 100, "output": 3, "total": 103});
