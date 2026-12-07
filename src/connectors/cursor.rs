@@ -37,15 +37,14 @@ use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-#[cfg(feature = "cursor")]
-use anyhow::Context;
-use anyhow::Result;
+use anyhow::{Context, Result};
 #[cfg(feature = "cursor")]
 use frankensqlite::compat::{OpenFlags, RowExt};
 #[cfg(feature = "cursor")]
 use frankensqlite::params;
 
 use super::jsonl::JsonlLines;
+use super::source_read::{BudgetReader, SourceFailures, SourceSnapshot, json_read_error};
 use super::sqlite_source::database_for_wal;
 #[cfg(feature = "cursor")]
 use super::sqlite_source::{SqliteSource, sidecar_path};
@@ -58,7 +57,7 @@ use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanR
 use super::utils::unwrap_skill_invocations;
 use super::utils::{
     MAX_SCAN_FILE_BYTES, dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env,
-    path_is_excluded, read_capped,
+    path_is_excluded,
 };
 use super::{
     Connector, extract_invocations_from_content_blocks, file_modified_since, flatten_content,
@@ -1266,6 +1265,74 @@ const AGENT_TRANSCRIPTS_DIR: &str = "agent-transcripts";
 /// Normalized agent slug, shared with the Composer path (same agent).
 const CURSOR_AGENT_SLUG: &str = "cursor";
 
+struct AgentSourceSnapshot {
+    transcript: SourceSnapshot,
+    workspace: Option<(PathBuf, Option<SourceSnapshot>)>,
+}
+
+impl AgentSourceSnapshot {
+    fn capture(source: &agent_transcripts::Source, excluded_paths: &[PathBuf]) -> Result<Self> {
+        let transcript = SourceSnapshot::capture(
+            &DiscoveredSourceFile::new(
+                CURSOR_AGENT_SLUG,
+                &source.root,
+                source.path.clone(),
+                DiscoveredSourceRole::PrimarySessionLog,
+                true,
+            )
+            .with_fs_metadata(),
+        )?;
+        let workspace = source
+            .workspace_metadata
+            .as_ref()
+            .filter(|path| !path_is_excluded(path, excluded_paths))
+            .map(|path| -> Result<_> {
+                let snapshot = match std::fs::metadata(path) {
+                    Ok(_) => Some(SourceSnapshot::capture(
+                        &DiscoveredSourceFile::new(
+                            CURSOR_AGENT_SLUG,
+                            &source.root,
+                            path.clone(),
+                            DiscoveredSourceRole::MetadataSidecar,
+                            true,
+                        )
+                        .with_fs_metadata(),
+                    )?),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error.into()),
+                };
+                Ok((path.clone(), snapshot))
+            })
+            .transpose()?;
+        Ok(Self {
+            transcript,
+            workspace,
+        })
+    }
+
+    fn check(&self, path: &Path) -> Result<()> {
+        self.transcript.check(path)?;
+        if let Some((path, snapshot)) = &self.workspace {
+            match snapshot {
+                Some(snapshot) => snapshot.check(path).with_context(|| {
+                    format!("check Cursor workspace metadata {}", path.display())
+                })?,
+                None => match std::fs::metadata(path) {
+                    Ok(_) => {
+                        return Err(io::Error::other(
+                            "Cursor workspace metadata appeared during scanning; retry required",
+                        )
+                        .into());
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
 impl CursorConnector {
     /// Default root holding `~/.cursor/projects/`. Overridable via
     /// `CASS_CURSOR_PROJECTS_ROOT` for tests / remote mirrors.
@@ -1285,13 +1352,36 @@ impl CursorConnector {
     /// hyphens. Only the explicit workspacePath can establish attribution.
     /// Accept foreign absolute paths too: exported sources need not exist on
     /// the scanning host, and ScanRoot applies source mappings afterward.
-    fn agent_workspace_from_metadata(path: &Path, excluded_paths: &[PathBuf]) -> Option<PathBuf> {
+    fn agent_workspace_from_metadata(
+        path: &Path,
+        excluded_paths: &[PathBuf],
+    ) -> Result<Option<PathBuf>> {
         if path_is_excluded(path, excluded_paths) {
-            return None;
+            return Ok(None);
         }
-        let text = read_capped(path).ok()??;
-        let metadata: Value = serde_json::from_str(&text).ok()?;
-        let workspace = metadata.get("workspacePath")?.as_str()?;
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if file.metadata()?.len() > MAX_SCAN_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Cursor workspace metadata exceeds the scan size cap",
+            )
+            .into());
+        }
+        let metadata: Value = match serde_json::from_reader(BufReader::new(BudgetReader::new(
+            file,
+            MAX_SCAN_FILE_BYTES,
+        ))) {
+            Ok(metadata) => metadata,
+            Err(error) if error.io_error_kind().is_some() => return Err(json_read_error(error)),
+            Err(_) => return Ok(None),
+        };
+        let Some(workspace) = metadata.get("workspacePath").and_then(Value::as_str) else {
+            return Ok(None);
+        };
         let bytes = workspace.as_bytes();
         let drive_absolute = bytes.len() >= 3
             && bytes[0].is_ascii_alphabetic()
@@ -1305,37 +1395,22 @@ impl CursorConnector {
         if workspace.chars().any(char::is_control)
             || !(workspace.starts_with('/') || drive_absolute || unc_absolute)
         {
-            return None;
+            return Ok(None);
         }
-        Some(PathBuf::from(workspace))
+        Ok(Some(PathBuf::from(workspace)))
     }
 
-    /// Read a JSONL transcript into per-line records, skipping blank and
-    /// individually-malformed/non-UTF-8 lines (warned, never fatal) while
-    /// discarding incomplete transcripts on mid-stream I/O errors.
-    fn read_agent_transcript_records(transcript: &Path) -> Vec<Value> {
-        if let Ok(meta) = std::fs::metadata(transcript)
-            && meta.len() > MAX_SCAN_FILE_BYTES
-        {
-            tracing::warn!(
-                transcript = %transcript.display(),
-                "cursor: agent transcript exceeds the scan size cap; skipping"
-            );
-            return Vec::new();
+    /// Read a complete JSONL snapshot. Malformed lines remain tolerable, but
+    /// read and byte-budget failures must keep the source eligible for retry.
+    fn read_agent_transcript_records(transcript: &Path) -> io::Result<Vec<Value>> {
+        let file = std::fs::File::open(transcript)?;
+        if file.metadata()?.len() > MAX_SCAN_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Cursor agent transcript exceeds the scan size cap",
+            ));
         }
-        let file = match std::fs::File::open(transcript) {
-            Ok(file) => file,
-            Err(err) => {
-                tracing::warn!(
-                    transcript = %transcript.display(),
-                    error = %err,
-                    "cursor: unreadable agent transcript"
-                );
-                return Vec::new();
-            }
-        };
         Self::read_agent_transcript_records_from(transcript, BufReader::new(file))
-            .unwrap_or_default()
     }
 
     fn read_agent_transcript_records_from(
@@ -1436,11 +1511,11 @@ impl CursorConnector {
     fn parse_agent_transcript(
         source: &agent_transcripts::Source,
         excluded_paths: &[PathBuf],
-    ) -> Option<NormalizedConversation> {
+    ) -> Result<Option<NormalizedConversation>> {
         let transcript = &source.path;
-        let records = Self::read_agent_transcript_records(transcript);
+        let records = Self::read_agent_transcript_records(transcript)?;
         if records.is_empty() {
-            return None;
+            return Ok(None);
         }
 
         let mut messages: Vec<NormalizedMessage> = Vec::new();
@@ -1462,7 +1537,7 @@ impl CursorConnector {
                 records = records.len(),
                 "cursor: agent transcript produced no messages (possible schema drift)"
             );
-            return None;
+            return Ok(None);
         }
 
         // The documented record shape has no timestamps; fall back to the file's
@@ -1489,7 +1564,12 @@ impl CursorConnector {
         let explicit_workspace = source
             .workspace_metadata
             .as_ref()
-            .and_then(|path| Self::agent_workspace_from_metadata(path, excluded_paths));
+            .map(|path| {
+                Self::agent_workspace_from_metadata(path, excluded_paths)
+                    .with_context(|| format!("read Cursor workspace metadata {}", path.display()))
+            })
+            .transpose()?
+            .flatten();
         let attribution = if explicit_workspace.is_some() {
             "workspace_trusted"
         } else {
@@ -1546,7 +1626,7 @@ impl CursorConnector {
             messages,
         };
         source.root.apply_workspace_rewrite(&mut conv);
-        Some(conv)
+        Ok(Some(conv))
     }
 
     /// Emit Agent-transcript conversations (additive to Composer).
@@ -1555,13 +1635,30 @@ impl CursorConnector {
         excluded_paths: &[PathBuf],
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
+        let mut failures = SourceFailures::default();
         for source in agent_transcripts::sources(ctx, excluded_paths) {
+            // Observe the source and its attribution dependency before yielding
+            // to the host. A successful callback must not bless a changed read.
+            let snapshot = AgentSourceSnapshot::capture(&source, excluded_paths);
             ctx.tick();
-            if let Some(conv) = Self::parse_agent_transcript(&source, excluded_paths) {
-                on_conversation(conv)?;
+            let parsed = snapshot.and_then(|snapshot| {
+                snapshot.check(&source.path)?;
+                let conversation = Self::parse_agent_transcript(&source, excluded_paths)?;
+                snapshot.check(&source.path)?;
+                Ok((snapshot, conversation))
+            });
+            match parsed {
+                Ok((snapshot, Some(conversation))) => {
+                    on_conversation(conversation)?;
+                    if let Err(error) = snapshot.check(&source.path) {
+                        failures.record(&source.path, error);
+                    }
+                }
+                Ok((_, None)) => {}
+                Err(error) => failures.record(&source.path, error),
             }
         }
-        Ok(())
+        failures.finish("cursor agent transcripts")
     }
 
     /// Agent-transcript files as discovered sources (mirrors `scan_agent_transcripts_with_callback`).
