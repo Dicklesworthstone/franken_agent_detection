@@ -93,12 +93,16 @@ fn usage_stays_with_its_model_call_and_never_crosses_a_new_prompt() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("rollout-attribution.jsonl");
     let mut file = fs::File::create(&path).unwrap();
-    let response = |role, text| json!({"type":"response_item","payload":{
-        "type":"message","role":role,"content":text
-    }});
-    let call = |name| json!({"type":"response_item","payload":{
-        "type":"function_call","name":name,"arguments":"{}"
-    }});
+    let response = |role, text| {
+        json!({"type":"response_item","payload":{
+            "type":"message","role":role,"content":text
+        }})
+    };
+    let call = |name| {
+        json!({"type":"response_item","payload":{
+            "type":"function_call","name":name,"arguments":"{}"
+        }})
+    };
     let note = |kind| json!({"type":"event_msg","payload":{"type":kind}});
     let count = |output| event(json!({"output_tokens":output}));
     for row in [
@@ -134,13 +138,21 @@ fn usage_stays_with_its_model_call_and_never_crosses_a_new_prompt() {
         .messages
         .iter()
         .filter_map(|message| {
-            let count = message.extra.pointer("/cass/token_usage/output_tokens")?.as_i64()?;
+            let count = message
+                .extra
+                .pointer("/cass/token_usage/output_tokens")?
+                .as_i64()?;
             Some((message.content.as_str(), count))
         })
         .collect();
     assert_eq!(
         attributed,
-        [("First answer", 10), ("[Tool: two]", 21), ("[Tool: three]", 50), ("Final answer", 70)]
+        [
+            ("First answer", 10),
+            ("[Tool: two]", 21),
+            ("[Tool: three]", 50),
+            ("Final answer", 70)
+        ]
     );
 }
 

@@ -487,7 +487,11 @@ fn copied_single_files_preserve_identity_and_do_not_scan_siblings() {
         );
         let source = format!("~/{}/{}", fixture.store, fixture.relative);
         let ctx = context(&container, &source);
-        assert_scope(fixture.connector.as_ref(), &ctx, std::slice::from_ref(&file));
+        assert_scope(
+            fixture.connector.as_ref(),
+            &ctx,
+            std::slice::from_ref(&file),
+        );
 
         let native = temp.path().join("native");
         let native_file = native.join(fixture.store).join(fixture.relative);

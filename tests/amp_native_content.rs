@@ -81,12 +81,18 @@ fn native_result_only_turns_are_preserved_with_calls_and_one_usage_observation()
         user(
             2,
             json!([
-                result("read-1", json!({"status": "done", "result": {
-                    "absolutePath": "/work/src/main.rs",
-                    "content": "1: fn main() {}",
-                    "lineCount": 1
-                }})),
-                result("skill-1", json!({"status": "done", "result": "Review guide loaded"}))
+                result(
+                    "read-1",
+                    json!({"status": "done", "result": {
+                        "absolutePath": "/work/src/main.rs",
+                        "content": "1: fn main() {}",
+                        "lineCount": 1
+                    }})
+                ),
+                result(
+                    "skill-1",
+                    json!({"status": "done", "result": "Review guide loaded"})
+                )
             ]),
         ),
         json!({"role": "assistant", "messageId": 3,
@@ -99,7 +105,11 @@ fn native_result_only_turns_are_preserved_with_calls_and_one_usage_observation()
         assert_eq!(&message.extra, raw);
     }
     let assistant = &conversation.messages[1];
-    assert!(assistant.content.starts_with("[Thinking]\nI should inspect"));
+    assert!(
+        assistant
+            .content
+            .starts_with("[Thinking]\nI should inspect")
+    );
     assert!(!assistant.content.contains("opaque-signature"));
     assert_eq!(assistant.invocations.len(), 2);
     assert_eq!(assistant.invocations[0].call_id.as_deref(), Some("read-1"));
@@ -110,7 +120,11 @@ fn native_result_only_turns_are_preserved_with_calls_and_one_usage_observation()
     assert!(tools.content.starts_with("[Tool result: read-1 (done)]"));
     assert!(tools.content.contains("1: fn main() {}"));
     assert!(tools.content.contains("\"lineCount\":1"));
-    assert!(tools.content.ends_with("[Tool result: skill-1 (done)]\nReview guide loaded"));
+    assert!(
+        tools
+            .content
+            .ends_with("[Tool result: skill-1 (done)]\nReview guide loaded")
+    );
     assert!(tools.invocations.is_empty());
     let api: Vec<_> = conversation
         .messages
@@ -151,36 +165,36 @@ fn terminal_errors_and_unfinished_statuses_remain_distinguishable() {
     let cases = [
         (
             json!({"status": "error", "error": "Permission denied"}),
-            "Permission denied"
+            "Permission denied",
         ),
         (
             json!({"status": "error", "error": {"message": "File is missing", "absolutePath": "/work/missing.rs"}}),
-            "File is missing"
+            "File is missing",
         ),
         (json!({"status": "error"}), "Tool execution error"),
         (
             json!({"status": "cancelled", "reason": "user:interrupted"}),
-            "Tool execution cancelled: user:interrupted"
+            "Tool execution cancelled: user:interrupted",
         ),
         (
             json!({"status": "cancelled"}),
-            "Tool execution cancelled: Unknown reason"
+            "Tool execution cancelled: Unknown reason",
         ),
         (
             json!({"status": "rejected-by-user", "reason": "Do not change production"}),
-            "Tool execution rejected by user: Do not change production"
+            "Tool execution rejected by user: Do not change production",
         ),
         (
             json!({"status": "rejected-by-user"}),
-            "Tool execution rejected by user: User declined permission"
+            "Tool execution rejected by user: User declined permission",
         ),
         (
             json!({"status": "in-progress", "progress": "Unfinished progress", "result": "Stale result"}),
-            "[Tool result: call-7 (in-progress)]"
+            "[Tool result: call-7 (in-progress)]",
         ),
         (
             json!({"status": "blocked-on-user"}),
-            "[Tool result: call-8 (blocked-on-user)]"
+            "[Tool result: call-8 (blocked-on-user)]",
         ),
     ];
     let rows = cases
@@ -189,7 +203,7 @@ fn terminal_errors_and_unfinished_statuses_remain_distinguishable() {
         .map(|(index, (run, _))| {
             user(
                 index as u64,
-                json!([result(&format!("call-{index}"), run.clone())])
+                json!([result(&format!("call-{index}"), run.clone())]),
             )
         })
         .collect();
@@ -225,11 +239,19 @@ fn empty_and_scalar_completed_results_are_not_discarded() {
         .iter()
         .enumerate()
         .map(|(index, (value, _))| {
-            user(index as u64, json!([result(&format!("call-{index}"),
-                json!({"status": "done", "result": value}))]))
+            user(
+                index as u64,
+                json!([result(
+                    &format!("call-{index}"),
+                    json!({"status": "done", "result": value})
+                )]),
+            )
         })
         .collect();
-    rows.push(user(7, json!([result("no-output", json!({"status": "done"}))])));
+    rows.push(user(
+        7,
+        json!([result("no-output", json!({"status": "done"}))]),
+    ));
     let conversation = scan(rows);
     assert_eq!(conversation.messages.len(), cases.len() + 1);
     for (index, (_, expected)) in cases.iter().enumerate() {
@@ -285,15 +307,18 @@ fn native_image_results_keep_metadata_without_indexing_encoded_content() {
     // Amp's Read producer returns this exact isImage/imageInfo shape.
     let row = user(
         1,
-        json!([result("read-image", json!({
-            "status": "done",
-            "result": {
-                "absolutePath": "/work/screenshot.png",
-                "content": "b3BhcXVlLWltYWdlLXBheWxvYWQ=",
-                "isImage": true,
-                "imageInfo": {"mimeType": "image/png", "size": 20}
-            }
-        }))])
+        json!([result(
+            "read-image",
+            json!({
+                "status": "done",
+                "result": {
+                    "absolutePath": "/work/screenshot.png",
+                    "content": "b3BhcXVlLWltYWdlLXBheWxvYWQ=",
+                    "isImage": true,
+                    "imageInfo": {"mimeType": "image/png", "size": 20}
+                }
+            })
+        )]),
     );
     let conversation = scan(vec![row.clone()]);
     let message = &conversation.messages[0];
@@ -314,7 +339,7 @@ fn malformed_native_blocks_do_not_discard_neighboring_legacy_text() {
                 {"type": "tool_result", "run": {"status": 7}},
                 {"type": "thinking", "thinking": {"unexpected": "object"}},
                 {"type": "text", "text": "Keep this ordinary text"}
-            ])
+            ]),
         ),
         json!({"speaker": "human", "text": "Legacy text field"}),
         json!({"type": "assistantMsg", "body": "Legacy body field"}),

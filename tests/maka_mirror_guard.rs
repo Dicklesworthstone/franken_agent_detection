@@ -46,7 +46,7 @@ fn native_containers_and_deleted_sidecars_stay_protected_across_schema_changes()
 #[test]
 fn renamed_containers_are_recognized_without_requiring_supported_columns() {
     let temp = tempfile::tempdir().unwrap();
-    let db = temp.path().join("renamed ?#%.sqlite");
+    let db = temp.path().join("renamed #%25.sqlite");
     database(&db, FUTURE_SCHEMA);
     let bytes = fs::read(&db).unwrap();
     let entries = fs::read_dir(temp.path()).unwrap().count();
@@ -157,6 +157,15 @@ fn aliases_to_databases_and_live_or_deleted_sidecars_keep_their_owners() {
     let missing_alias = temp.path().join("deleted-wal-alias");
     symlink("unlabelled.sqlite-wal", &missing_alias).unwrap();
     assert!(is_maka_container(&missing_alias).unwrap());
+
+    let ordinary = temp.path().join("ordinary.jsonl");
+    fs::write(&ordinary, b"{}\n").unwrap();
+    let ordinary_alias = temp.path().join("ordinary-alias");
+    symlink(&ordinary, &ordinary_alias).unwrap();
+    assert!(!is_maka_container(&ordinary_alias).unwrap());
+    let loop_alias = temp.path().join("loop-alias");
+    symlink(&loop_alias, &loop_alias).unwrap();
+    assert!(is_maka_container(&loop_alias).is_err());
 }
 
 #[test]

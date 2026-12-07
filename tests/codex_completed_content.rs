@@ -114,7 +114,11 @@ fn attachment_only_native_prompts_survive_without_reading_the_media() {
         assert_eq!(messages[3].content, "[Skill: audit]\n[Mention: Issues]");
         assert_eq!(messages[4].content, "Describe the diagram");
         assert!(messages.iter().all(|message| message.role == "user"));
-        assert!(messages.iter().all(|message| message.invocations.is_empty()));
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.invocations.is_empty())
+        );
         assert_eq!(tool_count(&conversation), 0);
     }
 }
@@ -123,27 +127,30 @@ fn attachment_only_native_prompts_survive_without_reading_the_media() {
 fn native_media_results_keep_tool_names_and_only_real_call_links() {
     let items = vec![
         json!({"type":"DynamicToolCall","id":"dynamic","namespace":"assets","tool":"render",
-            "arguments":{"scene":"diagram"},"status":"completed","success":true,
-            "content_items":[
-                {"type":"inputImage","imageUrl":"data:image/png;base64,OPAQUE_DYNAMIC_IMAGE"},
-                {"type":"inputAudio","audioUrl":"data:audio/wav;base64,OPAQUE_DYNAMIC_AUDIO"}
-            ]}),
+        "arguments":{"scene":"diagram"},"status":"completed","success":true,
+        "content_items":[
+            {"type":"inputImage","imageUrl":"data:image/png;base64,OPAQUE_DYNAMIC_IMAGE"},
+            {"type":"inputAudio","audioUrl":"data:audio/wav;base64,OPAQUE_DYNAMIC_AUDIO"}
+        ]}),
         json!({"type":"McpToolCall","id":"mcp","server":"assets","tool":"preview",
-            "arguments":{},"status":"completed","result":{"content":[
-                {"type":"image","data":"OPAQUE_MCP_IMAGE","mimeType":"image/png"},
-                {"type":"audio","data":"OPAQUE_MCP_AUDIO","mimeType":"audio/wav"}
-            ]}}),
+        "arguments":{},"status":"completed","result":{"content":[
+            {"type":"image","data":"OPAQUE_MCP_IMAGE","mimeType":"image/png"},
+            {"type":"audio","data":"OPAQUE_MCP_AUDIO","mimeType":"audio/wav"}
+        ]}}),
         json!({"type":"FunctionCallOutput","id":"injected","namespace":"hooks","name":"delegate",
-            "output":[
-                {"type":"input_image","file_id":"OPAQUE_OUTPUT_IMAGE"},
-                {"type":"input_audio","audio_url":"data:audio/wav;base64,OPAQUE_OUTPUT_AUDIO"},
-                {"type":"encrypted_content","encrypted_content":"OPAQUE_ENCRYPTED_OUTPUT"}
-            ]}),
+        "output":[
+            {"type":"input_image","file_id":"OPAQUE_OUTPUT_IMAGE"},
+            {"type":"input_audio","audio_url":"data:audio/wav;base64,OPAQUE_OUTPUT_AUDIO"},
+            {"type":"encrypted_content","encrypted_content":"OPAQUE_ENCRYPTED_OUTPUT"}
+        ]}),
     ];
     for compact in [false, true] {
         let conversation = scan(&items, compact);
         assert_eq!(conversation.messages.len(), 5);
-        assert_eq!(conversation.messages[0].invocations[0].name, "assets.render");
+        assert_eq!(
+            conversation.messages[0].invocations[0].name,
+            "assets.render"
+        );
         assert_eq!(
             conversation.messages[2].invocations[0].name,
             "mcp__assets__preview"
@@ -165,7 +172,10 @@ fn native_media_results_keep_tool_names_and_only_real_call_links() {
         assert_eq!(result(&conversation, "mcp").extra["cass"]["call_id"], "mcp");
         let injected = result(&conversation, "injected");
         assert_eq!(injected.author.as_deref(), Some("delegate"));
-        assert_eq!(injected.extra["cass"]["completed_item"]["namespace"], "hooks");
+        assert_eq!(
+            injected.extra["cass"]["completed_item"]["namespace"],
+            "hooks"
+        );
         assert!(injected.extra["cass"].get("call_id").is_none());
         assert_eq!(tool_count(&conversation), 2);
     }
@@ -224,8 +234,14 @@ fn structured_and_resource_mcp_results_remain_searchable_in_compact_sessions() {
             result(&conversation, "binary-resource").content,
             "[Resource: file:///project/diagram.png]"
         );
-        assert_eq!(result(&conversation, "inline-resource").content, "[Resource]");
-        assert_eq!(tool_count(&conversation), u32::try_from(items.len()).unwrap());
+        assert_eq!(
+            result(&conversation, "inline-resource").content,
+            "[Resource]"
+        );
+        assert_eq!(
+            tool_count(&conversation),
+            u32::try_from(items.len()).unwrap()
+        );
     }
 }
 
@@ -277,6 +293,9 @@ fn empty_terminal_tool_outcomes_keep_failure_decline_and_exit_statuses() {
             result(&conversation, "declined").extra["cass"]["completed_item"]["status"],
             "declined"
         );
-        assert_eq!(tool_count(&conversation), u32::try_from(items.len()).unwrap());
+        assert_eq!(
+            tool_count(&conversation),
+            u32::try_from(items.len()).unwrap()
+        );
     }
 }

@@ -326,7 +326,10 @@ fn mcp_output(result: &Value) -> String {
     if !text.trim().is_empty() {
         return text;
     }
-    if let Some(structured) = result.get("structuredContent").filter(|value| !value.is_null()) {
+    if let Some(structured) = result
+        .get("structuredContent")
+        .filter(|value| !value.is_null())
+    {
         let text = structured
             .as_str()
             .map_or_else(|| structured.to_string(), str::to_owned);

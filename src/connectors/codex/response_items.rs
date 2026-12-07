@@ -45,7 +45,10 @@ fn tool_description(tool: &Value, namespace: Option<&str>) -> Option<String> {
         return None;
     }
     let name = label(tool, "name")?;
-    let name = namespace.map_or_else(|| name.to_owned(), |namespace| format!("{namespace}.{name}"));
+    let name = namespace.map_or_else(
+        || name.to_owned(),
+        |namespace| format!("{namespace}.{name}"),
+    );
     Some(match label(tool, "description") {
         Some(description) => format!("{name}\n{description}"),
         None => name,
@@ -75,9 +78,10 @@ fn search_output(payload: &Value) -> String {
             );
         } else if let Some(description) = tool_description(tool, None) {
             descriptions.push(description);
-        } else if let Some(error) = tool.as_str().filter(|text| {
-            text.starts_with("failed to serialize tool_search output:")
-        }) {
+        } else if let Some(error) = tool
+            .as_str()
+            .filter(|text| text.starts_with("failed to serialize tool_search output:"))
+        {
             // This is the writer's explicit serialization-error representation.
             descriptions.push(error.to_owned());
         }
@@ -156,7 +160,10 @@ pub(super) fn parse(
             compact,
             "web_search",
             label(payload, "id"),
-            payload.get("action").filter(|action| !action.is_null()).cloned(),
+            payload
+                .get("action")
+                .filter(|action| !action.is_null())
+                .cloned(),
             &web_detail(&payload["action"]),
         ),
         Some("local_shell_call") => {
@@ -172,7 +179,10 @@ pub(super) fn parse(
                 compact,
                 "local_shell",
                 label(payload, "call_id"),
-                payload.get("action").filter(|action| !action.is_null()).cloned(),
+                payload
+                    .get("action")
+                    .filter(|action| !action.is_null())
+                    .cloned(),
                 &detail,
             )
         }

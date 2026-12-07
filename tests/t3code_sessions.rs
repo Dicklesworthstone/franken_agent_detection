@@ -250,7 +250,6 @@ fn t3_exclusion_child() {
 
 #[test]
 fn v2_search_uses_settled_authored_text_and_preserves_provider_handoffs() {
-
     const PLACEHOLDER: &str = "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]";
     let tmp = tempdir().unwrap();
     let file = tmp.path().join("statev2.sqlite");

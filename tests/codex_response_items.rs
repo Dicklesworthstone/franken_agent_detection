@@ -10,8 +10,8 @@ use std::fs;
 use std::io::{Read, Write};
 
 use franken_agent_detection::{
-    CodexConnector, Connector, NormalizedConversation, ScanContext, ScanRoot,
-    extract_codex_tokens, extract_tokens_for_agent,
+    CodexConnector, Connector, NormalizedConversation, ScanContext, ScanRoot, extract_codex_tokens,
+    extract_tokens_for_agent,
 };
 use serde_json::{Value, json};
 
@@ -65,21 +65,34 @@ fn raw_only_history_keeps_hosted_search_shell_and_discovered_tools() {
     let records = [
         session(),
         turn("turn-a"),
-        raw(json!({"type":"web_search_call","id":"ws-query","status":"completed",
-            "action":{"type":"search","queries":["Rust async APIs","Rust stable releases"]}})),
-        raw(json!({"type":"web_search_call","id":"ws-open","status":"completed",
-            "action":{"type":"open_page","url":"https://example.com/manual"}})),
-        raw(json!({"type":"web_search_call","id":"ws-find","status":"completed",
-            "action":{"type":"find_in_page","url":"https://example.com/manual","pattern":"ownership"}})),
-        raw(json!({"type":"local_shell_call","id":"legacy-shell","call_id":null,
+        raw(
+            json!({"type":"web_search_call","id":"ws-query","status":"completed",
+            "action":{"type":"search","queries":["Rust async APIs","Rust stable releases"]}}),
+        ),
+        raw(
+            json!({"type":"web_search_call","id":"ws-open","status":"completed",
+            "action":{"type":"open_page","url":"https://example.com/manual"}}),
+        ),
+        raw(
+            json!({"type":"web_search_call","id":"ws-find","status":"completed",
+            "action":{"type":"find_in_page","url":"https://example.com/manual","pattern":"ownership"}}),
+        ),
+        raw(
+            json!({"type":"local_shell_call","id":"legacy-shell","call_id":null,
             "status":"completed","action":{"type":"exec","command":["sh","-c","printf hello"],
-            "timeout_ms":1000,"working_directory":"/project","env":{"LANG":"C"},"user":null}})),
-        raw(json!({"type":"local_shell_call","id":"shell-item","call_id":"shell-call",
+            "timeout_ms":1000,"working_directory":"/project","env":{"LANG":"C"},"user":null}}),
+        ),
+        raw(
+            json!({"type":"local_shell_call","id":"shell-item","call_id":"shell-call",
             "status":"completed","action":{"type":"exec","command":["pwd"],
-            "timeout_ms":null,"working_directory":"/project","env":null,"user":null}})),
-        raw(json!({"type":"tool_search_call","id":"search-item","call_id":"search-call",
-            "status":"completed","execution":"client","arguments":{"query":"repository search","limit":2}})),
-        raw(json!({"type":"tool_search_output","id":"search-output","call_id":"search-call",
+            "timeout_ms":null,"working_directory":"/project","env":null,"user":null}}),
+        ),
+        raw(
+            json!({"type":"tool_search_call","id":"search-item","call_id":"search-call",
+            "status":"completed","execution":"client","arguments":{"query":"repository search","limit":2}}),
+        ),
+        raw(
+            json!({"type":"tool_search_output","id":"search-output","call_id":"search-call",
             "status":"completed","execution":"client","tools":[
                 {"type":"function","name":"lookup","description":"Look up a repository",
                     "parameters":{"type":"object","description":"OPAQUE_PARAMETER_SCHEMA"}},
@@ -88,11 +101,14 @@ fn raw_only_history_keeps_hosted_search_shell_and_discovered_tools() {
                     {"type":"custom","name":"patch","description":"Apply a text patch",
                         "format":{"type":"text","description":"OPAQUE_TOOL_FORMAT"}}
                 ]}
-            ]})),
+            ]}),
+        ),
         raw(json!({"type":"tool_search_call","id":null,"call_id":null,
             "status":"completed","execution":"server","arguments":{"paths":["crm"]}})),
-        raw(json!({"type":"tool_search_output","id":"unlinked-output","call_id":null,
-            "status":"completed","execution":"server","tools":[]})),
+        raw(
+            json!({"type":"tool_search_output","id":"unlinked-output","call_id":null,
+            "status":"completed","execution":"server","tools":[]}),
+        ),
     ];
     for compact in [false, true] {
         let conversation = scan(&records, compact);
@@ -110,16 +126,30 @@ fn raw_only_history_keeps_hosted_search_shell_and_discovered_tools() {
             messages[3].invocations[0].arguments.as_ref().unwrap()["env"]["LANG"],
             "C"
         );
-        assert_eq!(messages[4].invocations[0].call_id.as_deref(), Some("shell-call"));
+        assert_eq!(
+            messages[4].invocations[0].call_id.as_deref(),
+            Some("shell-call")
+        );
         assert_eq!(messages[4].extra["cass"]["item_id"], "shell-item");
         assert_eq!(messages[5].invocations[0].name, "tool_search");
-        assert_eq!(messages[5].invocations[0].arguments.as_ref().unwrap()["limit"], 2);
+        assert_eq!(
+            messages[5].invocations[0].arguments.as_ref().unwrap()["limit"],
+            2
+        );
         assert_eq!(messages[6].role, "tool");
         assert_eq!(messages[6].author.as_deref(), Some("tool_search"));
         assert_eq!(messages[6].extra["cass"]["call_id"], "search-call");
         assert!(messages[6].content.contains("lookup\nLook up a repository"));
-        assert!(messages[6].content.contains("repo.read\nRead repository content"));
-        assert!(messages[6].content.contains("repo.patch\nApply a text patch"));
+        assert!(
+            messages[6]
+                .content
+                .contains("repo.read\nRead repository content")
+        );
+        assert!(
+            messages[6]
+                .content
+                .contains("repo.patch\nApply a text patch")
+        );
         assert!(messages[6].invocations.is_empty());
         assert!(messages[7].invocations[0].call_id.is_none());
         assert!(messages[7].content.contains("crm"));
@@ -127,16 +157,35 @@ fn raw_only_history_keeps_hosted_search_shell_and_discovered_tools() {
         assert!(messages[8].content.is_empty());
         assert!(messages[8].extra["cass"].get("call_id").is_none());
         assert_eq!(messages[8].extra["cass"]["item_id"], "unlinked-output");
-        assert_eq!(messages[8].extra["cass"]["response_item"]["returned_items"], 0);
-        assert!(messages.iter().all(|message| !message.content.contains("OPAQUE_")));
-        let counts: Vec<_> = messages.iter().map(|message| {
-            extract_tokens_for_agent("codex", &message.extra, &message.content, &message.role)
-                .tool_call_count
-        }).collect();
+        assert_eq!(
+            messages[8].extra["cass"]["response_item"]["returned_items"],
+            0
+        );
+        assert!(
+            messages
+                .iter()
+                .all(|message| !message.content.contains("OPAQUE_"))
+        );
+        let counts: Vec<_> = messages
+            .iter()
+            .map(|message| {
+                extract_tokens_for_agent("codex", &message.extra, &message.content, &message.role)
+                    .tool_call_count
+            })
+            .collect();
         assert_eq!(counts, [1, 1, 1, 1, 1, 1, 0, 1, 0]);
         if compact {
-            assert!(messages.iter().all(|message| message.extra.get("payload").is_none()));
-            assert!(!messages[6].extra.to_string().contains("OPAQUE_PARAMETER_SCHEMA"));
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| message.extra.get("payload").is_none())
+            );
+            assert!(
+                !messages[6]
+                    .extra
+                    .to_string()
+                    .contains("OPAQUE_PARAMETER_SCHEMA")
+            );
         }
     }
 }
@@ -145,14 +194,22 @@ fn raw_only_history_keeps_hosted_search_shell_and_discovered_tools() {
 fn hosted_web_and_shell_coalesce_with_completed_items_in_both_orders() {
     let raw_web = raw(json!({"type":"web_search_call","id":"shared-web",
         "status":"completed","action":{"type":"search","query":"Rust"}}));
-    let web = completed("turn-a", json!({"type":"WebSearch","id":"shared-web",
-        "query":"Rust","action":{"type":"search","query":"Rust"}}));
-    let raw_shell = raw(json!({"type":"local_shell_call","id":"shell-item","call_id":"shell-a",
+    let web = completed(
+        "turn-a",
+        json!({"type":"WebSearch","id":"shared-web",
+        "query":"Rust","action":{"type":"search","query":"Rust"}}),
+    );
+    let raw_shell = raw(
+        json!({"type":"local_shell_call","id":"shell-item","call_id":"shell-a",
         "status":"completed","action":{"type":"exec","command":["pwd"],
-        "working_directory":"/project","timeout_ms":1000,"env":null,"user":null}}));
-    let shell = completed("turn-a", json!({"type":"CommandExecution","id":"shell-a",
+        "working_directory":"/project","timeout_ms":1000,"env":null,"user":null}}),
+    );
+    let shell = completed(
+        "turn-a",
+        json!({"type":"CommandExecution","id":"shell-a",
         "command":["pwd"],"cwd":"/project","parsed_cmd":[],"source":"agent",
-        "status":"completed","aggregated_output":"/project","exit_code":0}));
+        "status":"completed","aggregated_output":"/project","exit_code":0}),
+    );
     let output = raw(json!({"type":"function_call_output","id":"shell-output",
         "call_id":"shell-a","output":"/project"}));
     for raw_first in [false, true] {
@@ -161,34 +218,71 @@ fn hosted_web_and_shell_coalesce_with_completed_items_in_both_orders() {
                 session(),
                 turn("turn-a"),
                 // A hosted web item ID is not this unrelated tool's call ID.
-                raw(json!({"type":"function_call","id":"independent-fc","call_id":"shared-web",
-                    "name":"independent_tool","arguments":"{}"})),
+                raw(
+                    json!({"type":"function_call","id":"independent-fc","call_id":"shared-web",
+                    "name":"independent_tool","arguments":"{}"}),
+                ),
             ];
             if raw_first {
-                records.extend([raw_web.clone(), web.clone(), raw_shell.clone(),
-                    output.clone(), shell.clone()]);
+                records.extend([
+                    raw_web.clone(),
+                    web.clone(),
+                    raw_shell.clone(),
+                    output.clone(),
+                    shell.clone(),
+                ]);
             } else {
-                records.extend([web.clone(), raw_web.clone(), shell.clone(),
-                    raw_shell.clone(), output.clone()]);
+                records.extend([
+                    web.clone(),
+                    raw_web.clone(),
+                    shell.clone(),
+                    raw_shell.clone(),
+                    output.clone(),
+                ]);
             }
             let conversation = scan(&records, compact);
             assert_eq!(conversation.messages.len(), 4);
-            let names: Vec<_> = conversation.messages.iter()
+            let names: Vec<_> = conversation
+                .messages
+                .iter()
                 .flat_map(|message| message.invocations.iter().map(|call| call.name.as_str()))
                 .collect();
             assert_eq!(names, ["independent_tool", "web_search", "local_shell"]);
-            let shell = conversation.messages.iter()
-                .find(|message| message.invocations.first().is_some_and(|call| call.name == "local_shell"))
+            let shell = conversation
+                .messages
+                .iter()
+                .find(|message| {
+                    message
+                        .invocations
+                        .first()
+                        .is_some_and(|call| call.name == "local_shell")
+                })
                 .unwrap();
-            assert_eq!(shell.invocations[0].arguments.as_ref().unwrap()["timeout_ms"], 1000);
-            let output = conversation.messages.iter().find(|message| message.role == "tool").unwrap();
+            assert_eq!(
+                shell.invocations[0].arguments.as_ref().unwrap()["timeout_ms"],
+                1000
+            );
+            let output = conversation
+                .messages
+                .iter()
+                .find(|message| message.role == "tool")
+                .unwrap();
             assert_eq!(output.content, "/project");
             assert_eq!(output.extra["cass"]["call_id"], "shell-a");
             assert!(output.invocations.is_empty());
-            let count = conversation.messages.iter().map(|message| {
-                extract_tokens_for_agent("codex", &message.extra, &message.content, &message.role)
+            let count = conversation
+                .messages
+                .iter()
+                .map(|message| {
+                    extract_tokens_for_agent(
+                        "codex",
+                        &message.extra,
+                        &message.content,
+                        &message.role,
+                    )
                     .tool_call_count
-            }).sum::<u32>();
+                })
+                .sum::<u32>();
             assert_eq!(count, 3);
         }
     }
@@ -196,46 +290,86 @@ fn hosted_web_and_shell_coalesce_with_completed_items_in_both_orders() {
 
 #[test]
 fn optional_and_unknown_fields_keep_activity_without_blob_text_or_invented_links() {
-    let conversation = scan(&[
-        session(),
-        turn("turn-a"),
-        raw(json!({"type":"web_search_call","id":null,"status":{"secret":"OPAQUE_STATUS"},
-            "action":{"type":"future_action","text":"OPAQUE_ACTION"}})),
-        raw(json!({"type":"web_search_call","id":"no-action","status":"in_progress","action":null})),
-        raw(json!({"type":"tool_search_output","id":"result-id","call_id":null,
+    let conversation = scan(
+        &[
+            session(),
+            turn("turn-a"),
+            raw(
+                json!({"type":"web_search_call","id":null,"status":{"secret":"OPAQUE_STATUS"},
+            "action":{"type":"future_action","text":"OPAQUE_ACTION"}}),
+            ),
+            raw(
+                json!({"type":"web_search_call","id":"no-action","status":"in_progress","action":null}),
+            ),
+            raw(
+                json!({"type":"tool_search_output","id":"result-id","call_id":null,
             "status":"completed","execution":"server",
-            "tools":[{"type":"future_definition","text":"OPAQUE_DEFINITION"}]})),
-    ], true);
+            "tools":[{"type":"future_definition","text":"OPAQUE_DEFINITION"}]}),
+            ),
+        ],
+        true,
+    );
     assert_eq!(conversation.messages.len(), 3);
     assert_eq!(conversation.messages[0].content, "[Tool: web_search]");
     assert!(conversation.messages[0].invocations[0].call_id.is_none());
-    assert!(conversation.messages[0].extra["cass"]["response_item"].get("status").is_none());
+    assert!(
+        conversation.messages[0].extra["cass"]["response_item"]
+            .get("status")
+            .is_none()
+    );
     assert_eq!(conversation.messages[1].content, "[Tool: web_search]");
     assert!(conversation.messages[1].invocations[0].arguments.is_none());
     assert_eq!(conversation.messages[2].role, "tool");
     assert!(conversation.messages[2].content.is_empty());
-    assert!(conversation.messages[2].extra["cass"].get("call_id").is_none());
-    assert!(conversation.messages.iter().all(|message| !message.content.contains("OPAQUE_")));
+    assert!(
+        conversation.messages[2].extra["cass"]
+            .get("call_id")
+            .is_none()
+    );
+    assert!(
+        conversation
+            .messages
+            .iter()
+            .all(|message| !message.content.contains("OPAQUE_"))
+    );
 }
 
 #[test]
 fn equal_hosted_ids_in_different_turns_and_repeated_idless_searches_are_preserved() {
-    let web = |turn| completed(turn, json!({"type":"WebSearch","id":"same-id",
-        "query":"same query","action":{"type":"search","query":"same query"}}));
-    let raw_web = || raw(json!({"type":"web_search_call","id":"same-id",
-        "action":{"type":"search","query":"same query"}}));
-    let server = || raw(json!({"type":"tool_search_call","id":null,"call_id":null,
-        "execution":"server","arguments":{"paths":["crm"]}}));
-    let conversation = scan(&[
-        session(), turn("turn-a"), raw_web(), web("turn-a"),
-        turn("turn-b"), web("turn-b"), raw_web(), server(), server(),
-    ], false);
+    let web = |turn| {
+        completed(
+            turn,
+            json!({"type":"WebSearch","id":"same-id",
+        "query":"same query","action":{"type":"search","query":"same query"}}),
+        )
+    };
+    let raw_web = || {
+        raw(json!({"type":"web_search_call","id":"same-id",
+        "action":{"type":"search","query":"same query"}}))
+    };
+    let server = || {
+        raw(json!({"type":"tool_search_call","id":null,"call_id":null,
+        "execution":"server","arguments":{"paths":["crm"]}}))
+    };
+    let conversation = scan(
+        &[
+            session(),
+            turn("turn-a"),
+            raw_web(),
+            web("turn-a"),
+            turn("turn-b"),
+            web("turn-b"),
+            raw_web(),
+            server(),
+            server(),
+        ],
+        false,
+    );
     assert_eq!(conversation.messages.len(), 4);
     assert_eq!(conversation.messages[0].extra["cass"]["turn_id"], "turn-a");
     assert_eq!(conversation.messages[1].extra["cass"]["turn_id"], "turn-b");
     assert!(conversation.messages[2..].iter().all(|message| {
-        message.invocations[0].name == "tool_search"
-            && message.invocations[0].call_id.is_none()
+        message.invocations[0].name == "tool_search" && message.invocations[0].call_id.is_none()
     }));
 }
 
