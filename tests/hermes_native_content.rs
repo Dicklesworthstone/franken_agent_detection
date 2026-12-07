@@ -280,3 +280,48 @@ fn active_only_schema_skips_undone_turns_without_requiring_compaction_columns() 
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].content, "retained");
 }
+
+/// NousResearch/hermes-agent@678ac6ee32, conversation/_store/sessions.py:
+/// update_session_cwd and backfill_acp_session_cwd.
+#[test]
+fn session_workspace_uses_native_paths_before_visible_tool_calls() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state.db");
+    let writer = database(&path, true);
+    writer
+        .execute_batch(
+            r#"ALTER TABLE sessions ADD COLUMN cwd TEXT;
+           ALTER TABLE sessions ADD COLUMN model_config TEXT;
+           ALTER TABLE sessions ADD COLUMN git_repo_root TEXT;
+           UPDATE sessions SET source='acp', cwd='/repo/subdir',
+               model_config='{"cwd":"/stale"}', git_repo_root='/repo' WHERE id='session';
+           INSERT INTO sessions (id, source, cwd, model_config, git_repo_root) VALUES
+              ('older-acp', 'acp', NULL, '{"cwd":"/archive/old-acp"}', '/archive'),
+              ('repo-only', 'cli', ' ', '{"cwd":"/ignore"}', '/repository'),
+              ('malformed', 'acp', NULL, 'not JSON', NULL),
+              ('chat', 'cli', '/chat-only', NULL, NULL);
+           INSERT INTO messages (session_id, role, content)
+              SELECT id, 'user', 'Question' FROM sessions;
+           INSERT INTO messages (session_id, role, tool_calls)
+              SELECT id, 'assistant', '[{"name":"terminal","arguments":{"workdir":"/other/tool"}}]'
+              FROM sessions WHERE id <> 'chat';"#,
+        )
+        .unwrap();
+    drop(writer);
+    let sessions = HermesConnector::new().scan(&context(&path)).unwrap();
+    let workspaces: std::collections::BTreeMap<_, _> = sessions
+        .iter()
+        .map(|conv| {
+            (
+                conv.external_id.as_deref().unwrap(),
+                conv.workspace.as_deref().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(workspaces.len(), 5);
+    assert_eq!(workspaces["session"], Path::new("/repo/subdir"));
+    assert_eq!(workspaces["older-acp"], Path::new("/archive/old-acp"));
+    assert_eq!(workspaces["repo-only"], Path::new("/repository"));
+    assert_eq!(workspaces["malformed"], Path::new("/other/tool"));
+    assert_eq!(workspaces["chat"], Path::new("/chat-only"));
+}

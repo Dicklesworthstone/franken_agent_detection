@@ -146,7 +146,7 @@ impl HermesConnector {
     /// Recognize the columns this reader consumes before querying histories.
     /// A readable foreign or unsupported schema is a skip; failing to inspect
     /// the schema is a real database error and must reach the scan caller.
-    fn schema(conn: &Connection) -> Result<Option<MessageSchema>> {
+    fn schema(conn: &Connection) -> Result<Option<HermesSchema>> {
         const TABLES: &[(&str, &str, &[&str])] = &[
             (
                 "sessions",
@@ -186,7 +186,7 @@ impl HermesConnector {
                 Ok((row.get_typed(0)?, row.get_typed(1)?))
             })
             .context("failed to inspect Hermes SQLite schema")?;
-        let mut message_schema = MessageSchema::default();
+        let mut schema = HermesSchema::default();
         for &(table, pragma, required_columns) in TABLES {
             if !tables
                 .iter()
@@ -198,11 +198,13 @@ impl HermesConnector {
             let columns: Vec<String> = conn
                 .query_map_collect(pragma, &[], |row| row.get_typed(1))
                 .with_context(|| format!("failed to inspect Hermes {table} columns"))?;
-            for required in required_columns {
-                if !columns
+            let has = |name: &str| {
+                columns
                     .iter()
-                    .any(|column| column.eq_ignore_ascii_case(required))
-                {
+                    .any(|column| column.eq_ignore_ascii_case(name))
+            };
+            for required in required_columns {
+                if !has(required) {
                     tracing::debug!(
                         table,
                         column = required,
@@ -211,31 +213,37 @@ impl HermesConnector {
                     return Ok(None);
                 }
             }
-            if table == "messages" {
-                let has = |name: &str| {
-                    columns
-                        .iter()
-                        .any(|column| column.eq_ignore_ascii_case(name))
+            if table == "sessions" {
+                let optional = |name| if has(name) { name } else { "NULL" };
+                // Only ACP persisted a workspace in model_config. Avoid returning
+                // config payloads for the other surfaces.
+                let acp_config = if has("model_config") {
+                    "CASE WHEN source = 'acp' THEN model_config END"
+                } else {
+                    "NULL"
                 };
-                message_schema.has_id = has("id");
-                message_schema.has_reasoning_content = has("reasoning_content");
+                schema.workspace_columns =
+                    [optional("cwd"), acp_config, optional("git_repo_root")].join(", ");
+            } else {
+                schema.has_id = has("id");
+                schema.has_reasoning_content = has("reasoning_content");
                 // Match Hermes search's default visibility. A compacted row is
                 // still searchable, while an undone turn has both flags clear.
                 if has("active") {
-                    message_schema.visibility.push_str(if has("compacted") {
+                    schema.visibility.push_str(if has("compacted") {
                         " AND (active = 1 OR compacted = 1)"
                     } else {
                         " AND active = 1"
                     });
                 }
                 if has("display_kind") {
-                    message_schema
+                    schema
                         .visibility
                         .push_str(" AND COALESCE(display_kind, '') <> 'hidden'");
                 }
             }
         }
-        Ok(Some(message_schema))
+        Ok(Some(schema))
     }
 
     /// Deliver complete sessions from one coherent database snapshot. Only the
@@ -268,15 +276,18 @@ impl HermesConnector {
             .with_context(|| "failed to set busy_timeout")?;
 
         conn.read_transaction(|conn| {
-            let Some(message_schema) = Self::schema(conn)? else {
+            let Some(schema) = Self::schema(conn)? else {
                 return Ok(());
             };
             let sessions: Vec<Result<HermesSession>> = conn
                 .query_map_collect(
-                    "SELECT id, source, model, title, parent_session_id, \
+                    &format!(
+                        "SELECT id, source, model, title, parent_session_id, \
                         started_at, ended_at, end_reason, \
-                        message_count, tool_call_count, input_tokens, output_tokens \
+                        message_count, tool_call_count, input_tokens, output_tokens, {} \
                      FROM sessions ORDER BY id",
+                        schema.workspace_columns
+                    ),
                     params![],
                     |row| {
                         // A bad metadata row belongs to one session, not every
@@ -297,14 +308,8 @@ impl HermesConnector {
                         return Ok(None);
                     }
                     let id = session.id.clone();
-                    Self::conversation_from_session(
-                        conn,
-                        db_path,
-                        profile,
-                        session,
-                        &message_schema,
-                    )
-                    .with_context(|| format!("Hermes session {id}"))
+                    Self::conversation_from_session(conn, db_path, profile, session, &schema)
+                        .with_context(|| format!("Hermes session {id}"))
                 });
                 match projected {
                     // Consumer cancellation is never a source error. Stop before
@@ -332,6 +337,20 @@ impl HermesConnector {
             tool_call_count: row.get_typed(9)?,
             input_tokens: row.get_typed(10)?,
             output_tokens: row.get_typed(11)?,
+            workspace: row
+                .get_typed::<Option<String>>(12)?
+                .filter(|cwd| !cwd.trim().is_empty())
+                .or_else(|| {
+                    let config = row.get_typed::<String>(13).ok()?;
+                    let json: serde_json::Value = serde_json::from_str(&config).ok()?;
+                    Some(json.get("cwd")?.as_str()?.to_owned()).filter(|cwd| !cwd.trim().is_empty())
+                })
+                .or_else(|| {
+                    row.get_typed::<String>(14)
+                        .ok()
+                        .filter(|root| !root.trim().is_empty())
+                })
+                .map(PathBuf::from),
         })
     }
 
@@ -340,13 +359,12 @@ impl HermesConnector {
         db_path: &Path,
         profile: Option<&str>,
         session: HermesSession,
-        message_schema: &MessageSchema,
+        schema: &HermesSchema,
     ) -> Result<Option<NormalizedConversation>> {
         let started_ms = session.started_at.and_then(real_to_millis);
         let ended_ms = session.ended_at.and_then(real_to_millis);
 
-        let messages =
-            Self::load_messages(conn, &session.id, session.model.as_deref(), message_schema)?;
+        let messages = Self::load_messages(conn, &session.id, session.model.as_deref(), schema)?;
         if messages.is_empty() {
             return Ok(None);
         }
@@ -357,8 +375,9 @@ impl HermesConnector {
         let started_at = started_ms.or(msg_started);
         let ended_at = ended_ms.or(msg_ended).or(started_at);
 
-        // Infer workspace from tool calls (terminal workdir, file paths)
-        let workspace = Self::infer_workspace(&messages);
+        let workspace = session
+            .workspace
+            .or_else(|| Self::infer_workspace(&messages));
 
         let title = session.title.or_else(|| {
             messages
@@ -410,7 +429,7 @@ impl HermesConnector {
         conn: &Connection,
         session_id: &str,
         session_model: Option<&str>,
-        schema: &MessageSchema,
+        schema: &HermesSchema,
     ) -> Result<Vec<NormalizedMessage>> {
         let reasoning_content = if schema.has_reasoning_content {
             "reasoning_content"
@@ -639,10 +658,12 @@ struct HermesSession {
     tool_call_count: Option<i64>,
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
+    workspace: Option<PathBuf>,
 }
 
 #[derive(Default)]
-struct MessageSchema {
+struct HermesSchema {
+    workspace_columns: String,
     has_id: bool,
     has_reasoning_content: bool,
     visibility: String,
