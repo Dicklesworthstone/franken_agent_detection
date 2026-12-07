@@ -23,6 +23,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use base64::prelude::*;
 use serde_json::Value;
 use walkdir::WalkDir;
 
@@ -661,7 +662,7 @@ impl CopilotCliConnector {
         if (trimmed.starts_with('{') || trimmed.starts_with('['))
             && let Ok(val) = serde_json::from_str::<Value>(trimmed)
         {
-            return Ok(self.parse_session_json(&val, path));
+            return Ok(Self::parse_session_document(&val, path));
         }
 
         self.parse_event_log_jsonl_reader(
@@ -747,28 +748,11 @@ impl CopilotCliConnector {
         }])
     }
 
-    /// Parse a legacy CLI session-state JSON file (single JSON document).
-    #[allow(clippy::too_many_lines)]
-    fn parse_session_json(&self, val: &Value, path: &Path) -> Vec<NormalizedConversation> {
-        // Try extracting messages from "events" or "history" arrays.
-        let events = val
-            .get("events")
-            .and_then(|v| v.as_array())
-            .or_else(|| val.get("history").and_then(|v| v.as_array()));
-
-        // Try "messages" array as well (chat-style session state).
-        let events = events.or_else(|| val.get("messages").and_then(|v| v.as_array()));
-
-        // Also check for "conversation" array wrapper.
-        let events = events.or_else(|| val.get("conversation").and_then(|v| v.as_array()));
-
-        let Some(events) = events else {
-            // If there's a top-level array, try each element.
-            if let Some(arr) = val.as_array() {
-                return self.parse_session_array(arr, path);
-            }
-            return Vec::new();
-        };
+    /// Project a single legacy wrapper, retaining only an actual session ID.
+    fn parse_session_json(val: &Value, path: &Path) -> Option<NormalizedConversation> {
+        let events = ["events", "history", "messages", "conversation"]
+            .into_iter()
+            .find_map(|key| val.get(key).and_then(Value::as_array))?;
 
         let mut projection = EventProjection::default();
         for event in events {
@@ -785,17 +769,18 @@ impl CopilotCliConnector {
         } = projection;
 
         if messages.is_empty() {
-            return Vec::new();
+            return None;
         }
 
-        let session_id = val
-            .get("session_id")
-            .or_else(|| val.get("sessionId"))
-            .or_else(|| val.get("id"))
-            .and_then(|v| v.as_str())
-            .map(String::from)
-            .or(native_session_id)
-            .or_else(|| path.file_stem().and_then(|n| n.to_str()).map(String::from));
+        let session_id = ["session_id", "sessionId", "id"]
+            .into_iter()
+            .find_map(|key| {
+                val.get(key)
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+            })
+            .map(str::to_owned)
+            .or(native_session_id);
 
         let workspace = val
             .get("cwd")
@@ -827,7 +812,7 @@ impl CopilotCliConnector {
             "source": "copilot-cli",
         });
 
-        vec![NormalizedConversation {
+        Some(NormalizedConversation {
             agent_slug: "copilot_cli".to_string(),
             external_id: session_id,
             title,
@@ -837,31 +822,66 @@ impl CopilotCliConnector {
             ended_at,
             metadata,
             messages,
-        }]
+        })
     }
 
-    /// Parse a top-level JSON array where each element may be a conversation.
-    fn parse_session_array(&self, arr: &[Value], path: &Path) -> Vec<NormalizedConversation> {
-        let mut conversations = Vec::new();
-        for (i, element) in arr.iter().enumerate() {
-            let mut convs = self.parse_session_json(element, path);
-            if convs.is_empty() {
-                continue;
-            }
-            // Assign external_id from array index if not set.
-            for conv in &mut convs {
-                if conv.external_id.is_none() {
-                    conv.external_id = Some(format!(
-                        "{}-{i}",
-                        path.file_stem()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("session")
-                    ));
+    fn parse_session_document(val: &Value, path: &Path) -> Vec<NormalizedConversation> {
+        // Preserve the original slot, including skipped entries and nested
+        // arrays. Compacting first changes existing IDs when an entry becomes
+        // readable. Qualify slots by the file so independent archives coexist.
+        fn project(
+            array: &[Value],
+            path: &Path,
+            prefix: &str,
+            entries: &mut Vec<(String, NormalizedConversation)>,
+        ) {
+            for (index, item) in array.iter().enumerate() {
+                let slot = format!("{prefix}/{index}");
+                if let Some(children) = item.as_array() {
+                    project(children, path, &slot, entries);
+                } else if let Some(conv) = CopilotCliConnector::parse_session_json(item, path) {
+                    entries.push((slot, conv));
                 }
             }
-            conversations.extend(convs);
         }
-        conversations
+
+        let Some(array) = val.as_array() else {
+            return Self::parse_session_json(val, path)
+                .map(|mut conv| {
+                    if conv.external_id.is_none() {
+                        conv.external_id =
+                            path.file_stem().and_then(|s| s.to_str()).map(str::to_owned);
+                    }
+                    conv
+                })
+                .into_iter()
+                .collect();
+        };
+
+        let mut entries = Vec::new();
+        project(array, path, "", &mut entries);
+        let mut used: HashSet<_> = entries
+            .iter()
+            .filter_map(|(_, conv)| conv.external_id.clone())
+            .collect();
+        let identity = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let source_key = BASE64_URL_SAFE_NO_PAD.encode(identity.as_os_str().as_encoded_bytes());
+        entries
+            .into_iter()
+            .map(|(slot, mut conv)| {
+                if conv.external_id.is_none() {
+                    let base = format!("copilot-cli-archive:{source_key}:{slot}");
+                    let mut id = base.clone();
+                    let mut collision = 0;
+                    while !used.insert(id.clone()) {
+                        collision += 1;
+                        id = format!("{base}:{collision}");
+                    }
+                    conv.external_id = Some(id);
+                }
+                conv
+            })
+            .collect()
     }
 
     /// Extract role and content from a CLI event log entry.

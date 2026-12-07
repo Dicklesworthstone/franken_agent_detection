@@ -929,3 +929,65 @@ fn opaque_transient_or_invalid_reasoning_never_becomes_searchable_text() {
         assert_eq!(conversation.messages[0].content, "Explain.");
     }
 }
+
+#[test]
+fn anonymous_legacy_archive_sessions_keep_distinct_repeatable_identities() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = dir.path().join(".copilot/history-session-state");
+    fs::create_dir_all(&history).unwrap();
+    let source = history.join("batch.json");
+    let anonymous = || json!({"messages":[{"role":"user","content":"same prompt"}]});
+    let mut archive = json!([null, anonymous(), [anonymous()], {
+        "session_id": " ", "sessionId": "provider-session",
+        "events": [{"role":"user","content":"root wrapper"}]
+    }, {"events": native_history()}]);
+    fs::write(&source, archive.to_string()).unwrap();
+
+    let connector = CopilotCliConnector::new();
+    let ids = |path: &Path| -> Vec<String> {
+        connector
+            .scan(&context(path))
+            .unwrap()
+            .into_iter()
+            .map(|conv| conv.external_id.unwrap())
+            .collect()
+    };
+    let original = ids(&source);
+    assert_eq!(original.len(), 4);
+    assert_ne!(original[0], original[1]);
+    assert_eq!(&original[2..], ["provider-session", "native-session-id"]);
+    assert_eq!(ids(&source), original);
+
+    // Identically named archives from different roots are independent.
+    let other = dir
+        .path()
+        .join("second/.copilot/history-session-state/batch.json");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::copy(&source, &other).unwrap();
+    let other_ids = ids(&other);
+    assert_ne!(other_ids[0], original[0]);
+    assert_ne!(other_ids[1], original[1]);
+    assert_eq!(other_ids[2..], original[2..]);
+
+    // Filling a previously unreadable slot leaves existing positions intact.
+    archive[0] = anonymous();
+    fs::write(&source, archive.to_string()).unwrap();
+    assert_eq!(&ids(&source)[1..], original.as_slice());
+
+    // A later explicit provider ID always wins over a generated spelling.
+    let mut named = anonymous();
+    named["id"] = json!(original[0]);
+    archive.as_array_mut().unwrap().push(named);
+    fs::write(&source, archive.to_string()).unwrap();
+    let updated = ids(&source);
+    assert_ne!(updated[1], original[0]);
+    assert_eq!(updated[5], original[0]);
+    assert_eq!(&updated[2..5], &original[1..]);
+    assert_eq!(
+        updated
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        6
+    );
+}
