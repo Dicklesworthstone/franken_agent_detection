@@ -336,9 +336,9 @@ struct WireTree {
     model_state: Vec<(Option<String>, Option<String>)>,
     branch_leaf_count: usize,
     active_branch_len: usize,
-    /// The active leaf entry, and whether the header named it explicitly.
+    /// The active leaf entry and the producer state that selected it.
     active_leaf: Option<usize>,
-    leaf_from_header: bool,
+    active_leaf_source: &'static str,
     integrity: TreeIntegrity,
 }
 
@@ -349,6 +349,7 @@ impl WireTree {
         header_provider: Option<&String>,
         header_model: Option<&String>,
         header_leaf: Option<&str>,
+        use_entry_leaf: bool,
     ) -> Self {
         let n = entries.len();
         // v1 logs carry no ids: every entry is a tree node, linked in file
@@ -405,9 +406,9 @@ impl WireTree {
             }
         }
 
-        // Active branch: the header's explicit `leafId` (pi_agent_rust) when
-        // it names an entry of an intact tree, else pi's leaf on load — the
-        // last tree entry in the file — walked to its root.
+        // pi_agent_rust can select the leaf in its header. OMP can preserve
+        // the selected leaf on a late entry written to a different branch.
+        // Otherwise Pi's leaf on load is the last tree entry in file order.
         let mut on_active_branch = vec![false; n];
         let mut path = Vec::new();
         // pi_agent_rust persists an empty leafId when navigation resets to the
@@ -416,10 +417,14 @@ impl WireTree {
         let explicit_leaf = header_leaf
             .filter(|_| integrity == TreeIntegrity::Ok)
             .and_then(|leaf| by_id.get(leaf).copied());
-        let leaf = if explicit_root {
-            None
+        let (leaf, active_leaf_source) = if explicit_root {
+            (None, "header_root")
+        } else if let Some(leaf) = explicit_leaf {
+            (Some(leaf), "header_leaf_id")
+        } else if use_entry_leaf && integrity == TreeIntegrity::Ok {
+            omp_active_leaf(entries, &by_id)
         } else {
-            explicit_leaf.or_else(|| entries.iter().rposition(is_node))
+            (entries.iter().rposition(is_node), "last_entry")
         };
         let mut cursor = leaf;
         while let Some(idx) = cursor {
@@ -534,10 +539,43 @@ impl WireTree {
             branch_leaf_count,
             active_branch_len: path.len(),
             active_leaf: leaf,
-            leaf_from_header: explicit_root || explicit_leaf.is_some(),
+            active_leaf_source,
             integrity,
         }
     }
+}
+
+/// OMP's `resolveSessionLeafId` restores the selection captured by a late
+/// entry. A missing target falls back to the newest entry that selected itself,
+/// not another late usage marker. Invalid pointer types use the same fallback.
+fn omp_active_leaf(
+    entries: &[WireEntry],
+    by_id: &HashMap<String, usize>,
+) -> (Option<usize>, &'static str) {
+    let Some(last) = entries.iter().rposition(|entry| entry.id.is_some()) else {
+        return (None, "last_entry");
+    };
+    match entries[last].value.get("activeLeafId") {
+        None => return (Some(last), "last_entry"),
+        Some(Value::Null) => return (None, "entry_root"),
+        Some(Value::String(id)) => {
+            if let Some(&leaf) = by_id.get(id) {
+                return (Some(leaf), "entry_active_leaf_id");
+            }
+        }
+        Some(_) => {}
+    }
+    let leaf = entries.iter().rposition(|entry| {
+        let Some(id) = entry.id.as_deref() else {
+            return false;
+        };
+        match entry.value.get("activeLeafId") {
+            None => true,
+            Some(Value::String(selected)) => selected == id,
+            Some(_) => false,
+        }
+    });
+    (leaf, "last_self_selected_entry")
 }
 
 /// Whether following `parent` links from any entry loops.
@@ -659,6 +697,29 @@ pub(super) fn has_pi_usage(usage: Option<&Value>) -> bool {
         })
 }
 
+/// Both producers journal separately billed calls outside model context:
+/// Pi uses `usage` / `kind`, while OMP uses `model_usage` / `purpose`.
+/// Share admission with tree reconstruction so a malformed OMP billing row
+/// cannot redirect the active branch or introduce a spurious missing parent.
+fn standalone_usage_attribution(value: &Value) -> Option<(&str, &str, &str)> {
+    let kind_field = match value.get("type")?.as_str()? {
+        "usage" => "kind",
+        "model_usage" => "purpose",
+        _ => return None,
+    };
+    let nonempty = |key: &str| {
+        value
+            .get(key)?
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    };
+    let kind = nonempty(kind_field)?;
+    let provider = nonempty("provider")?;
+    let model = nonempty("model")?;
+    has_pi_usage(value.get("usage")).then_some((kind, provider, model))
+}
+
 /// What one tree entry contributes as a normalized message, before
 /// provenance is attached.
 struct EmittedEntry {
@@ -769,26 +830,18 @@ fn emit_entry(
                 provenance,
             })
         }
-        "usage" => {
-            // Pi's appendUsage records separate operations such as cache warming.
-            // They carry their own charge and never contribute model context.
-            let kind = value.get("kind")?.as_str()?.trim();
-            let provider = value.get("provider")?.as_str()?.trim();
-            let model = value.get("model")?.as_str()?.trim();
-            if kind.is_empty()
-                || provider.is_empty()
-                || model.is_empty()
-                || !has_pi_usage(value.get("usage"))
-            {
-                return None;
-            }
+        "usage" | "model_usage" => {
+            // Pi's appendUsage and OMP's appendModelUsage carry independent
+            // charges, including the usage of discarded OMP assistant turns.
+            // Keep auxiliary completion/judgment details in the raw extra.
+            let (kind, provider, model) = standalone_usage_attribution(value)?;
             provenance.insert("usage_only".into(), Value::Bool(true));
             provenance.insert("usage_kind".into(), Value::from(kind));
             provenance.insert("provider".into(), Value::from(provider));
             provenance.insert("model".into(), Value::from(model));
             Some(EmittedEntry {
                 role: "system".into(),
-                source_role: "usage".into(),
+                source_role: entry.entry_type().into(),
                 content: String::new(),
                 author: None,
                 invocations: Vec::new(),
@@ -909,9 +962,9 @@ fn emit_entry(
 /// - `model` / `provider`: the selection inherited along the entry's own
 ///   branch.
 ///
-/// Standalone `usage` entries become empty-content system messages, retaining
-/// their operation category in `extra.cass.usage_kind` and their reported
-/// counters in `extra.usage`. Empty assistant messages with valid usage also
+/// Standalone `usage` / `model_usage` entries become empty-content system
+/// messages, retaining their kind / purpose in `extra.cass.usage_kind` and their
+/// reported counters in `extra.usage`. Empty assistant messages with valid usage also
 /// remain available to token extraction. Both carry `extra.cass.usage_only`,
 /// and standalone operations have `in_active_context = false`.
 ///
@@ -1112,6 +1165,12 @@ pub(crate) fn try_parse_session_records<S: AsRef<str>>(
                         }
                     }
                 }
+                "model_usage" if standalone_usage_attribution(&val).is_none() => {
+                    // Unsupported/malformed billing rows have no transcript or
+                    // branch-state contribution. Do not let their ids, parents
+                    // or activeLeafId override an otherwise intact OMP history.
+                    continue;
+                }
                 _ => {}
             }
 
@@ -1130,6 +1189,7 @@ pub(crate) fn try_parse_session_records<S: AsRef<str>>(
         provider.as_ref(),
         model_id.as_ref(),
         header_leaf.as_deref(),
+        agent_slug == "omp",
     );
 
     let mut messages = Vec::new();
@@ -1175,7 +1235,7 @@ pub(crate) fn try_parse_session_records<S: AsRef<str>>(
                     Some("aborted" | "error" | "deferred")
                 ));
         let in_active_context = tree.in_active_context[idx]
-            && entry.entry_type() != "usage"
+            && !matches!(entry.entry_type(), "usage" | "model_usage")
             && !excluded_from_requests
             && (entry.entry_type() != "compaction" || tree.context_compaction == Some(idx));
 
@@ -1280,9 +1340,7 @@ pub(crate) fn try_parse_session_records<S: AsRef<str>>(
             "branch_leaf_count": tree.branch_leaf_count,
             "off_branch_message_count": off_branch_message_count,
             "active_leaf_id": tree.active_leaf.and_then(|leaf| entries[leaf].id.clone()),
-            "active_leaf_source": if tree.leaf_from_header {
-                if tree.active_leaf.is_some() { "header_leaf_id" } else { "header_root" }
-            } else { "last_entry" },
+            "active_leaf_source": tree.active_leaf_source,
             "active_context": "compaction_and_context_edit_aware",
         },
     });

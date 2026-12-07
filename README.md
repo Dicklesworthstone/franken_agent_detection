@@ -1166,6 +1166,13 @@ connectors also retain empty assistant replies with valid usage, including
 aborted calls. `extract_tokens_for_agent` counts each producer usage record once,
 including cache-only consumption and reported zero counters.
 
+OMP's native `model_usage` records retain charges for discarded assistant turns
+and separately billed calls, with `purpose` as the usage category. Completion,
+judgment, cache-refresh and timing details remain in the raw `extra` metadata.
+Late records honor the producer's `activeLeafId` selection instead of moving the
+active conversation to the billing record's branch; an explicit null selection
+keeps the archive while selecting an empty context.
+
 For `pi_agent_rust`, an explicitly empty saved `leafId` selects the root: archived
 messages remain searchable but none belongs to the active context. Session-wide
 `pi.session.workdir.v1` records resolve a reattached workspace independently of

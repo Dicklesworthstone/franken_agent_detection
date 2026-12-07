@@ -1675,7 +1675,9 @@ pub fn extract_tokens_for_agent(
             let is_assistant =
                 extra.pointer("/message/role").and_then(Value::as_str) == Some("assistant");
             let usage = match entry_type {
-                Some("compaction" | "branch_summary" | "usage") => extra.get("usage"),
+                Some("compaction" | "branch_summary" | "usage" | "model_usage") => {
+                    extra.get("usage")
+                }
                 _ if is_assistant => extra.pointer("/message/usage"),
                 _ => None,
             };
