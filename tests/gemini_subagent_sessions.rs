@@ -599,3 +599,137 @@ fn aliased_project_roots_do_not_duplicate_delegated_history_or_receipts() {
     ctx.scan_roots.push(ScanRoot::local(alias));
     assert_eq!(scan_all_routes(&ctx).len(), 1);
 }
+
+fn write_runtime_session(home: &Path, store: &str, id: &str) -> PathBuf {
+    let path = home
+        .join(store)
+        .join("project/chats")
+        .join(format!("session-{id}.jsonl"));
+    write_records(
+        &path,
+        &[
+            json!({"sessionId":id, "projectHash":"project", "kind":"main"}),
+            message("question", "user", id),
+        ],
+    );
+    path
+}
+
+#[test]
+fn gemini_runtime_store_child() {
+    let Some(expected) = std::env::var_os("FAD_GEMINI_RUNTIME_EXPECT") else {
+        return;
+    };
+    let scope = PathBuf::from(std::env::var_os("FAD_GEMINI_RUNTIME_WORK").unwrap());
+    let ctx = ScanContext::local_default(scope, None);
+    let mut ids: Vec<_> = scan_all_routes(&ctx)
+        .into_iter()
+        .map(|c| c.external_id.unwrap())
+        .collect();
+    ids.sort();
+    assert_eq!(ids.join(","), expected.to_str().unwrap());
+    let report = detect_installed_agents(&AgentDetectOptions {
+        only_connectors: Some(vec!["gemini".into()]),
+        include_undetected: true,
+        ..AgentDetectOptions::default()
+    })
+    .unwrap();
+    let entry = &report.installed_agents[0];
+    assert_eq!(entry.detected, !ids.is_empty());
+    if let Some(path) = std::env::var_os("FAD_GEMINI_RUNTIME_PROBE") {
+        assert!(
+            entry
+                .root_paths
+                .contains(&PathBuf::from(path).display().to_string()),
+            "{entry:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sandbox_history_and_native_home_discovery_do_not_require_the_writers_environment() {
+    // google-gemini/gemini-cli@1de1add13d43: config/storage.ts moves
+    // sandbox-exec runtime state to homedir()/.cache/.gemini; utils/paths.ts
+    // defines GEMINI_CLI_HOME as an alternate home, not the store itself.
+    let dirs = TempDir::new().unwrap();
+    let home = dirs.path().join("home");
+    let native = dirs.path().join("other-home");
+    write_runtime_session(&home, ".cache/.gemini/tmp", "sandbox");
+    let regular = write_runtime_session(&native, ".gemini/tmp", "regular");
+    write_runtime_session(&native, ".cache/.gemini/tmp", "seatbelt");
+    let missing = dirs.path().join("absent");
+    for (replacement, exact, expected, probe) in [
+        (None, None, "sandbox", Some(home.join(".cache/.gemini/tmp"))),
+        (
+            Some(&native),
+            None,
+            "regular,seatbelt",
+            Some(native.join(".cache/.gemini/tmp")),
+        ),
+        (Some(&missing), None, "", None),
+        (
+            Some(&native),
+            Some(&regular),
+            "regular",
+            Some(regular.clone()),
+        ),
+        (Some(&native), Some(&missing), "", None),
+    ] {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "gemini_runtime_store_child", "--nocapture"])
+            .env("HOME", &home)
+            .env("FAD_GEMINI_RUNTIME_WORK", dirs.path().join("index"))
+            .env("FAD_GEMINI_RUNTIME_EXPECT", expected)
+            .env_remove("SANDBOX")
+            .env_remove("GEMINI_HOME")
+            .env_remove("GEMINI_CLI_HOME")
+            .env_remove("CASS_EXCLUDE_PATHS")
+            .env_remove("FAD_GEMINI_RUNTIME_PROBE");
+        if let Some(path) = replacement {
+            cmd.env("GEMINI_CLI_HOME", path);
+        }
+        if let Some(path) = exact {
+            cmd.env("GEMINI_HOME", path);
+        }
+        if let Some(path) = probe {
+            cmd.env("FAD_GEMINI_RUNTIME_PROBE", path);
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{expected:?}\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn copied_homes_restore_both_runtime_stores_without_scanning_transport_siblings() {
+    let tmp = TempDir::new().unwrap();
+    let container = tmp.path().join("transport");
+    let home = container.join("alice");
+    write_runtime_session(&home, ".gemini/tmp", "regular");
+    write_runtime_session(&home, ".cache/.gemini/tmp", "seatbelt");
+    write_runtime_session(&container, ".cache/.gemini/tmp", "unselected");
+    let origin = Origin::remote_with_host("gemini-runtime-copy", "mac");
+    let mirror =
+        ScanRoot::remote(container, origin, None).with_mirrored_source_path("/Users/alice");
+    for root in [ScanRoot::local(home), mirror] {
+        let ctx = ScanContext::with_roots(tmp.path().join("index"), vec![root], None);
+        let mut ids: Vec<_> = scan_all_routes(&ctx)
+            .into_iter()
+            .map(|c| c.external_id.unwrap())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["regular", "seatbelt"]);
+    }
+    let probes = franken_agent_detection::default_probe_paths_tilde();
+    let paths = &probes
+        .into_iter()
+        .find(|(slug, _)| *slug == "gemini")
+        .unwrap()
+        .1;
+    assert!(paths.iter().any(|p| p == "~/.cache/.gemini/tmp"));
+}

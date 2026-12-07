@@ -157,6 +157,8 @@ fn supports_home_mirror(store: &[&str]) -> bool {
         || matches!(
             store,
             [".codex", "sessions" | "archived_sessions"]
+                | [".gemini", "tmp"]
+                | [".cache", ".gemini", "tmp"]
                 | [".claude", "projects"]
                 | [".config", "claude-code" | "claude", "projects"]
                 | [

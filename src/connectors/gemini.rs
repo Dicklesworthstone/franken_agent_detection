@@ -14,8 +14,8 @@ use super::scan::{
 };
 use super::source_read::{BudgetReader, SourceFailures, SourceSnapshot, json_read_error};
 use super::utils::{
-    MAX_SCAN_FILE_BYTES, env_path_nonempty, excluded_scan_paths_from_env,
-    is_injected_context_message, path_is_excluded, unwrap_skill_invocations,
+    MAX_SCAN_FILE_BYTES, excluded_scan_paths_from_env, is_injected_context_message,
+    path_is_excluded, unwrap_skill_invocations,
 };
 use super::{
     Connector, file_modified_since, flatten_content, franken_detection_for_connector,
@@ -314,13 +314,6 @@ impl GeminiConnector {
         Self
     }
 
-    fn root() -> PathBuf {
-        if let Some(explicit) = env_path_nonempty("GEMINI_HOME") {
-            return explicit;
-        }
-        dirs::home_dir().unwrap_or_default().join(".gemini/tmp")
-    }
-
     fn is_session_file(path: &Path) -> bool {
         crate::is_gemini_session_file(path)
             && (crate::gemini_subagent_path_identity(path).is_none()
@@ -386,22 +379,43 @@ impl GeminiConnector {
 
     fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let mut roots: Vec<ScanRoot> = if ctx.use_default_detection() {
-            if Self::looks_like_root(&ctx.data_dir) {
+            if let Some(configured) = crate::env_override_roots("gemini") {
+                configured.into_iter().map(ScanRoot::local).collect()
+            } else if Self::looks_like_root(&ctx.data_dir) {
                 vec![ScanRoot::local(ctx.data_dir.clone())]
             } else {
-                vec![ScanRoot::local(Self::root())]
+                // The scanner can run outside the sandbox after both kinds of
+                // sessions have been written. Look for both persistent stores.
+                dirs::home_dir()
+                    .into_iter()
+                    .flat_map(|home| [home.join(".gemini/tmp"), home.join(".cache/.gemini/tmp")])
+                    .map(ScanRoot::local)
+                    .collect()
             }
         } else {
             let mut explicit = Vec::new();
             for scan_root in &ctx.scan_roots {
-                if let Some(path) = scan_root.mirrored_store(&[".gemini", "tmp"])
-                    && Self::looks_like_root(&path)
-                {
-                    explicit.push(scan_root.with_path(path));
+                let mut resolved_mirror = false;
+                for store in [&[".gemini", "tmp"][..], &[".cache", ".gemini", "tmp"][..]] {
+                    if let Some(path) = scan_root.mirrored_store(store) {
+                        resolved_mirror = true;
+                        if Self::looks_like_root(&path) {
+                            explicit.push(scan_root.with_path(path));
+                        }
+                    }
                 }
-                let candidate = scan_root.path.join(".gemini/tmp");
-                if Self::looks_like_root(&candidate) {
-                    explicit.push(scan_root.with_path(candidate));
+                if resolved_mirror {
+                    // A copied home or runtime owns only the selected stores.
+                    // Unrelated siblings may coexist inside its transport.
+                    continue;
+                }
+                if scan_root.mirrored_source_path.is_none() {
+                    for store in [".gemini/tmp", ".cache/.gemini/tmp"] {
+                        let candidate = scan_root.path.join(store);
+                        if Self::looks_like_root(&candidate) {
+                            explicit.push(scan_root.with_path(candidate));
+                        }
+                    }
                 }
                 if Self::looks_like_root(&scan_root.path) {
                     explicit.push(scan_root.clone());

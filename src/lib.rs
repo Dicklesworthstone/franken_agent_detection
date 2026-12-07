@@ -664,11 +664,21 @@ fn env_override_roots(slug: &str) -> Option<Vec<PathBuf>> {
             Some(roots)
         }
         "gemini" => {
-            let root = read_path("GEMINI_HOME")?;
-            // GEMINI_HOME directly replaces the session root, even if it is
-            // missing. A file root must satisfy the scanner's path admission.
-            let admitted = root.is_dir() || (root.is_file() && is_gemini_session_file(&root));
-            Some(admitted.then_some(root).into_iter().collect())
+            if let Some(root) = read_path("GEMINI_HOME") {
+                // The explicit store selection can be a single watched file.
+                let admitted = root.is_dir() || (root.is_file() && is_gemini_session_file(&root));
+                return Some(admitted.then_some(root).into_iter().collect());
+            }
+            // The CLI's homedir() treats this literal path as an alternative
+            // home. The regular and sandbox-exec histories can coexist there.
+            let home = std::env::var_os("GEMINI_CLI_HOME").filter(|p| !p.is_empty())?;
+            let home = PathBuf::from(home);
+            Some(
+                [home.join(".gemini/tmp"), home.join(".cache/.gemini/tmp")]
+                    .into_iter()
+                    .filter(|p| p.is_dir())
+                    .collect(),
+            )
         }
         "hermes" => {
             if let Some(db) = read_path("HERMES_SQLITE_DB").filter(|path| path.is_file()) {
@@ -1146,6 +1156,7 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
         }
         "gemini" => {
             maybe_push(&mut out, &[".gemini"]);
+            maybe_push(&mut out, &[".cache", ".gemini", "tmp"]);
             maybe_push(&mut out, &[".config", "gemini"]);
         }
         "github-copilot" => {
@@ -2061,6 +2072,7 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
                 ],
                 "gemini" => vec![
                     tilde(&[".gemini", "tmp"]),
+                    tilde(&[".cache", ".gemini", "tmp"]),
                     tilde(&[".gemini"]),
                     tilde(&[".config", "gemini"]),
                 ],
