@@ -69,6 +69,7 @@ use super::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks,
 };
+use super::source_read::SourceSnapshot;
 use super::utils::{
     excluded_scan_paths_from_env, path_is_excluded, read_capped_bytes, unwrap_skill_invocations,
 };
@@ -92,6 +93,11 @@ const KEY_SIZE: usize = 32;
 pub struct ChatGptConnector {
     /// Optional encryption key for v2/v3 conversations
     encryption_key: Option<[u8; KEY_SIZE]>,
+}
+
+struct ValidatedExport {
+    bytes: Vec<u8>,
+    reserved_ids: HashSet<String>,
 }
 
 /// Deserialize one export entry at a time without retaining the full corpus.
@@ -1030,10 +1036,7 @@ impl ChatGptConnector {
         })
     }
 
-    fn scan_export(
-        path: &Path,
-        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
-    ) -> Result<usize> {
+    fn read_export(path: &Path) -> Result<ValidatedExport> {
         let Some(bytes) =
             read_capped_bytes(path).with_context(|| format!("read {}", path.display()))?
         else {
@@ -1062,6 +1065,21 @@ impl ChatGptConnector {
         })
         .with_context(|| format!("parse ChatGPT export {}", path.display()))?;
 
+        Ok(ValidatedExport {
+            bytes,
+            reserved_ids,
+        })
+    }
+
+    fn emit_export(
+        path: &Path,
+        export: ValidatedExport,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<usize> {
+        let ValidatedExport {
+            bytes,
+            mut reserved_ids,
+        } = export;
         let identity = Self::source_identity(path);
         let source_key = BASE64_URL_SAFE_NO_PAD.encode(identity.as_os_str().as_encoded_bytes());
         let mut emitted = 0;
@@ -1245,6 +1263,11 @@ impl Connector for ChatGptConnector {
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
+        let mut first_failure = None;
+        let mut defer = |path: &Path, error: anyhow::Error| {
+            tracing::warn!(path = %path.display(), %error, "ChatGPT source needs retry");
+            first_failure.get_or_insert(error);
+        };
         self.visit_sources(ctx, &excluded_paths, &mut |root, path, is_encrypted| {
             let discovered = DiscoveredSourceFile::new(
                 "chatgpt",
@@ -1254,61 +1277,63 @@ impl Connector for ChatGptConnector {
                 true,
             )
             .with_fs_metadata();
+            let snapshot = SourceSnapshot::capture(&discovered);
+            let is_export = Self::is_export_path(&path);
             if !hooks.should_scan(&discovered) {
                 return Ok(());
             }
             ctx.tick();
+            let snapshot = match snapshot {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    defer(&path, error.context(format!("inspect {}", path.display())));
+                    return Ok(());
+                }
+            };
 
-            if Self::is_export_path(&path) {
-                let emitted = Self::scan_export(&path, &mut |mut conversation| {
+            let emitted = if is_export {
+                let export = match Self::read_export(&path) {
+                    Ok(export) => export,
+                    Err(error) => {
+                        defer(&path, error);
+                        return Ok(());
+                    }
+                };
+                Self::emit_export(&path, export, &mut |mut conversation| {
                     root.apply_workspace_rewrite(&mut conversation);
                     on_conversation(conversation)
-                })?;
-                if !discovered.fs_metadata_changed() {
-                    hooks.complete(&SourceCompletion {
-                        source: discovered,
-                        required_sidecars: Vec::new(),
-                        conversations_emitted: emitted,
-                    })?;
-                }
-                return Ok(());
-            }
-
-            match self.parse_conversation_file(&path, ctx.since_ts, is_encrypted) {
-                Ok(Some(mut conversation)) => {
-                    root.apply_workspace_rewrite(&mut conversation);
-                    tracing::debug!(
-                        path = %path.display(),
-                        messages = conversation.messages.len(),
-                        encrypted = is_encrypted,
-                        "chatgpt extracted conversation"
-                    );
-                    on_conversation(conversation)?;
-                    if !discovered.fs_metadata_changed() {
-                        hooks.complete(&SourceCompletion {
-                            source: discovered,
-                            required_sidecars: Vec::new(),
-                            conversations_emitted: 1,
-                        })?;
+                })?
+            } else {
+                match self.parse_conversation_file(&path, ctx.since_ts, is_encrypted) {
+                    Ok(Some(mut conversation)) => {
+                        root.apply_workspace_rewrite(&mut conversation);
+                        on_conversation(conversation)?;
+                        1
+                    }
+                    Ok(None) => return Ok(()),
+                    Err(error) => {
+                        if error.is::<std::io::Error>() {
+                            defer(&path, error);
+                        } else {
+                            tracing::warn!(path = %path.display(), %error,
+                                "ChatGPT native conversation could not be decoded");
+                        }
+                        return Ok(());
                     }
                 }
-                Ok(None) => {
-                    tracing::debug!(
-                        path = %path.display(),
-                        "chatgpt no messages in conversation"
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        encrypted = is_encrypted,
-                        error = %error,
-                        "chatgpt failed to read, decrypt, or parse conversation"
-                    );
-                }
+            };
+            // Delivery uses an in-memory snapshot. Replacing the file with a
+            // same-size copy during a callback must not certify the new file.
+            if snapshot.check(&path).is_ok() {
+                hooks.complete(&SourceCompletion {
+                    source: discovered,
+                    required_sidecars: Vec::new(),
+                    conversations_emitted: emitted,
+                })?;
             }
             Ok(())
-        })
+        })?;
+        first_failure.map_or(Ok(()), Err)
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {

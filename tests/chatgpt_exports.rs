@@ -923,3 +923,153 @@ fn plaintext_factory_skips_encrypted_stores_even_with_a_configured_key() {
         .unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn damaged_shards_leave_healthy_shards_deliverable_and_retryable() {
+    let dir = tempfile::tempdir().unwrap();
+    let files: Vec<_> = (0..3)
+        .map(|n| dir.path().join(format!("conversations-{n:03}.json")))
+        .collect();
+    fs::write(&files[0], b"[{").unwrap();
+    for file in &files[1..] {
+        fs::write(
+            file,
+            serde_json::to_vec(&[simple(None, "healthy")]).unwrap(),
+        )
+        .unwrap();
+    }
+    let ctx = ScanContext::with_roots(
+        PathBuf::new(),
+        files.iter().cloned().map(ScanRoot::local).collect(),
+        None,
+    );
+    let mut receipts = Vec::new();
+    let mut delivered = Vec::new();
+    let error = connector()
+        .scan_with_source_boundaries(
+            &ctx,
+            &mut SourceScanHooks {
+                on_source_complete: Some(&mut |receipt| {
+                    assert_eq!(receipt.conversations_emitted, 1);
+                    receipts.push(receipt.source.source_path.clone());
+                    Ok(())
+                }),
+                ..Default::default()
+            },
+            &mut |conversation| {
+                delivered.push(conversation.source_path);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("conversations-000.json"));
+    assert_eq!(delivered, files[1..]);
+    assert_eq!(receipts, delivered);
+    assert!(connector().scan(&ctx).is_err());
+
+    for stop_at_receipt in [false, true] {
+        let mut offers = 0;
+        let error = connector()
+            .scan_with_source_boundaries(
+                &ctx,
+                &mut SourceScanHooks {
+                    should_scan_source: Some(&mut |_| {
+                        offers += 1;
+                        true
+                    }),
+                    on_source_complete: Some(&mut |_| {
+                        Err(io::Error::other("receipt cancelled").into())
+                    }),
+                },
+                &mut |_| {
+                    if stop_at_receipt {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("delivery cancelled").into())
+                    }
+                },
+            )
+            .unwrap_err();
+        assert_eq!(offers, 2);
+        assert_eq!(
+            error.to_string(),
+            if stop_at_receipt {
+                "receipt cancelled"
+            } else {
+                "delivery cancelled"
+            }
+        );
+    }
+}
+
+#[test]
+fn disappearing_native_files_report_io_failure_after_healthy_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("conversations-profile");
+    fs::create_dir(&profile).unwrap();
+    for name in ["a.json", "b.json"] {
+        fs::write(profile.join(name), simple(Some(name), "native").to_string()).unwrap();
+    }
+    let mut delivered = Vec::new();
+    let error = connector()
+        .scan_with_source_boundaries(
+            &context(&profile),
+            &mut SourceScanHooks {
+                should_scan_source: Some(&mut |source| {
+                    if source.source_path.ends_with("a.json") {
+                        fs::remove_file(&source.source_path).unwrap();
+                    }
+                    true
+                }),
+                ..Default::default()
+            },
+            &mut |conversation| {
+                delivered.push(conversation.source_path);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(delivered, [profile.join("b.json")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn same_length_replacement_with_preserved_mtime_never_completes_a_stale_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_export(dir.path(), &[simple(Some("previous"), "old")]);
+    let replacement = write_export(&dir.path().join("new"), &[simple(Some("replaced"), "new")]);
+    for file in [&path, &replacement] {
+        modified(file, OLD);
+    }
+    assert_eq!(
+        fs::metadata(&path).unwrap().len(),
+        fs::metadata(&replacement).unwrap().len()
+    );
+    let mut delivered = 0;
+    connector()
+        .scan_with_source_boundaries(
+            &context(&path),
+            &mut SourceScanHooks {
+                on_source_complete: Some(&mut |_| panic!("receipt certifies a replaced export")),
+                ..Default::default()
+            },
+            &mut |conversation| {
+                assert_eq!(conversation.external_id.as_deref(), Some("previous"));
+                fs::rename(&replacement, &path).unwrap();
+                delivered += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(delivered, 1);
+    assert_eq!(
+        connector().scan(&context(&path)).unwrap()[0]
+            .external_id
+            .as_deref(),
+        Some("replaced")
+    );
+}
