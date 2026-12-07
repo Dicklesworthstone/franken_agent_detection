@@ -63,7 +63,7 @@ struct EventProjection {
 impl EventProjection {
     /// Project the same durable events from JSONL and legacy JSON wrappers.
     #[allow(clippy::too_many_lines)]
-    fn push(&mut self, event: Value) {
+    fn push(&mut self, mut event: Value) {
         if event.get("ephemeral").and_then(Value::as_bool) == Some(true) {
             return;
         }
@@ -151,6 +151,9 @@ impl EventProjection {
                 .map(|invocation| format!("[Tool: {}]", invocation.name))
                 .collect::<Vec<_>>()
                 .join("\n");
+        }
+        if event_type == "user.message" && role == "user" {
+            CopilotCliConnector::project_user_attachments(&mut event, &mut content);
         }
         if content.trim().is_empty()
             && !(role == "assistant" && Self::readable_reasoning(&event).is_some())
@@ -1003,6 +1006,77 @@ impl CopilotCliConnector {
             content = "[Tool execution failed]".to_string();
         }
         content
+    }
+
+    fn project_user_attachments(event: &mut Value, content: &mut String) {
+        let Some(data) = event.get_mut("data").and_then(Value::as_object_mut) else {
+            return;
+        };
+        let Some(attachments) = data.get_mut("attachments").and_then(Value::as_array_mut) else {
+            return;
+        };
+        let attachment_only = content.trim().is_empty();
+        if attachment_only {
+            content.clear();
+        }
+        for attachment in attachments {
+            Self::append_attachment(content, attachment);
+            if attachment_only && let Some(fields) = attachment.as_object_mut() {
+                fields.remove("data");
+                fields.remove("taggedFilesEntry");
+                fields.remove("payload");
+            }
+        }
+        if attachment_only {
+            // This turn was previously omitted. Keep its source identity and
+            // descriptors without storing another copy of model-input markup.
+            data.remove("transformedContent");
+        }
+    }
+
+    /// Append the display reference and explicitly selected text. Binary data,
+    /// model-input markup and extension payloads are absent from searchable text.
+    fn append_attachment(content: &mut String, attachment: &Value) {
+        let field = |key: &str| {
+            attachment
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        };
+        let kind = field("type");
+        let label = match kind {
+            Some("file" | "directory") => field("displayName").or_else(|| field("path")),
+            Some("selection") => field("displayName").or_else(|| field("filePath")),
+            Some("blob") => field("displayName").or_else(|| field("mimeType")),
+            Some("session_reference") => field("displayName").or_else(|| field("sessionId")),
+            Some("extension_context") => field("title"),
+            Some(
+                "github_reference"
+                | "github_commit"
+                | "github_release"
+                | "github_actions_job"
+                | "github_repository"
+                | "github_file_diff"
+                | "github_tree_comparison"
+                | "github_url"
+                | "github_file"
+                | "github_snippet",
+            ) => field("url"),
+            _ => None,
+        };
+        let Some(label) = label else { return };
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        content.push_str("[Attachment: ");
+        content.push_str(label);
+        content.push(']');
+        if kind == Some("selection")
+            && let Some(text) = field("text")
+        {
+            content.push('\n');
+            content.push_str(text);
+        }
     }
 
     /// Extract message content from various possible field names.

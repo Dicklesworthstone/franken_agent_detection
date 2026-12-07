@@ -603,7 +603,7 @@ fn dotted_legacy_message_types_survive_without_a_chronicle_envelope() {
     }
 }
 
-fn write_reasoning_sources(base: &Path, session: &str, events: &[Value]) -> [PathBuf; 2] {
+fn write_event_sources(base: &Path, session: &str, events: &[Value]) -> [PathBuf; 2] {
     let jsonl = write_events(base, session, events);
     let snapshot = base
         .join(".copilot/history-session-state")
@@ -631,7 +631,7 @@ fn native_reasoning_text_keeps_thinking_only_turns_across_scan_apis() {
             ]}
         }),
     );
-    for source in write_reasoning_sources(temp.path(), "thinking", std::slice::from_ref(&row)) {
+    for source in write_event_sources(temp.path(), "thinking", std::slice::from_ref(&row)) {
         let connector = CopilotCliConnector::new();
         let ctx = context(&source);
         let collected = connector.scan(&ctx).unwrap();
@@ -710,7 +710,7 @@ fn native_reasoning_text_preserves_answers_and_tool_requests() {
             }),
         ),
     ];
-    for source in write_reasoning_sources(temp.path(), "mixed-reasoning", &rows) {
+    for source in write_event_sources(temp.path(), "mixed-reasoning", &rows) {
         let conversation = one(&source);
         assert_eq!(conversation.title.as_deref(), Some("Inspect it."));
         assert_eq!(conversation.messages.len(), 3);
@@ -761,7 +761,7 @@ fn native_reasoning_event_owns_its_correlated_text_in_either_journal_order() {
             if reverse {
                 rows.reverse();
             }
-            for source in write_reasoning_sources(temp.path(), "correlated", &rows) {
+            for source in write_event_sources(temp.path(), "correlated", &rows) {
                 let conversation = one(&source);
                 let expected_ids = if answer.is_empty() {
                     vec!["timeline-reasoning"]
@@ -839,7 +839,7 @@ fn repeated_reasoning_is_independent_without_matching_agent_call_and_text() {
         row["agentId"] = agent;
         rows.push(row);
     }
-    for source in write_reasoning_sources(temp.path(), "separate-calls", &rows) {
+    for source in write_event_sources(temp.path(), "separate-calls", &rows) {
         let conversation = one(&source);
         assert_eq!(conversation.messages.len(), rows.len());
         for (message, original) in conversation.messages.iter().zip(&rows) {
@@ -867,7 +867,7 @@ fn repeated_native_response_chunks_keep_reasoning_once_without_losing_answers() 
             )
         })
         .collect();
-    for source in write_reasoning_sources(temp.path(), "chunks", &rows) {
+    for source in write_event_sources(temp.path(), "chunks", &rows) {
         let conversation = one(&source);
         assert_eq!(conversation.messages.len(), 2);
         assert_eq!(
@@ -923,7 +923,7 @@ fn opaque_transient_or_invalid_reasoning_never_becomes_searchable_text() {
             "reasoningText": "Usage metadata is not reasoning.", "outputTokens": 900
         }),
     ));
-    for source in write_reasoning_sources(temp.path(), "opaque", &rows) {
+    for source in write_event_sources(temp.path(), "opaque", &rows) {
         let conversation = one(&source);
         assert_eq!(conversation.messages.len(), 1);
         assert_eq!(conversation.messages[0].content, "Explain.");
@@ -990,4 +990,113 @@ fn anonymous_legacy_archive_sessions_keep_distinct_repeatable_identities() {
             .len(),
         6
     );
+}
+
+#[test]
+fn attachments_preserve_user_turns_and_selected_text_in_both_storage_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = event(
+        "user.message",
+        "blob",
+        json!({
+            "content": "", "attachments": [
+                {"type":"blob","mimeType":"image/png","data":"A".repeat(65_536)},
+                {"type":"file","path":"brief.txt","taggedFilesEntry":"whole file body"},
+                {"type":"extension_context","title":"Live view","payload":{"data":"private payload"}}
+            ],
+            "transformedContent": "not user-authored"
+        }),
+    );
+    let prompt = event(
+        "user.message",
+        "mixed",
+        json!({
+            "content": "Compare these", "attachments": [
+                {"type":"file","displayName":"brief.md","path":"/p/brief.md","taggedFilesEntry":"HIDDEN"},
+                {"type":"directory","path":"/p/docs"},
+                {"type":"selection","filePath":"src/main.rs","text":"fn selected() {}"},
+                {"type":"github_reference","url":"https://github.com/o/r/issues/8"},
+                {"type":"session_reference","sessionId":"earlier-session"},
+                {"type":"extension_context","title":"Preview","payload":{"text":"HIDDEN"}},
+                {"type":"unrecognized","text":"FUTURE_DATA"}
+            ]
+        }),
+    );
+    let empty = event(
+        "user.message",
+        "empty",
+        json!({"content":"","attachments":[
+            null, {"type":"file","displayName":" "}, {"type":"unknown","text":"not a prompt"}
+        ]}),
+    );
+    let mut transient = image.clone();
+    transient["ephemeral"] = json!(true);
+    transient["id"] = json!("preview");
+    let events = [image, prompt.clone(), empty, transient];
+    for source in write_event_sources(dir.path(), "attachments", &events) {
+        let conversation = one(&source);
+        assert_eq!(conversation.messages.len(), 2);
+        let first = &conversation.messages[0];
+        assert_eq!(
+            first.content,
+            "[Attachment: image/png]\n[Attachment: brief.txt]\n[Attachment: Live view]"
+        );
+        assert_eq!(first.extra["id"], "blob");
+        assert_eq!(
+            first.extra["data"]["attachments"],
+            json!([
+                {"type":"blob","mimeType":"image/png"},
+                {"type":"file","path":"brief.txt"},
+                {"type":"extension_context","title":"Live view"}
+            ])
+        );
+        assert!(first.extra["data"].get("transformedContent").is_none());
+        assert_eq!(conversation.messages[1].role, "user");
+        assert_eq!(conversation.messages[1].extra, prompt);
+        assert_eq!(
+            conversation.messages[1].content,
+            concat!(
+                "Compare these\n[Attachment: brief.md]\n[Attachment: /p/docs]\n",
+                "[Attachment: src/main.rs]\nfn selected() {}\n",
+                "[Attachment: https://github.com/o/r/issues/8]\n",
+                "[Attachment: earlier-session]\n[Attachment: Preview]"
+            )
+        );
+    }
+}
+
+#[test]
+fn a_standalone_attachment_only_chat_is_delivered_and_completed() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = event(
+        "user.message",
+        "m1",
+        json!({"content":"","attachments":[
+            {"type":"blob","displayName":"diagram.png","mimeType":"image/png"}
+        ]}),
+    );
+    let source = write_events(dir.path(), "photo", &[photo]);
+    let mut delivered = Vec::new();
+    let mut completed = Vec::new();
+    CopilotCliConnector::new()
+        .scan_with_source_boundaries(
+            &context(&source),
+            &mut SourceScanHooks {
+                should_scan_source: None,
+                on_source_complete: Some(&mut |receipt| {
+                    completed.push((
+                        receipt.source.source_path.clone(),
+                        receipt.conversations_emitted,
+                    ));
+                    Ok(())
+                }),
+            },
+            &mut |conversation| {
+                delivered.push(conversation.messages[0].content.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(delivered, ["[Attachment: diagram.png]"]);
+    assert_eq!(completed, [(source, 1)]);
 }
