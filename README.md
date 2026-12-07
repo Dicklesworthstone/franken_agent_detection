@@ -1099,7 +1099,7 @@ selected owner's metadata scope and exclusion policy.
 | `openhands` | OpenHands | conversation event JSON |
 | `pi_agent` | pi-mono and `pi_agent_rust` | session JSONL; SQLite sessions with `pi-sqlite` |
 | `dsh` | DeepSeek Harness | Version 1–4 session logs under `$DSH_HOME/sessions` (default `~/.dsh/sessions`), with the `dsh` feature |
-| `bonsai` | Bonsai desktop | Pi durable SQLite v1–v3 under `Bonsai/config/agent/sessions/<session-dir>/*.sqlite` with `pi-durable` |
+| `bonsai` | Bonsai desktop | Pi v4 JSONL archives with `connectors`; migrated SQLite stores with `pi-durable` |
 | `pi_durable` | Pi durable harness | `main.jsonl` commit logs; `session.sqlite` with `pi-durable` |
 | `prime_agent` | Prime Agent | session JSONL |
 | `shelley` | Shelley | `shelley.db` |
@@ -1256,7 +1256,9 @@ Workspace attribution uses the recorded agent directory, system working director
 cwd transitions, and initial session directory in that order. Live WAL changes
 refresh the owning database. The connector uses streaming without resume
 receipts because a WAL can appear after a database-only scan. Historical
-unmigrated Bonsai v4 JSONL files require a separate reader.
+unmigrated v4 JSONL files (storage version 1) are readable with `connectors`.
+The archive reader replays complete transactions. When a migrated SQLite twin
+exists it owns that session, including scans triggered by its old JSONL path.
 
 ## Design goals
 

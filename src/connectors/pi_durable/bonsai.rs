@@ -1,9 +1,12 @@
 //! Bonsai's desktop store adapter (coding_agent_session_search#549).
 use super::*;
 
+mod v4;
+pub(super) use v4::read_v4;
+
 const LAYOUT: &str = "Bonsai/config/agent/sessions";
 
-/// Bonsai stores one durable-harness SQLite database per session.
+/// Bonsai stores live sessions in SQLite and historical sessions in Pi v4 JSONL.
 #[derive(Default)]
 pub struct BonsaiConnector;
 
@@ -19,13 +22,38 @@ impl BonsaiConnector {
     }
 }
 
+fn session_layout(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::parent)
+        .is_some_and(|p| p.ends_with(LAYOUT))
+}
+
 fn is_bonsai_store(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|extension| extension == "sqlite")
-        && path
-            .parent()
-            .and_then(Path::parent)
-            .is_some_and(|p| p.ends_with(LAYOUT))
+    session_layout(path) && path.extension().is_some_and(|ext| ext == "sqlite")
+}
+
+pub(super) fn is_jsonl_session(path: &Path) -> bool {
+    session_layout(path)
+        && path.extension().is_some_and(|ext| ext == "jsonl")
+        && path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
+            let Some((stamp, id)) = s.split_once('_') else {
+                return false;
+            };
+            stamp.len() == 24
+                && chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H-%M-%S-%3fZ").is_ok()
+                && id.len() == 36
+                && id.bytes().enumerate().all(|(i, b)| {
+                    if matches!(i, 8 | 13 | 18 | 23) {
+                        b == b'-'
+                    } else {
+                        b.is_ascii_hexdigit()
+                    }
+                })
+        })
+}
+
+pub(in crate::connectors) fn is_bonsai_source(path: &Path) -> bool {
+    is_bonsai_store(path) || is_jsonl_session(path)
 }
 
 // Resolve watch events, including a removed WAL, to the database they name.
@@ -64,7 +92,9 @@ impl DurableHost for BonsaiConnector {
     fn candidates(ctx: &ScanContext) -> Result<Vec<StoreCandidate>> {
         let excluded = excluded_scan_paths_from_env()?;
         let mut roots = if ctx.use_default_detection() {
-            if database_path(&ctx.data_dir).is_some() || selected_directory(&ctx.data_dir).is_some()
+            if is_jsonl_session(&ctx.data_dir)
+                || database_path(&ctx.data_dir).is_some()
+                || selected_directory(&ctx.data_dir).is_some()
             {
                 vec![ScanRoot::local(ctx.data_dir.clone())]
             } else {
@@ -85,28 +115,49 @@ impl DurableHost for BonsaiConnector {
                 continue;
             }
             let mut add = |path: PathBuf| {
+                // A migrated database owns the logical session even when its
+                // stale JSONL twin triggered the watch event or is newer.
+                let path = if is_jsonl_session(&path) && path.with_extension("sqlite").is_file() {
+                    path.with_extension("sqlite")
+                } else {
+                    path
+                };
                 if !path.is_file() || path_is_excluded(&path, &excluded) {
                     return;
                 }
                 let resolved = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                if !is_bonsai_store(&resolved)
-                    || ["-wal", "-shm"].iter().any(|suffix| {
-                        path_is_excluded(&sidecar_path(&path, suffix), &excluded)
-                            || path_is_excluded(&sidecar_path(&resolved, suffix), &excluded)
-                    })
-                    || !seen.insert(resolved)
-                {
+                if path_is_excluded(&resolved, &excluded) {
                     return;
                 }
-                candidates.push(StoreCandidate {
-                    slug: Self::SLUG,
-                    root: root.clone(),
-                    path,
-                    backend: DurableBackend::Sqlite,
-                });
+                let backend = if is_jsonl_session(&path) && is_jsonl_session(&resolved) {
+                    if resolved.with_extension("sqlite").is_file() {
+                        return;
+                    }
+                    DurableBackend::Jsonl
+                } else if is_bonsai_store(&path) && is_bonsai_store(&resolved) {
+                    if ["-wal", "-shm"].iter().any(|suffix| {
+                        path_is_excluded(&sidecar_path(&path, suffix), &excluded)
+                            || path_is_excluded(&sidecar_path(&resolved, suffix), &excluded)
+                    }) {
+                        return;
+                    }
+                    DurableBackend::Sqlite
+                } else {
+                    return;
+                };
+                if seen.insert(resolved) {
+                    candidates.push(StoreCandidate {
+                        slug: Self::SLUG,
+                        root: root.clone(),
+                        path,
+                        backend,
+                    });
+                }
             };
             if let Some(db) = database_path(&root.path) {
                 add(db);
+            } else if is_jsonl_session(&root.path) {
+                add(root.path.clone());
             } else if let Some(dir) = selected_directory(&root.path) {
                 for entry in WalkDir::new(dir)
                     .max_depth(2)
@@ -114,7 +165,7 @@ impl DurableHost for BonsaiConnector {
                     .filter_entry(|e| !path_is_excluded(e.path(), &excluded))
                     .flatten()
                 {
-                    if entry.file_type().is_file() && is_bonsai_store(entry.path()) {
+                    if entry.file_type().is_file() && is_bonsai_source(entry.path()) {
                         add(entry.into_path());
                     }
                 }

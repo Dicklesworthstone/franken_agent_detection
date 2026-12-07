@@ -1051,9 +1051,22 @@ fn try_parse_session_file_reader(
 /// order (a JSONL file's lines, or a SQLite session's header row followed by
 /// its entry rows by `seq`). `extra.cass.source_line` is the 1-based position
 /// of the record in that sequence.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn try_parse_session_records<S: AsRef<str>>(
     records: impl IntoIterator<Item = std::io::Result<S>>,
+    source_path: PathBuf,
+    external_id: Option<String>,
+    agent_slug: &str,
+) -> Result<Option<NormalizedConversation>> {
+    let batches = records
+        .into_iter()
+        .map(|line| line.map(|line| parse_jsonl_line(line.as_ref())));
+    parse_session_batches(batches, source_path, external_id, agent_slug)
+}
+
+/// A transaction may contain several entries at the same physical source line.
+#[allow(clippy::too_many_lines)]
+pub(super) fn parse_session_batches<B: IntoIterator<Item = Value>>(
+    batches: impl IntoIterator<Item = std::io::Result<B>>,
     source_path: PathBuf,
     external_id: Option<String>,
     agent_slug: &str,
@@ -1073,16 +1086,10 @@ pub(crate) fn try_parse_session_records<S: AsRef<str>>(
     let mut labels: HashMap<String, String> = HashMap::new();
     let mut header_leaf: Option<String> = None;
 
-    for (line_idx, line_res) in records.into_iter().enumerate() {
-        let line = line_res
-            .with_context(|| format!("read {agent_slug} session {}", source_path.display()))?;
-        let line = line.as_ref().trim_start_matches('\u{feff}');
-        if line.trim().is_empty() {
-            continue;
-        }
-        // Preserve the physical source position when a torn line contains several
-        // complete entries. Their tree/file order is independent of that position.
-        for val in parse_jsonl_line(line) {
+    for (line_idx, batch) in batches.into_iter().enumerate() {
+        for val in
+            batch.with_context(|| format!("read {agent_slug} session {}", source_path.display()))?
+        {
             let this_index = file_index;
             file_index += 1;
 
@@ -1108,7 +1115,9 @@ pub(crate) fn try_parse_session_records<S: AsRef<str>>(
                     header_leaf = val
                         .get("leafId")
                         .and_then(Value::as_str)
-                        .filter(|leaf| agent_slug == "pi_agent" || !leaf.is_empty())
+                        .filter(|leaf| {
+                            matches!(agent_slug, "pi_agent" | "bonsai") || !leaf.is_empty()
+                        })
                         .map(String::from);
                     parent_session = val
                         .get("parentSession")
@@ -1608,7 +1617,8 @@ fn home_sources(
             ) else {
                 continue;
             };
-            if has_jsonl_twin(&db)
+            if super::pi_durable::is_bonsai_source(&db)
+                || has_jsonl_twin(&db)
                 || !seen_session_paths.insert(dedupe_path_key(&db))
                 || !bundle.modified_since(ctx)
             {
@@ -1631,7 +1641,8 @@ fn home_sources(
     }
     for file in session_files(home) {
         // Match before deduplication and per-source metadata or pre-mirroring.
-        if path_is_excluded(&file, excluded_paths)
+        if super::pi_durable::is_bonsai_source(&file)
+            || path_is_excluded(&file, excluded_paths)
             || !seen_session_paths.insert(dedupe_path_key(&file))
             || !file_modified_since(&file, ctx.since_ts)
         {

@@ -48,6 +48,7 @@
 
 mod bonsai;
 pub use bonsai::BonsaiConnector;
+pub(super) use bonsai::is_bonsai_source;
 #[cfg(all(test, feature = "pi-durable"))]
 pub(crate) use bonsai::write_fixture as write_bonsai_fixture;
 
@@ -242,9 +243,14 @@ fn diagnostics(candidates: Result<Vec<StoreCandidate>>) -> Vec<DurableStoreDiagn
         return out;
     };
     for candidate in candidates {
-        match read_store(&candidate, &excluded) {
-            Ok(store) => {
-                for note in &store.notes {
+        let notes = if candidate.slug == "bonsai" && candidate.backend == DurableBackend::Jsonl {
+            bonsai::read_v4(&candidate).map(|result| result.notes)
+        } else {
+            read_store(&candidate, &excluded).map(|store| store.notes)
+        };
+        match notes {
+            Ok(notes) => {
+                for note in &notes {
                     out.push(DurableStoreDiagnostic {
                         path: candidate.path.clone(),
                         backend: candidate.backend,
@@ -1580,6 +1586,9 @@ fn store_modified_since(
     if candidate.backend == DurableBackend::Sqlite {
         return sqlite_source(candidate, excluded).is_none_or(|source| source.modified_since(ctx));
     }
+    if candidate.slug == "bonsai" {
+        return file_modified_since(&candidate.path, ctx.since_ts);
+    }
     // A document event belongs only to its adjacent main log, even after the
     // document has been deleted or a copied repair retained its old mtime.
     if document_id(&candidate.root.path).is_some()
@@ -1609,7 +1618,7 @@ fn store_modified_since(
 struct ScannedStore {
     conversations: Vec<NormalizedConversation>,
     required_sidecars: Vec<RequiredDocument>,
-    complete: bool,
+    notes: Vec<Value>,
 }
 
 fn check_jsonl_snapshots(
@@ -1621,6 +1630,11 @@ fn check_jsonl_snapshots(
     // snapshot. A later writer commit must not invalidate that transaction.
     if let Some(primary) = primary {
         primary.check(path)?;
+        // Migration publishes a new authority without changing the legacy
+        // log's inode or timestamp. A retry must select the database.
+        if bonsai::is_jsonl_session(path) && path.with_extension("sqlite").is_file() {
+            anyhow::bail!("Bonsai archive acquired a migrated SQLite twin");
+        }
         for document in documents {
             document
                 .snapshot
@@ -1637,10 +1651,13 @@ fn check_jsonl_snapshots(
 }
 
 fn scan_candidate(candidate: &StoreCandidate, excluded: &[PathBuf]) -> Result<ScannedStore> {
+    if candidate.slug == "bonsai" && candidate.backend == DurableBackend::Jsonl {
+        return bonsai::read_v4(candidate);
+    }
     let store = read_store(candidate, excluded)?;
     Ok(ScannedStore {
         conversations: normalize_store(&store, &store_identity(candidate)),
-        complete: store.notes.is_empty(),
+        notes: store.notes,
         required_sidecars: store.required_sidecars,
     })
 }
@@ -1776,7 +1793,7 @@ impl<H: DurableHost> Connector for H {
                                 candidate.path.display()
                             ))
                         });
-                    } else if Self::SOURCE_BOUNDARIES && scanned.complete && emitted > 0 {
+                    } else if Self::SOURCE_BOUNDARIES && scanned.notes.is_empty() && emitted > 0 {
                         hooks.complete(&SourceCompletion {
                             source,
                             required_sidecars: sidecars,
@@ -1841,7 +1858,9 @@ impl<H: DurableHost> Connector for H {
                         .with_fs_metadata(),
                     );
                 }
-            } else if let Ok((_, documents)) = read_jsonl_main(&candidate.path, false) {
+            } else if candidate.slug != "bonsai"
+                && let Ok((_, documents)) = read_jsonl_main(&candidate.path, false)
+            {
                 out.extend(documents.into_iter().filter_map(|(id, document)| {
                     if document.retired {
                         return None;
