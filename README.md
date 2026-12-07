@@ -1072,7 +1072,7 @@ selected owner's metadata scope and exclusion policy.
 | `openhands` | OpenHands | conversation event JSON |
 | `pi_agent` | pi-mono and `pi_agent_rust` | session JSONL; SQLite sessions with `pi-sqlite` |
 | `dsh` | DeepSeek Harness | Version 1–4 session logs under `$DSH_HOME/sessions` (default `~/.dsh/sessions`), with the `dsh` feature |
-| `bonsai` | Bonsai desktop | Pi durable SQLite v1–v2 under `Bonsai/config/agent/sessions/<session-dir>/*.sqlite` with `pi-durable` |
+| `bonsai` | Bonsai desktop | Pi durable SQLite v1–v3 under `Bonsai/config/agent/sessions/<session-dir>/*.sqlite` with `pi-durable` |
 | `pi_durable` | Pi durable harness | `main.jsonl` commit logs; `session.sqlite` with `pi-durable` |
 | `prime_agent` | Prime Agent | session JSONL |
 | `shelley` | Shelley | `shelley.db` |

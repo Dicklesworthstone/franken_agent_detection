@@ -10,7 +10,7 @@
 //!   coding agent's experimental durable host writes it at
 //!   `<agent-dir>/experimental/durable-sessions/<cwd-hash>/<ms>-<uuid>/session.sqlite`.
 //!   Tables `conversations` / `entries` hold the JSON records; the
-//!   `durable_schema` singleton carries the schema version (1 and 2 supported).
+//!   `durable_schema` singleton carries the schema version (1 through 3 supported).
 //! - **JSONL** (`openNodeJsonlStorage`): one directory with `main.jsonl`
 //!   (`{format: 1, type: "commit", seq, writes}` markers, one per commit) plus
 //!   `doc-<id>.jsonl` / `task-<id>.jsonl` sidecars. Conversation and entry
@@ -76,7 +76,7 @@ use crate::types::{
 /// JSONL storage `format` this connector reads.
 pub const SUPPORTED_JSONL_FORMAT: i64 = 1;
 /// Highest supported SQLite `durable_schema.version` (the first version is 1).
-pub const SUPPORTED_SQLITE_SCHEMA: i64 = 2;
+pub const SUPPORTED_SQLITE_SCHEMA: i64 = 3;
 
 const SESSION_DB: &str = "session.sqlite";
 const MAIN_FILE: &str = "main.jsonl";
@@ -965,7 +965,10 @@ fn read_sqlite_store(candidate: &StoreCandidate) -> Result<DurableStore> {
                 |row| row.get_typed::<i64>(0),
             )
             .with_context(|| "failed to read durable_schema")?;
-        // v2 extends only the tasks.status constraint. Transcript tables are unchanged.
+        // v2 extends only the tasks.status constraint. v3 stores indexed task,
+        // submission and document strings as plain text instead of JSON string
+        // literals. Canonical JSON records and document revisions are unchanged;
+        // read those records for all three versions.
         if !(1..=SUPPORTED_SQLITE_SCHEMA).contains(&version) {
             return Err(StoreError::UnsupportedVersion(format!(
                 "{}: durable schema version {version}; supported range is 1..={SUPPORTED_SQLITE_SCHEMA}",
@@ -2544,10 +2547,23 @@ mod tests {
                 &[ParamValue::from(version)],
             )
             .unwrap();
+            // Schema v3 removes JSON string encoding from indexed strings.
+            // Keep both wire encodings in the compatibility matrix, even though
+            // transcript reconstruction reads the canonical record columns.
+            let indexed_string = |value: &str| {
+                if version >= 3 {
+                    value.to_owned()
+                } else {
+                    json!(value).to_string()
+                }
+            };
             // A live task row with a private checkpoint: never read.
             conn.execute_compat(
-                "INSERT INTO tasks VALUES (7, 1, 'pi.generation', 'running', 0, 0, ?1)",
-                &[s(&json!({"id": 7, "state": {"status": "running", "checkpoint": "TASK_CHECKPOINT_MARKER"}}).to_string())],
+                "INSERT INTO tasks VALUES (7, 1, ?1, 'running', 0, 0, ?2)",
+                &[
+                    s(&indexed_string("pi.generation")),
+                    s(&json!({"id": 7, "state": {"status": "running", "checkpoint": "TASK_CHECKPOINT_MARKER"}}).to_string()),
+                ],
             )
             .unwrap();
             for (index, commit) in commits().into_iter().enumerate() {
@@ -2578,8 +2594,15 @@ mod tests {
                             record["createdAt"] = json!(seq);
                             conn.execute_compat(
                                 "INSERT INTO documents (id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record) \
-                                 VALUES (?1, '\"pi.agent\"', 0, '', 'conversation', ?2, ?3, NULL, ?4)",
-                                &[ParamValue::from(doc), ParamValue::from(conversation), ParamValue::from(seq), s(&record.to_string())],
+                                 VALUES (?1, ?2, 0, ?3, 'conversation', ?4, ?5, NULL, ?6)",
+                                &[
+                                    ParamValue::from(doc),
+                                    s(&indexed_string("pi.agent")),
+                                    s(&indexed_string("")),
+                                    ParamValue::from(conversation),
+                                    ParamValue::from(seq),
+                                    s(&record.to_string()),
+                                ],
                             )
                             .unwrap();
                             conn.execute_compat(
@@ -2610,30 +2633,6 @@ mod tests {
 
         #[test]
         fn sqlite_store_matches_jsonl_semantics_without_mutation() {
-            let tmp = TempDir::new().unwrap();
-            let db = host_layout_db(tmp.path());
-            write_sqlite_store(&db, SUPPORTED_SQLITE_SCHEMA);
-            let before = snapshot(tmp.path());
-
-            // An agent dir as the explicit root expands the host layout.
-            let convs = scan(&tmp.path().join(".pi/agent"));
-            assert_fixture_semantics(&convs);
-            let root = by_id(&convs, 1);
-            assert_eq!(root.metadata["store"]["backend"], "sqlite");
-            assert_eq!(root.metadata["store"]["format_version"], 2);
-            assert_eq!(
-                root.external_id.as_deref(),
-                Some("pi_durable:1767600000000-0123abcd-4567-89ef-0123-456789abcdef:1")
-            );
-            assert_eq!(root.source_path, db);
-            assert_eq!(
-                snapshot(tmp.path()),
-                before,
-                "indexing changed source bytes"
-            );
-
-            // Same committed history through JSONL: equivalent transcript
-            // content and provenance.
             let jsonl_tmp = TempDir::new().unwrap();
             write_jsonl_store(&jsonl_tmp.path().join("s"));
             let jsonl = scan(jsonl_tmp.path());
@@ -2651,7 +2650,38 @@ mod tests {
                     })
                     .collect()
             };
-            assert_eq!(project(&convs), project(&jsonl));
+
+            // Upstream migrations through v3 keep canonical transcript records
+            // unchanged. Exercise every admitted version, including the changed
+            // indexed strings, against the same committed JSONL history.
+            for version in 1..=SUPPORTED_SQLITE_SCHEMA {
+                let tmp = TempDir::new().unwrap();
+                let db = host_layout_db(tmp.path());
+                write_sqlite_store(&db, version);
+                let before = snapshot(tmp.path());
+
+                // An agent dir as the explicit root expands the host layout.
+                let convs = scan(&tmp.path().join(".pi/agent"));
+                assert_fixture_semantics(&convs);
+                let root = by_id(&convs, 1);
+                assert_eq!(root.metadata["store"]["backend"], "sqlite");
+                assert_eq!(root.metadata["store"]["format_version"], version);
+                assert_eq!(
+                    root.external_id.as_deref(),
+                    Some("pi_durable:1767600000000-0123abcd-4567-89ef-0123-456789abcdef:1")
+                );
+                assert_eq!(root.source_path, db);
+                assert_eq!(
+                    snapshot(tmp.path()),
+                    before,
+                    "indexing changed source bytes for schema {version}"
+                );
+                assert_eq!(
+                    project(&convs),
+                    project(&jsonl),
+                    "schema {version} changed transcript semantics"
+                );
+            }
         }
 
         #[test]
@@ -2683,7 +2713,10 @@ mod tests {
         #[test]
         fn unsupported_schema_and_foreign_databases_are_skipped_with_diagnostics() {
             let tmp = TempDir::new().unwrap();
-            write_sqlite_store(&tmp.path().join("future").join(SESSION_DB), 3);
+            write_sqlite_store(
+                &tmp.path().join("future").join(SESSION_DB),
+                SUPPORTED_SQLITE_SCHEMA + 1,
+            );
             let foreign = tmp.path().join("foreign").join(SESSION_DB);
             fs::create_dir_all(foreign.parent().unwrap()).unwrap();
             Connection::open(foreign.to_str().unwrap())

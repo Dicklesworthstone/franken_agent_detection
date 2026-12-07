@@ -227,6 +227,46 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn schema_v3_preserves_bonsai_session_metadata_and_fork_history() {
+        let tmp = TempDir::new().unwrap();
+        let db = write_fixture(tmp.path());
+        let conn =
+            super::super::super::sqlite_sync::Connection::open(db.to_str().unwrap()).unwrap();
+        // The source fixture projects only the canonical record fields. Add the
+        // indexed document strings and apply the producer's v3 representation
+        // change; the kay.session record and its base/delta history stay intact.
+        conn.execute_batch(
+            r#"ALTER TABLE documents ADD COLUMN kind TEXT NOT NULL DEFAULT '"kay.session"';
+               ALTER TABLE documents ADD COLUMN key_value TEXT NOT NULL DEFAULT '""';
+               UPDATE documents SET kind = json_extract(kind, '$'),
+                                    key_value = json_extract(key_value, '$');
+               UPDATE durable_schema SET version = 3 WHERE singleton = 1;"#,
+        )
+        .unwrap();
+        drop(conn);
+        let before = std::fs::read(&db).unwrap();
+        let ctx = ScanContext::with_roots(db.clone(), vec![ScanRoot::local(db.clone())], None);
+        let sessions = BonsaiConnector::new().scan(&ctx).unwrap();
+        assert_eq!(sessions.len(), 2);
+        let root = &sessions[0];
+        assert_eq!(root.metadata["store"]["format_version"], 3);
+        assert_eq!(root.title.as_deref(), Some("Chosen name"));
+        assert_eq!(root.workspace.as_deref(), Some(Path::new("/initial")));
+        assert_eq!(root.messages.len(), 3);
+        assert_eq!(
+            root.messages[0].extra["cass"]["source_role"],
+            "host_context"
+        );
+        assert_eq!(root.messages[2].content, "Looking now");
+        assert_eq!(sessions[1].title.as_deref(), Some("Fork question"));
+        assert_eq!(
+            sessions[1].metadata["parent"]["external_id"],
+            root.external_id.as_deref().unwrap()
+        );
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+    }
+
+    #[test]
     fn owns_only_native_stores_and_preserves_bonsai_roles_and_identity() {
         let tmp = TempDir::new().unwrap();
         let db = write_fixture(tmp.path());
