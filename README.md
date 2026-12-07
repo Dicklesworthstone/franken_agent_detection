@@ -126,7 +126,7 @@ Custom history stores use the same environment settings as their connectors:
 | Kiro CLI v2 | `KIRO_HOME` | Replaces `~/.kiro`, including `sessions/cli`; a missing configured home does not select another profile |
 | OpenCode | `OPENCODE_STORAGE_ROOT`, `OPENCODE_SQLITE_DB` | Keeps legacy storage and SQLite independent, with default database candidates still available |
 | ZCode CLI / Desktop | `ZCODE_SESSION_DB_PATH`, `ZCODE_SESSION_DB`, `ZCODE_STORAGE_DIR` | Uses the first explicit database override, then `storage.sessionDbPath` in `cli/config.json`, then `cli/db/db.sqlite` under the storage directory; requires the `zcode` feature and a supported ZCode schema |
-| Hermes | `HERMES_SQLITE_DB`, `HERMES_HOME` | Prefers an existing explicit database, then `$HERMES_HOME/state.db`, then the default store |
+| Hermes | `HERMES_SQLITE_DB`, `HERMES_HOME` | An existing explicit database selects only that file. Otherwise reads `state.db` and `profiles/<name>/state.db` under the configured home, falling back to `~/.hermes` |
 | Crush | `CRUSH_SQLITE_DB` | Prefers an existing explicit global database, with the default as fallback |
 | Goose | `GOOSE_SQLITE_DB`, `GOOSE_PATH_ROOT` | Resolves the database and JSONL sessions directory independently, including their default fallbacks |
 | Cursor | `CASS_CURSOR_PROJECTS_ROOT` | Replaces the Agent transcript root while retaining Composer detection |
@@ -145,6 +145,11 @@ directories, including `XDG_DATA_HOME` on Linux. OpenCode additionally probes
 the platform configuration directory, including `XDG_CONFIG_HOME`. Existing
 home-directory fallbacks and provider-specific override priorities remain
 available, so detection-gated hosts can ingest relocated histories.
+
+Hermes local home scans include every direct named profile, even when the
+root database is absent. A profile conversation carries `metadata.profile`
+and a profile-qualified external ID. The original Hermes ID remains in
+`metadata.session_id`. Exact database and WAL selections retain their scope.
 
 ZCode is a schema-aware exception: detection requires its identity, session,
 message, part, session-entry and turn-usage tables with supported columns.

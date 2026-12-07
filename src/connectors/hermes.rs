@@ -4,7 +4,8 @@
 //! multi-platform coding agent (CLI, Telegram, Discord, Slack, WhatsApp,
 //! Signal, Matrix, etc.) that stores sessions in SQLite.
 //!
-//! Database location: `$HERMES_HOME/state.db` (defaults to `~/.hermes/state.db`).
+//! Reads `$HERMES_HOME/state.db` and `$HERMES_HOME/profiles/<name>/state.db`.
+//! The default home is `~/.hermes`. `HERMES_SQLITE_DB` selects one database.
 //!
 //! Schema:
 //!   `sessions`:  id (TEXT PK), source, model, title, parent_session_id,
@@ -31,7 +32,8 @@ use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
 use super::scan::{DiscoveredSourceFile, ScanContext, ScanRoot};
 use super::sqlite_source::{SqliteSource, database_for_wal};
 use super::utils::{
-    dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, unwrap_skill_invocations,
+    dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded,
+    unwrap_skill_invocations,
 };
 use super::{Connector, franken_detection_for_connector};
 use crate::types::{
@@ -52,64 +54,42 @@ impl HermesConnector {
         Self
     }
 
-    /// Locate the Hermes SQLite database.
-    ///
-    /// Resolution order:
-    /// 1. `HERMES_SQLITE_DB` env — explicit path to the database file
-    /// 2. `HERMES_HOME` env — `$HERMES_HOME/state.db`
-    /// 3. Default: `~/.hermes/state.db`
-    fn sqlite_db_path() -> Option<PathBuf> {
-        if let Some(p) = env_path_nonempty("HERMES_SQLITE_DB") {
-            if p.is_file() {
-                return Some(p);
-            }
+    fn default_databases(data_dir: &Path, excluded: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        if let Some(db) = database_for_wal(data_dir) {
+            return Ok(vec![db]);
         }
-
-        if let Ok(home) = dotenvy::var("HERMES_HOME") {
-            let home = home.trim().to_string();
-            if !home.is_empty() {
-                let db = PathBuf::from(&home).join("state.db");
-                if db.is_file() {
-                    return Some(db);
-                }
-            }
+        if data_dir.extension().is_some_and(|ext| ext == "db") {
+            return Ok(vec![data_dir.to_owned()]);
         }
-
+        let stores = |home: &Path| {
+            crate::hermes_roots::home_databases(home, |path| path_is_excluded(path, excluded))
+        };
+        if let Some(path) = env_path_nonempty("HERMES_SQLITE_DB") {
+            if path.is_file() {
+                return Ok(vec![path]);
+            }
+        } else if !data_dir.as_os_str().is_empty()
+            && let Some(selected) = stores(data_dir)?
+        {
+            return Ok(selected);
+        }
+        if let Some(home) = env_path_nonempty("HERMES_HOME")
+            && let Some(selected) = stores(&home)?
+        {
+            return Ok(selected);
+        }
         if let Some(home) = dirs::home_dir() {
-            let db = home.join(".hermes").join("state.db");
-            if db.is_file() {
-                return Some(db);
-            }
+            return Ok(stores(&home.join(".hermes"))?.unwrap_or_default());
         }
-
-        None
+        Ok(Vec::new())
     }
 
     fn database_sources(ctx: &ScanContext) -> Result<Vec<SqliteSource>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut candidates: Vec<(ScanRoot, PathBuf)> = Vec::new();
         if ctx.use_default_detection() {
-            // Mirrors scan(): a state.db under data_dir scopes discovery to
-            // it; only otherwise probe the system store.
-            // HERMES_SQLITE_DB keeps precedence.
-            let candidate = (!ctx.data_dir.as_os_str().is_empty())
-                .then(|| ctx.data_dir.join("state.db"))
-                .filter(|p| p.is_file());
-            let explicit = database_for_wal(&ctx.data_dir).or_else(|| {
-                ctx.data_dir
-                    .extension()
-                    .is_some_and(|ext| ext == "db")
-                    .then(|| ctx.data_dir.clone())
-            });
-            if let Some(db) = explicit {
+            for db in Self::default_databases(&ctx.data_dir, &excluded_paths)? {
                 candidates.push((ScanRoot::local(db.clone()), db));
-            } else if let Some(db) =
-                candidate.filter(|_| env_path_nonempty("HERMES_SQLITE_DB").is_none())
-            {
-                candidates.push((ScanRoot::local(db.clone()), db));
-            } else if let Some(db) = Self::sqlite_db_path() {
-                let root = ScanRoot::local(db.clone());
-                candidates.push((root, db));
             }
         } else {
             for scan_root in &ctx.scan_roots {
@@ -124,8 +104,20 @@ impl HermesConnector {
                 if let Some(mirrored) = scan_root.mirrored_store(&[".hermes"]) {
                     candidates.push((scan_root.clone(), mirrored.join("state.db")));
                 }
-                candidates.push((scan_root.clone(), scan_root.path.join("state.db")));
-                candidates.push((scan_root.clone(), scan_root.path.join(".hermes/state.db")));
+                for home in [&scan_root.path, &scan_root.path.join(".hermes")] {
+                    if scan_root.origin.is_remote() {
+                        // Remote containers retain their original selected scope.
+                        candidates.push((scan_root.clone(), home.join("state.db")));
+                    } else if let Some(stores) =
+                        crate::hermes_roots::home_databases(home, |path| {
+                            path_is_excluded(path, &excluded_paths)
+                        })?
+                    {
+                        for db in stores {
+                            candidates.push((scan_root.clone(), db));
+                        }
+                    }
+                }
             }
         }
 
@@ -223,6 +215,17 @@ impl HermesConnector {
     /// activity timestamps are not commit clocks: an active session can keep
     /// its original start time while receiving new messages indefinitely.
     fn extract_from_sqlite(db_path: &Path) -> Result<Vec<NormalizedConversation>> {
+        let profile = db_path
+            .parent()
+            .filter(|parent| {
+                db_path.file_name().is_some_and(|file| file == "state.db")
+                    && parent
+                        .parent()
+                        .and_then(Path::file_name)
+                        .is_some_and(|name| name == "profiles")
+            })
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str());
         let conn = open_with_flags(
             db_path.to_string_lossy().as_ref(),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -295,9 +298,19 @@ impl HermesConnector {
                         .map(|s| s.chars().take(100).collect())
                 });
 
-                convs.push(NormalizedConversation {
+                let external_id = profile.map_or_else(
+                    || session.id.clone(),
+                    |name| {
+                        format!(
+                            "profile/{}/{}",
+                            urlencoding::encode(name),
+                            urlencoding::encode(&session.id)
+                        )
+                    },
+                );
+                let mut conversation = NormalizedConversation {
                     agent_slug: "hermes".into(),
-                    external_id: Some(session.id.clone()),
+                    external_id: Some(external_id),
                     title,
                     workspace,
                     source_path: db_path.join(urlencoding::encode(&session.id).as_ref()),
@@ -315,7 +328,11 @@ impl HermesConnector {
                         "output_tokens": session.output_tokens,
                     }),
                     messages,
-                });
+                };
+                if let Some(profile) = profile {
+                    conversation.metadata["profile"] = serde_json::json!(profile);
+                }
+                convs.push(conversation);
             }
 
             Ok(convs)

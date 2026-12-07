@@ -313,7 +313,13 @@ fn assert_conversations(
             let id = conversation.external_id.as_deref().unwrap();
             assert_eq!(conversation.messages.len(), 1);
             assert_eq!(conversation.messages[0].role, "user");
-            assert_eq!(conversation.messages[0].content, id);
+            let native_id = if provider == "hermes" && conversation.metadata["profile"].is_string()
+            {
+                conversation.metadata["session_id"].as_str().unwrap()
+            } else {
+                id
+            };
+            assert_eq!(conversation.messages[0].content, native_id);
             id
         })
         .collect();
@@ -602,6 +608,48 @@ fn hermes_configured_database_precedes_home_and_falls_back_when_missing() {
             None,
         );
     }
+}
+
+#[cfg(feature = "hermes")]
+#[test]
+fn hermes_profile_only_and_mixed_homes_cross_the_detection_gate() {
+    let fixture = Fixture::new("hermes");
+    let home = fixture.path("custom-home");
+    let dev = fixture.store("custom-home/profiles/dev", "same");
+    fixture.store("custom-home/profiles/ops", "same");
+    fixture.store("custom-home/profiles/nested/deeper", "unrelated");
+    fixture.store("home/.hermes", "default");
+    let selected = [("HERMES_HOME", home.clone().into_os_string())];
+    fixture.run(
+        &selected,
+        &["profile/dev/same", "profile/ops/same"],
+        Some(&dev),
+    );
+    fixture.run(
+        &[
+            ("HERMES_HOME", home.clone().into_os_string()),
+            (
+                "CASS_EXCLUDE_PATHS",
+                home.join("profiles/dev").into_os_string(),
+            ),
+        ],
+        &["profile/ops/same"],
+        Some(&home),
+    );
+    fixture.store("custom-home", "same");
+    fixture.run(
+        &selected,
+        &["same", "profile/dev/same", "profile/ops/same"],
+        Some(&home),
+    );
+    fixture.run(
+        &[
+            ("HERMES_HOME", home.into_os_string()),
+            ("HERMES_SQLITE_DB", dev.clone().into_os_string()),
+        ],
+        &["profile/dev/same"],
+        Some(&dev),
+    );
 }
 
 #[cfg(any(feature = "crush", feature = "goose"))]

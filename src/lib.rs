@@ -26,6 +26,7 @@
 pub mod connectors;
 mod copilot_roots;
 mod devin_roots;
+mod hermes_roots;
 mod omp_roots;
 pub mod types;
 
@@ -643,14 +644,13 @@ fn env_override_roots(slug: &str) -> Option<Vec<PathBuf>> {
             let admitted = root.is_dir() || (root.is_file() && is_gemini_session_file(&root));
             Some(admitted.then_some(root).into_iter().collect())
         }
-        "hermes" => read_path("HERMES_SQLITE_DB")
-            .filter(|path| path.is_file())
-            .or_else(|| {
-                read_path("HERMES_HOME")
-                    .map(|home| home.join("state.db"))
-                    .filter(|path| path.is_file())
-            })
-            .map(|path| vec![path]),
+        "hermes" => {
+            if let Some(db) = read_path("HERMES_SQLITE_DB").filter(|path| path.is_file()) {
+                return Some(vec![db]);
+            }
+            let roots = hermes_roots::probe_databases(&read_path("HERMES_HOME")?);
+            (!roots.is_empty()).then_some(roots)
+        }
         "kimi" => {
             let root = read("KIMI_CODE_HOME")?;
             if root.is_empty() {
@@ -1247,8 +1247,15 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
             );
         }
         "hermes" => {
-            maybe_push(&mut out, &[".hermes", "state.db"]);
-            maybe_push(&mut out, &[".hermes"]);
+            if let Some(home) = home_join(&[".hermes"]) {
+                out = hermes_roots::probe_databases(&home);
+                if out.is_empty() {
+                    out.push(home.join("state.db"));
+                }
+                if !out.contains(&home) {
+                    out.push(home);
+                }
+            }
         }
         "kimi" => {
             // Modern Kimi Code (0.28+) stores sessions under ~/.kimi-code/;

@@ -37,7 +37,11 @@ fn modified(path: &Path, millis: u64) {
 }
 
 fn database(base: &Path) -> (PathBuf, Connection) {
-    let path = base.join(".hermes/state.db");
+    database_at(&base.join(".hermes"))
+}
+
+fn database_at(home: &Path) -> (PathBuf, Connection) {
+    let path = home.join("state.db");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let writer = Connection::open(path.to_str().unwrap()).unwrap();
     let mode: String = writer
@@ -96,6 +100,69 @@ fn context(root: &Path, since: Option<i64>) -> ScanContext {
         vec![ScanRoot::local(root.to_path_buf())],
         since,
     )
+}
+
+#[test]
+fn profile_stores_have_distinct_ids_and_exact_wal_selections_stay_scoped() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join(".hermes");
+    let (default, _default_writer) = database_at(&home);
+    let (dev, _dev_writer) = database_at(&home.join("profiles/dev ops"));
+    let (ops, _ops_writer) = database_at(&home.join("profiles/ops"));
+    let connector = HermesConnector::new();
+
+    let ctx = ScanContext::with_roots(
+        temp.path().join("unrelated"),
+        vec![
+            ScanRoot::local(temp.path().to_owned()),
+            ScanRoot::local(dev.clone()),
+        ],
+        None,
+    );
+    let sources = connector.discover_source_files(&ctx).unwrap();
+    let databases: Vec<_> = sources
+        .iter()
+        .filter(|source| source.role == DiscoveredSourceRole::SqliteDatabase)
+        .map(|source| &source.source_path)
+        .collect();
+    assert_eq!(databases, [&default, &dev, &ops]);
+    let mut ids = Vec::new();
+    for conversation in connector.scan(&ctx).unwrap() {
+        let id = conversation.metadata["session_id"].as_str().unwrap();
+        let profile = conversation.metadata["profile"].as_str();
+        let database = match profile {
+            None => &default,
+            Some("dev ops") => &dev,
+            Some("ops") => &ops,
+            unexpected => panic!("unexpected Hermes profile {unexpected:?}"),
+        };
+        assert_eq!(conversation.source_path, database.join(id));
+        ids.push(conversation.external_id.unwrap());
+    }
+    ids.sort();
+    assert_eq!(
+        ids,
+        [
+            "active",
+            "archived",
+            "profile/dev%20ops/active",
+            "profile/dev%20ops/archived",
+            "profile/ops/active",
+            "profile/ops/archived",
+        ]
+    );
+
+    let wal = sidecar(&dev, "-wal");
+    age_database(&dev);
+    modified(&wal, NEW);
+    let conversations = connector.scan(&context(&wal, Some(SINCE))).unwrap();
+    assert_eq!(conversations.len(), 2);
+    assert!(
+        conversations
+            .iter()
+            .all(|conversation| conversation.metadata["profile"] == "dev ops"
+                && conversation.source_path.starts_with(&dev))
+    );
 }
 
 #[test]
