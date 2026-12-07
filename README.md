@@ -1087,6 +1087,13 @@ to omit threads marked as subagents. The database also holds pairing and runtime
 state, so the registry publishes no raw remote probe and the connector accepts
 local roots only.
 
+T3 Code streams healthy selected databases before reporting a source read
+failure, with the original error and failure count available for retry. Consumer
+errors stop immediately, and collecting scans never return a successful partial
+result. Overlapping database, WAL and directory selections share one physical
+source; the most specific selection supplies its workspace mapping even through
+directory or file aliases.
+
 Craft Agents reads the active installation under `CRAFT_CONFIG_DIR` or
 `~/.craft-agent`. It follows local workspace registrations in `config.json` and
 reads `sessions/<id>/session.jsonl`. You can also select a single workspace,

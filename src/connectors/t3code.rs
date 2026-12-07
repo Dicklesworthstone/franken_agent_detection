@@ -10,9 +10,12 @@ use frankensqlite::params;
 use serde::Deserialize;
 use serde_json::json;
 
+use super::source_read::SourceFailures;
 use super::sqlite_source::{SqliteSource, sidecar_path};
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
-use super::utils::{env_var_nonempty, excluded_scan_paths_from_env, path_is_excluded};
+use super::utils::{
+    dedupe_path_key, env_var_nonempty, excluded_scan_paths_from_env, path_is_excluded,
+};
 use super::{
     Connector, DiscoveredSourceFile, ScanContext, ScanRoot, franken_detection_for_connector,
 };
@@ -148,8 +151,8 @@ fn schema(db: &Connection) -> Result<Option<Schema>> {
 
 fn sources(roots: &[ScanRoot], ctx: Option<&ScanContext>) -> Result<Vec<SqliteSource>> {
     let excluded = excluded_scan_paths_from_env()?;
-    let mut seen = HashSet::new();
-    let mut sources = Vec::new();
+    let mut positions: HashMap<PathBuf, usize> = HashMap::new();
+    let mut sources: Vec<SqliteSource> = Vec::new();
     for root in roots {
         if root.origin.is_remote() || path_is_excluded(&root.path, &excluded) {
             continue;
@@ -160,17 +163,43 @@ fn sources(roots: &[ScanRoot], ctx: Option<&ScanContext>) -> Result<Vec<SqliteSo
         let Some(source) = SqliteSource::new(SLUG, root.clone(), path.clone(), &excluded) else {
             continue;
         };
-        let canonical = std::fs::canonicalize(&path)?;
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| dedupe_path_key(&path));
         if path_is_excluded(&sidecar_path(&canonical, "-journal"), &excluded)
             || path_is_excluded(&sidecar_path(&path, "-journal"), &excluded)
-            || !ctx.is_none_or(|ctx| source.modified_since(ctx))
-            || !seen.insert(canonical)
         {
             continue;
         }
-        sources.push(source);
+        // Resolve overlapping selections before freshness. The exact database
+        // or sidecar event owns its provenance and workspace mapping even when
+        // a broader application directory was supplied first.
+        if let Some(&index) = positions.get(&canonical) {
+            if root_specificity(&source.root) > root_specificity(&sources[index].root) {
+                sources[index] = source;
+            }
+        } else {
+            positions.insert(canonical, sources.len());
+            sources.push(source);
+        }
     }
+    sources.retain(|source| ctx.is_none_or(|ctx| source.modified_since(ctx)));
     Ok(sources)
+}
+
+fn root_specificity(root: &ScanRoot) -> (bool, usize) {
+    let exact = root
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            DATABASES.iter().any(|database| {
+                name == *database
+                    || name.strip_suffix("-wal") == Some(*database)
+                    || name.strip_suffix("-shm") == Some(*database)
+            })
+        });
+    let canonical =
+        std::fs::canonicalize(&root.path).unwrap_or_else(|_| dedupe_path_key(&root.path));
+    (exact, canonical.components().count())
 }
 
 pub(crate) fn detect_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
@@ -473,11 +502,27 @@ impl Connector for T3CodeConnector {
         ctx: &ScanContext,
         emit: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
+        let mut failures = SourceFailures::default();
         for source in scan_sources(ctx)? {
-            let db = open(&source.database.source_path)?;
-            db.read_transaction(|db| read_store(db, &source, ctx, emit))?;
+            ctx.tick();
+            let mut callback_failed = false;
+            let result = open(&source.database.source_path).and_then(|db| {
+                db.read_transaction(|db| {
+                    read_store(db, &source, ctx, &mut |conversation| {
+                        let result = emit(conversation);
+                        callback_failed = result.is_err();
+                        result
+                    })
+                })
+            });
+            if let Err(error) = result {
+                if callback_failed {
+                    return Err(error);
+                }
+                failures.record(&source.database.source_path, error);
+            }
         }
-        Ok(())
+        failures.finish("t3code")
     }
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let mut files = Vec::new();
