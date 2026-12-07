@@ -1669,7 +1669,7 @@ pub fn extract_tokens_for_agent(
         // under `extra.message`.
         slug if matches!(
             slug,
-            "pi_agent" | "omp" | "pi_durable" | "bonsai" | "openclaw"
+            "pi_agent" | "omp" | "pi_durable" | "bonsai" | "openclaw" | "mcode"
         ) || slug.starts_with("openclaw/") =>
         {
             let entry_type = extra.get("type").and_then(Value::as_str);

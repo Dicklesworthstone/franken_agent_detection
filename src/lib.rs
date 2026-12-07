@@ -71,6 +71,10 @@ pub use connectors::grok_bot::GrokBotConnector;
 pub use connectors::hermes::HermesConnector;
 #[cfg(feature = "maka")]
 pub use connectors::maka::{MakaConnector, is_maka_container};
+#[cfg(feature = "connectors")]
+pub use connectors::mcode::McodeConnector;
+#[cfg(feature = "mcode")]
+pub use connectors::mcode::is_mcode_container;
 #[cfg(feature = "opencode")]
 pub use connectors::opencode::OpenCodeConnector;
 #[cfg(feature = "connectors")]
@@ -1627,7 +1631,13 @@ fn t3_home() -> Option<PathBuf> {
 fn mcode_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
     let found = roots
         .iter()
-        .filter(|root| mcode_paths::has_session(root))
+        .filter(|root| {
+            #[cfg(feature = "mcode")]
+            if connectors::mcode::has_local_catalog(root) {
+                return true;
+            }
+            mcode_paths::has_session(root)
+        })
         .cloned()
         .collect::<Vec<_>>();
     detect_roots("mcode", &found, "MiniMax Code v2 sessions")
@@ -2941,7 +2951,7 @@ mod tests {
         {
             // Slugs with no scan implementation at all (no module under
             // `connectors/`). Everything else must register a factory.
-            let detection_only: HashSet<&str> = HashSet::from(["windsurf", "mcode"]);
+            let detection_only: HashSet<&str> = HashSet::from(["windsurf"]);
             let feature_gated: HashMap<&str, bool> = HashMap::from([
                 ("alma", cfg!(feature = "alma")),
                 ("codebuff", cfg!(feature = "codebuff")),

@@ -42,19 +42,61 @@ fn name(path: &Path) -> Option<&str> {
 }
 
 fn out_of_scope(path: &Path) -> bool {
-    path.components().any(|part| {
-        part == Component::ParentDir
-            || matches!(
-                part.as_os_str().to_str(),
-                Some("auth" | "integrations" | "observability" | "snapshots" | "reports" | "drafts" | "backups")
-            )
-    })
+    // Protect operational trees at their native location. A configured data
+    // home or a standalone export may itself live anywhere (e.g. /backups).
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        if component == Component::ParentDir {
+            return true;
+        }
+        prefix.push(component.as_os_str());
+        if prefix.ends_with("v2/sqlite/backups")
+            || prefix.ends_with("v2/observability")
+            || prefix.ends_with("v2/mcode/drafts")
+        {
+            return true;
+        }
+        let Some(parent) = prefix.parent() else {
+            continue;
+        };
+        match name(&prefix) {
+            Some("auth" | "integrations") => {
+                if parent.ends_with(".minimax")
+                    || data_root().as_deref() == Some(parent)
+                    || parent.join("v2/sessions").is_dir()
+                    || parent.join("v2/sqlite").is_dir()
+                {
+                    return true;
+                }
+            }
+            Some("snapshots" | "reports") => {
+                // Also recognize the children of a detached session export
+                // without opening its manifest or following artifact paths.
+                if sessions_ancestor(parent)
+                    .is_some_and(|sessions| partition_depth(parent, sessions) == Some(4))
+                    || (parent.join("manifest.json").is_file()
+                        && parent.join("messages.jsonl").is_file())
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta)),
-        Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Ok(None),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
         Err(err) => Err(err),
     }
 }
@@ -80,12 +122,18 @@ fn is_partition(depth: usize, s: &str) -> bool {
         1 => digits(s, 2) && ("01"..="12").contains(&s),
         2 => digits(s, 2) && ("01"..="31").contains(&s),
         3 => {
-            let Some((clock, id)) = s.split_once("-session_") else { return false };
+            let Some((clock, id)) = s.split_once("-session_") else {
+                return false;
+            };
             let mut parts = clock.split('-');
-            [2, 2, 2, 3].iter().all(|len| parts.next().is_some_and(|v| digits(v, *len)))
+            [2, 2, 2, 3]
+                .iter()
+                .all(|len| parts.next().is_some_and(|v| digits(v, *len)))
                 && parts.next().is_none()
                 && !id.is_empty()
-                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_+=".contains(&b))
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_+=".contains(&b))
         }
         _ => false,
     }
@@ -135,7 +183,10 @@ fn selected_db_v2(path: &Path) -> Option<&Path> {
     } else {
         return None;
     };
-    sqlite.ends_with("v2/sqlite").then(|| sqlite.parent()).flatten()
+    sqlite
+        .ends_with("v2/sqlite")
+        .then(|| sqlite.parent())
+        .flatten()
 }
 
 fn data_v2(path: &Path) -> PathBuf {
@@ -194,14 +245,22 @@ pub(crate) fn read_session(directory: &Path) -> io::Result<Option<Session>> {
         return Ok(None);
     }
     let mut bytes = Vec::new();
-    fs::File::open(&manifest)?.take(MAX_MANIFEST + 1).read_to_end(&mut bytes)?;
+    fs::File::open(&manifest)?
+        .take(MAX_MANIFEST + 1)
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_MANIFEST {
         return Ok(None);
     }
-    let Ok(details) = serde_json::from_slice::<Manifest>(&bytes) else { return Ok(None) };
-    if details.source != "local-runtime" || details.layout != "v2-final-dated-session"
+    let Ok(details) = serde_json::from_slice::<Manifest>(&bytes) else {
+        return Ok(None);
+    };
+    if details.source != "local-runtime"
+        || details.layout != "v2-final-dated-session"
         || details.schema_version.is_some_and(|v| v != 1)
-        || !details.session_id.strip_prefix("mvs_").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        || !details
+            .session_id
+            .strip_prefix("mvs_")
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         return Ok(None);
     }
@@ -228,7 +287,9 @@ impl Discovery<'_> {
             return ControlFlow::Continue(());
         }
         if depth == 4 {
-            if !(self.excluded)(&path.join("manifest.json")) && !(self.excluded)(&path.join("messages.jsonl")) {
+            if !(self.excluded)(&path.join("manifest.json"))
+                && !(self.excluded)(&path.join("messages.jsonl"))
+            {
                 match read_session(path) {
                     Ok(Some(session)) => return (self.visit)(session),
                     Err(err) => (self.error)(path, err),
@@ -249,7 +310,12 @@ impl Discovery<'_> {
         let mut dirs = Vec::new();
         for entry in listing {
             match entry {
-                Ok(entry) if entry.file_name().to_str().is_some_and(|n| is_partition(depth, n)) => {
+                Ok(entry)
+                    if entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| is_partition(depth, n)) =>
+                {
                     match entry.file_type() {
                         Ok(kind) if kind.is_dir() => dirs.push(entry.path()),
                         Err(err) => (self.error)(&entry.path(), err),
@@ -275,7 +341,9 @@ impl Discovery<'_> {
         let (root, base, depth) = if let Some(v2) = selected_db_v2(selected) {
             (v2.join("sessions"), v2.parent().unwrap_or(v2).to_owned(), 0)
         } else if let Some(sessions) = sessions_ancestor(dir) {
-            let Some(depth) = partition_depth(dir, sessions) else { return };
+            let Some(depth) = partition_depth(dir, sessions) else {
+                return;
+            };
             if sessions.ends_with(".minimax/sessions") || (dir != selected && depth != 4) {
                 return;
             }
@@ -285,18 +353,27 @@ impl Discovery<'_> {
         } else {
             match metadata(dir) {
                 Ok(Some(meta)) if meta.is_dir() => {}
-                Err(err) => { (self.error)(dir, err); return; }
+                Err(err) => {
+                    (self.error)(dir, err);
+                    return;
+                }
                 _ => return,
             }
             let v2 = data_v2(dir);
             if !v2.exists() && dir.join("messages.jsonl").is_file() {
                 (dir.to_owned(), dir.to_owned(), 4)
             } else {
-                (v2.join("sessions"), v2.parent().unwrap_or(dir).to_owned(), 0)
+                (
+                    v2.join("sessions"),
+                    v2.parent().unwrap_or(dir).to_owned(),
+                    0,
+                )
             }
         };
         match plain_path(&root, &base) {
-            Ok(true) => { let _ = self.walk(&root, depth); }
+            Ok(true) => {
+                let _ = self.walk(&root, depth);
+            }
             Ok(false) => {}
             Err(err) => (self.error)(&root, err),
         }
@@ -307,9 +384,13 @@ pub(crate) fn has_session(selected: &Path) -> bool {
     let mut found = false;
     Discovery {
         excluded: &|_| false,
-        visit: &mut |_| { found = true; ControlFlow::Break(()) },
+        visit: &mut |_| {
+            found = true;
+            ControlFlow::Break(())
+        },
         error: &mut |_, _| {},
-    }.run(selected);
+    }
+    .run(selected);
     found
 }
 
@@ -322,7 +403,11 @@ pub(crate) fn visit_sessions(
 ) {
     Discovery {
         excluded,
-        visit: &mut |s| { visit(s); ControlFlow::Continue(()) },
+        visit: &mut |s| {
+            visit(s);
+            ControlFlow::Continue(())
+        },
         error: on_error,
-    }.run(selected);
+    }
+    .run(selected);
 }

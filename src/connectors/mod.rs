@@ -39,6 +39,7 @@ pub mod kimi;
 pub mod kiro;
 #[cfg(feature = "maka")]
 pub mod maka;
+pub mod mcode;
 pub mod muse;
 pub mod omp;
 pub mod openclaw;
@@ -62,6 +63,7 @@ mod sqlite_source;
     feature = "cursor",
     feature = "opencode",
     feature = "maka",
+    feature = "mcode",
     feature = "t3code",
     feature = "zcode",
     feature = "goose",
@@ -329,6 +331,7 @@ pub fn get_connector_factories() -> Vec<(&'static str, fn() -> Box<dyn Connector
         ("factory", || Box::new(factory::FactoryConnector::new())),
         ("kimi", || Box::new(kimi::KimiConnector::new())),
         ("kiro", || Box::new(kiro::KiroConnector::new())),
+        ("mcode", || Box::new(mcode::McodeConnector::new())),
         ("muse", || Box::new(muse::MuseConnector::new())),
         ("openclaw", || Box::new(openclaw::OpenClawConnector::new())),
         ("openhands", || {

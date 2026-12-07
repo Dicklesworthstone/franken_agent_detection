@@ -760,6 +760,7 @@ mod conformance {
                     "t3code",
                     "alma",
                     "maka",
+                    "mcode",
                     "antigravity",
                     "cline",
                     "codebuff",
@@ -906,6 +907,18 @@ mod conformance {
                     r
                 }
                 "craft_agent" => manifest.join("fixtures/craft_agent"),
+                "mcode" => {
+                    let dir = base.join("minimax-session");
+                    write_fixture_file(
+                        &dir.join("manifest.json"),
+                        r#"{"schemaVersion":1,"layout":"v2-final-dated-session","source":"local-runtime","sessionId":"mvs_abcd"}"#,
+                    );
+                    write_fixture_file(
+                        &dir.join("messages.jsonl"),
+                        r#"{"message_id":"m1","turn_id":"t1","message":{"role":"user","content":"Hello MiniMax","timestamp":1767225600000}}"#,
+                    );
+                    dir
+                }
                 "continue" => {
                     let r = base.join(".continue/sessions");
                     write_fixture_file(
@@ -1393,6 +1406,7 @@ mod conformance {
                     "t3code",
                     "alma",
                     "maka",
+                    "mcode",
                     "antigravity",
                     "cline",
                     "codebuff",

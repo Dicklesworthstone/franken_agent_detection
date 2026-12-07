@@ -2,7 +2,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use franken_agent_detection::{AgentDetectOptions, AgentDetectRootOverride, detect_installed_agents};
+use franken_agent_detection::{
+    AgentDetectOptions, AgentDetectRootOverride, detect_installed_agents,
+};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -27,10 +29,13 @@ fn detected(selected: Option<&Path>) -> bool {
     let options = AgentDetectOptions {
         only_connectors: Some(vec!["mcode".to_owned()]),
         include_undetected: true,
-        root_overrides: selected.into_iter().map(|root| AgentDetectRootOverride {
-            slug: "mcode".to_owned(),
-            root: root.to_owned(),
-        }).collect(),
+        root_overrides: selected
+            .into_iter()
+            .map(|root| AgentDetectRootOverride {
+                slug: "mcode".to_owned(),
+                root: root.to_owned(),
+            })
+            .collect(),
     };
     detect_installed_agents(&options).unwrap().installed_agents[0].detected
 }
@@ -43,10 +48,24 @@ fn detection_accepts_selected_stores_files_and_partitions() {
     let sessions = v2.join("sessions");
     let dir = sessions.join("2026/12/04").join(LEAF);
     let messages = install(&dir, &manifest());
-    for root in [temp.path(), &store, &v2, &sessions, &sessions.join("2026/12"), &dir, &messages, &dir.join("manifest.json")] {
+    for root in [
+        temp.path(),
+        &store,
+        &v2,
+        &sessions,
+        &sessions.join("2026/12"),
+        &dir,
+        &messages,
+        &dir.join("manifest.json"),
+    ] {
         assert!(detected(Some(root)), "missing {}", root.display());
     }
-    for root in [sessions.join("2026/11"), dir.join("llm-call.json"), store.join("config.yaml"), store.join("auth")] {
+    for root in [
+        sessions.join("2026/11"),
+        dir.join("llm-call.json"),
+        store.join("config.yaml"),
+        store.join("auth"),
+    ] {
         assert!(!detected(Some(&root)), "unexpected {}", root.display());
     }
 }
@@ -55,7 +74,12 @@ fn detection_accepts_selected_stores_files_and_partitions() {
 fn requires_structural_identity_and_sibling_transcript() {
     let temp = tempdir().unwrap();
     let dir = temp.path().join("exported");
-    for (key, value) in [("layout", json!("pi")), ("source", json!("remote")), ("sessionId", json!("mvs_nothex")), ("schemaVersion", json!(2))] {
+    for (key, value) in [
+        ("layout", json!("pi")),
+        ("source", json!("remote")),
+        ("sessionId", json!("mvs_nothex")),
+        ("schemaVersion", json!(2)),
+    ] {
         let mut bad = manifest();
         bad[key] = value;
         let messages = install(&dir, &bad);
@@ -72,7 +96,11 @@ fn rejects_store_copies_in_operational_subtrees() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("custom-data");
     for subtree in [
-        "v2/sqlite/backups", "v2/observability", "v2/mcode/drafts", "auth", "integrations",
+        "v2/sqlite/backups",
+        "v2/observability",
+        "v2/mcode/drafts",
+        "auth",
+        "integrations",
         "v2/sessions/2026/12/04/08-52-31-674-session_ab/snapshots",
         "v2/sessions/2026/12/04/08-52-31-674-session_ab/reports/tool-outputs",
     ] {
@@ -80,7 +108,10 @@ fn rejects_store_copies_in_operational_subtrees() {
         let dir = copy.join("v2/sessions/2026/12/04").join(LEAF);
         let messages = install(&dir, &manifest());
         assert!(!detected(Some(&copy)), "selected excluded store {subtree}");
-        assert!(!detected(Some(&messages)), "selected excluded transcript {subtree}");
+        assert!(
+            !detected(Some(&messages)),
+            "selected excluded transcript {subtree}"
+        );
     }
     assert!(!detected(Some(&store)));
 }
@@ -134,14 +165,68 @@ fn native_root_precedence() {
         (Some(Path::new("  ")), Some(legacy.as_path()), true),
         (None, Some(missing.as_path()), false),
     ];
-    if cfg!(unix) { cases.push((None, None, true)); }
+    if cfg!(unix) {
+        cases.push((None, None, true));
+    }
     for (main, old, expected) in cases {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-        child.args(["--exact", "native_root_precedence"]).env(CHILD, if expected { "yes" } else { "no" })
-            .env("HOME", &home).env_remove("MINIMAX_DATA_DIR").env_remove("MAVIS_DATA_DIR");
-        if let Some(main) = main { child.env("MINIMAX_DATA_DIR", main); }
-        if let Some(old) = old { child.env("MAVIS_DATA_DIR", old); }
+        child
+            .args(["--exact", "native_root_precedence"])
+            .env(CHILD, if expected { "yes" } else { "no" })
+            .env("HOME", &home)
+            .env_remove("MINIMAX_DATA_DIR")
+            .env_remove("MAVIS_DATA_DIR");
+        if let Some(main) = main {
+            child.env("MINIMAX_DATA_DIR", main);
+        }
+        if let Some(old) = old {
+            child.env("MAVIS_DATA_DIR", old);
+        }
         let output = child.output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
+fn operational_names_in_ancestors_leave_real_stores_and_exports_discoverable() {
+    let temp = tempdir().unwrap();
+    for name in [
+        "reports",
+        "backups",
+        "auth",
+        "integrations",
+        "drafts",
+        "snapshots",
+        "observability",
+    ] {
+        let parent = temp.path().join(name).join("team");
+        let data = parent.join("custom-data");
+        let dir = data.join("v2/sessions/2026/12/04").join(LEAF);
+        let file = install(&dir, &manifest());
+        assert!(detected(Some(&data)), "missed data root under {name}");
+        assert!(detected(Some(&file)), "missed native session under {name}");
+
+        let export = parent.join("standalone");
+        let file = install(&export, &manifest());
+        assert!(
+            detected(Some(&file)),
+            "missed standalone export under {name}"
+        );
+        for area in ["snapshots", "reports/tool-outputs"] {
+            let nested = install(&export.join(area).join("copied"), &manifest());
+            assert!(
+                !detected(Some(&nested)),
+                "selected artifact inside {name}/{area}"
+            );
+        }
+
+        for area in ["auth", "integrations"] {
+            let nested = install(&data.join(area).join("copy"), &manifest());
+            assert!(!detected(Some(&nested)), "selected internal {name}/{area}");
+        }
     }
 }

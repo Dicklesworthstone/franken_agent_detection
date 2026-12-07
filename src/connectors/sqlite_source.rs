@@ -1,5 +1,8 @@
 //! Filesystem selection for a read-only SQLite database and its live WAL.
 
+#[cfg(any(feature = "maka", feature = "mcode"))]
+pub(super) mod mirror_guard;
+
 use std::path::{Path, PathBuf};
 
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanRoot};

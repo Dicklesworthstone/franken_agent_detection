@@ -953,6 +953,7 @@ scan reports the source failure.
 | `cursor` | Cursor Composer/legacy SQLite history; native Agent JSONL is available with `connectors` |
 | `opencode`, `goose`, `hermes`, `crush`, `devin`, `shelley` | SQLite-backed stores for those agents |
 | `zcode` | Schema-aware ZCode CLI / Desktop SQLite transcripts |
+| `mcode` | MiniMax Code | Manifest-validated v2 transcripts, with local runtime catalog metadata under the `mcode` feature |
 | `maka` | Apache Maka desktop workspace SQLite transcripts |
 | `alma` | Local Alma desktop chat threads from a schema-checked SQLite database |
 | `t3code` | T3 Code SQLite thread history across provider handoffs and V1/V2 migrations |
@@ -1103,10 +1104,29 @@ selected owner's metadata scope and exclusion policy.
 | `prime_agent` | Prime Agent | session JSONL |
 | `shelley` | Shelley | `shelley.db` |
 | `windsurf` | Windsurf | detection only |
+| `mcode` | MiniMax Code | Manifest-validated v2 transcripts, with local runtime catalog metadata under the `mcode` feature |
 | `maka` | Apache Maka | Reads the desktop workspace `runtime.sqlite` session projection with the `maka` feature |
 | `alma` | Alma desktop 0.4.977 | Local `chat_threads.db` with the `alma` feature |
 | `t3code` | T3 Code | Workspace threads from V1 and V2 SQLite projections with the `t3code` feature |
 | `zcode` | ZCode CLI / Desktop | `~/.zcode/cli/db/db.sqlite` and explicit database overrides |
+
+MiniMax Code reads the v2 format documented for CLI and Desktop 0.8.3 in
+[CASS #591](https://github.com/Dicklesworthstone/coding_agent_session_search/issues/591).
+It resolves `MINIMAX_DATA_DIR`, then `MAVIS_DATA_DIR`, then `~/.minimax`.
+The base `connectors` feature reads standalone manifest/transcript pairs.
+Enable `mcode` to scan a live store with `v2/sqlite/runtime-state.sqlite`.
+The catalog supplies visibility, parentage, title, workspace, and unambiguous
+per-turn usage. Live visibility comes from the producer’s version 3 columnar
+session records. A catalog change during delivery requires a retry. Hidden
+sessions and unrecognized catalog records are skipped. Set `CASS_SKIP_SUBAGENTS=1` to
+omit child sessions. Detached transcripts carry only the metadata in their files.
+
+Discovery returns admitted `messages.jsonl` and sibling `manifest.json` files.
+The runtime database contains operational data. Hosts performing raw mirroring
+should use `is_mcode_container` to identify it and its sidecars, including
+renamed copies. Database and WAL changes can update the search projection
+without touching a transcript, so live stores use conservative streaming
+without per-transcript resume receipts.
 
 Maka discovers `Maka/workspaces/<workspace>/runtime.sqlite` and its lowercase
 profile spelling under the platform configuration directory. The reader supports

@@ -89,6 +89,8 @@ alma = ["connectors", "dep:frankensqlite", "dep:asupersync", "dep:urlencoding", 
 
 # Apache Maka desktop workspace transcripts, including SHA-256-verified chunks.
 maka = ["connectors", "dep:frankensqlite", "dep:asupersync", "dep:sha2", "dep:urlencoding"]
+# MiniMax Code v2 runtime catalog and its session visibility metadata.
+mcode = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
 t3code = ["connectors", "dep:frankensqlite", "dep:asupersync"]
 # ZCode CLI/Desktop: schema-admitted session SQLite (cass #573).
 zcode = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
@@ -160,6 +162,7 @@ all-connectors = [
     "zcode",
     "t3code",
     "maka",
+    "mcode",
     "goose",
     "grok-bot",
     "hermes",
