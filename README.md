@@ -855,10 +855,13 @@ reading, before delivery and before completion. Source changes or incomplete
 compressed frames produce a retry error after healthy histories stream;
 consumer cancellation stops immediately.
 
-Hermes incremental scans use database and WAL freshness, then reconstruct all
-sessions inside one read transaction. New activity in an open session is no
-longer hidden by its original start time, and corrections to old sessions are
-included even when their saved activity timestamps do not change. Exact WAL
+Hermes incremental scans use database and WAL freshness, then deliver one
+complete session at a time from a single read transaction. Invalid metadata
+or transcript rows fail only the affected session; healthy sibling sessions
+and other profiles still stream before the scan returns the source error.
+Consumer callback errors stop immediately. New activity in an open session is
+no longer hidden by its original start time, and corrections to old sessions
+are included even when their saved activity timestamps do not change. Exact WAL
 events resolve only their owning database; explicit roots do not import an
 unrelated context data directory. Database/sidecar exclusions apply to the
 whole source. Hermes uses the streaming boundary fallback because a later WAL

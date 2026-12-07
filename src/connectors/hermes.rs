@@ -29,6 +29,7 @@ use anyhow::{Context, Result};
 use frankensqlite::compat::{OpenFlags, RowExt};
 use frankensqlite::params;
 
+use super::source_read::SourceFailures;
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
 
 use super::scan::{DiscoveredSourceFile, ScanContext, ScanRoot};
@@ -222,10 +223,15 @@ impl HermesConnector {
         Ok(Some(message_schema))
     }
 
-    /// Read complete sessions from one coherent database snapshot. Provider
-    /// activity timestamps are not commit clocks: an active session can keep
-    /// its original start time while receiving new messages indefinitely.
-    fn extract_from_sqlite(db_path: &Path) -> Result<Vec<NormalizedConversation>> {
+    /// Deliver complete sessions from one coherent database snapshot. Only the
+    /// current transcript is retained while unrelated sessions are still pending.
+    /// Provider activity timestamps are not commit clocks: an active session can
+    /// keep its original start time while receiving new messages indefinitely.
+    fn stream_from_sqlite(
+        db_path: &Path,
+        ctx: &ScanContext,
+        emit: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
         let profile = db_path
             .parent()
             .filter(|parent| {
@@ -248,111 +254,140 @@ impl HermesConnector {
 
         conn.read_transaction(|conn| {
             let Some(message_schema) = Self::schema(conn)? else {
-                return Ok(Vec::new());
+                return Ok(());
             };
-            let sessions: Vec<HermesSession> = conn
+            let sessions: Vec<Result<HermesSession>> = conn
                 .query_map_collect(
                     "SELECT id, source, model, title, parent_session_id, \
                         started_at, ended_at, end_reason, \
                         message_count, tool_call_count, input_tokens, output_tokens \
-                 FROM sessions",
+                     FROM sessions ORDER BY id",
                     params![],
                     |row| {
-                        Ok(HermesSession {
-                            id: row.get_typed(0)?,
-                            source: row.get_typed(1)?,
-                            model: row.get_typed(2)?,
-                            title: row.get_typed(3)?,
-                            parent_session_id: row.get_typed(4)?,
-                            started_at: row.get_typed(5)?,
-                            ended_at: row.get_typed(6)?,
-                            end_reason: row.get_typed(7)?,
-                            message_count: row.get_typed(8)?,
-                            tool_call_count: row.get_typed(9)?,
-                            input_tokens: row.get_typed(10)?,
-                            output_tokens: row.get_typed(11)?,
-                        })
+                        // A bad metadata row belongs to one session, not every
+                        // conversation stored in this profile.
+                        let id: String = row.get_typed(0).unwrap_or_else(|_| "<invalid id>".into());
+                        Ok(Self::decode_session(row)
+                            .with_context(|| format!("invalid Hermes session metadata for {id}")))
                     },
                 )
-                .with_context(|| "failed to query Hermes sessions")?;
+                .context("failed to query Hermes sessions")?;
 
-            let mut convs = Vec::new();
+            let mut failures = SourceFailures::default();
             let mut seen_ids = HashSet::new();
-
-            for session in sessions {
-                if !seen_ids.insert(session.id.clone()) {
-                    continue;
-                }
-
-                let started_ms = session.started_at.and_then(real_to_millis);
-                let ended_ms = session.ended_at.and_then(real_to_millis);
-
-                let messages = Self::load_messages(
-                    conn,
-                    &session.id,
-                    session.model.as_deref(),
-                    &message_schema,
-                )?;
-                if messages.is_empty() {
-                    continue;
-                }
-
-                let msg_started = messages.iter().filter_map(|m| m.created_at).min();
-                let msg_ended = messages.iter().filter_map(|m| m.created_at).max();
-
-                let started_at = started_ms.or(msg_started);
-                let ended_at = ended_ms.or(msg_ended).or(started_at);
-
-                // Infer workspace from tool calls (terminal workdir, file paths)
-                let workspace = Self::infer_workspace(&messages);
-
-                let title = session.title.or_else(|| {
-                    messages
-                        .first()
-                        .filter(|m| m.role == "user")
-                        .and_then(|m| m.content.lines().next())
-                        .map(|s| s.chars().take(100).collect())
+            for row in sessions {
+                ctx.tick();
+                let projected = row.and_then(|session| {
+                    if !seen_ids.insert(session.id.clone()) {
+                        return Ok(None);
+                    }
+                    let id = session.id.clone();
+                    Self::conversation_from_session(
+                        conn,
+                        db_path,
+                        profile,
+                        session,
+                        &message_schema,
+                    )
+                    .with_context(|| format!("Hermes session {id}"))
                 });
-
-                let external_id = profile.map_or_else(
-                    || session.id.clone(),
-                    |name| {
-                        format!(
-                            "profile/{}/{}",
-                            urlencoding::encode(name),
-                            urlencoding::encode(&session.id)
-                        )
-                    },
-                );
-                let mut conversation = NormalizedConversation {
-                    agent_slug: "hermes".into(),
-                    external_id: Some(external_id),
-                    title,
-                    workspace,
-                    source_path: db_path.join(urlencoding::encode(&session.id).as_ref()),
-                    started_at,
-                    ended_at,
-                    metadata: serde_json::json!({
-                        "session_id": session.id,
-                        "source": session.source,
-                        "model": session.model,
-                        "parent_session_id": session.parent_session_id,
-                        "end_reason": session.end_reason,
-                        "message_count": session.message_count,
-                        "tool_call_count": session.tool_call_count,
-                        "input_tokens": session.input_tokens,
-                        "output_tokens": session.output_tokens,
-                    }),
-                    messages,
-                };
-                if let Some(profile) = profile {
-                    conversation.metadata["profile"] = serde_json::json!(profile);
+                match projected {
+                    // Consumer cancellation is never a source error. Stop before
+                    // decoding the next transcript, even after an earlier failure.
+                    Ok(Some(conversation)) => emit(conversation)?,
+                    Ok(None) => {}
+                    Err(error) => failures.record(db_path, error),
                 }
-                convs.push(conversation);
             }
-
-            Ok(convs)
+            failures.finish("hermes sessions")
         })
+    }
+
+    fn decode_session(row: &frankensqlite::Row) -> Result<HermesSession> {
+        Ok(HermesSession {
+            id: row.get_typed(0)?,
+            source: row.get_typed(1)?,
+            model: row.get_typed(2)?,
+            title: row.get_typed(3)?,
+            parent_session_id: row.get_typed(4)?,
+            started_at: row.get_typed(5)?,
+            ended_at: row.get_typed(6)?,
+            end_reason: row.get_typed(7)?,
+            message_count: row.get_typed(8)?,
+            tool_call_count: row.get_typed(9)?,
+            input_tokens: row.get_typed(10)?,
+            output_tokens: row.get_typed(11)?,
+        })
+    }
+
+    fn conversation_from_session(
+        conn: &Connection,
+        db_path: &Path,
+        profile: Option<&str>,
+        session: HermesSession,
+        message_schema: &MessageSchema,
+    ) -> Result<Option<NormalizedConversation>> {
+        let started_ms = session.started_at.and_then(real_to_millis);
+        let ended_ms = session.ended_at.and_then(real_to_millis);
+
+        let messages =
+            Self::load_messages(conn, &session.id, session.model.as_deref(), message_schema)?;
+        if messages.is_empty() {
+            return Ok(None);
+        }
+
+        let msg_started = messages.iter().filter_map(|m| m.created_at).min();
+        let msg_ended = messages.iter().filter_map(|m| m.created_at).max();
+
+        let started_at = started_ms.or(msg_started);
+        let ended_at = ended_ms.or(msg_ended).or(started_at);
+
+        // Infer workspace from tool calls (terminal workdir, file paths)
+        let workspace = Self::infer_workspace(&messages);
+
+        let title = session.title.or_else(|| {
+            messages
+                .first()
+                .filter(|m| m.role == "user")
+                .and_then(|m| m.content.lines().next())
+                .map(|s| s.chars().take(100).collect())
+        });
+
+        let external_id = profile.map_or_else(
+            || session.id.clone(),
+            |name| {
+                format!(
+                    "profile/{}/{}",
+                    urlencoding::encode(name),
+                    urlencoding::encode(&session.id)
+                )
+            },
+        );
+        let mut conversation = NormalizedConversation {
+            agent_slug: "hermes".into(),
+            external_id: Some(external_id),
+            title,
+            workspace,
+            source_path: db_path.join(urlencoding::encode(&session.id).as_ref()),
+            started_at,
+            ended_at,
+            metadata: serde_json::json!({
+                "session_id": session.id,
+                "source": session.source,
+                "model": session.model,
+                "parent_session_id": session.parent_session_id,
+                "end_reason": session.end_reason,
+                "message_count": session.message_count,
+                "tool_call_count": session.tool_call_count,
+                "input_tokens": session.input_tokens,
+                "output_tokens": session.output_tokens,
+            }),
+            messages,
+        };
+        if let Some(profile) = profile {
+            conversation.metadata["profile"] = serde_json::json!(profile);
+        }
+        Ok(Some(conversation))
     }
 
     /// Load and normalize messages for a session.
@@ -521,30 +556,31 @@ impl Connector for HermesConnector {
         let mut read_failure_count = 0usize;
         for source in sources {
             ctx.tick();
-            match Self::extract_from_sqlite(&source.database.source_path) {
-                Ok(db_convs) => {
-                    tracing::debug!(
-                        "hermes sqlite: found {} sessions in {}",
-                        db_convs.len(),
-                        source.database.source_path.display()
-                    );
-                    for mut conv in db_convs {
-                        source.root.apply_workspace_rewrite(&mut conv);
-                        on_conversation(conv)?;
-                    }
+            let mut callback_failed = false;
+            let result = Self::stream_from_sqlite(
+                &source.database.source_path,
+                ctx,
+                &mut |mut conversation| {
+                    source.root.apply_workspace_rewrite(&mut conversation);
+                    let delivered = on_conversation(conversation);
+                    callback_failed = delivered.is_err();
+                    delivered
+                },
+            );
+            if let Err(error) = result {
+                if callback_failed {
+                    return Err(error);
                 }
-                Err(error) => {
-                    tracing::debug!(
-                        "hermes sqlite: failed to read {}: {error}",
+                tracing::debug!(
+                    "hermes sqlite: failed to read {}: {error}",
+                    source.database.source_path.display()
+                );
+                read_failure_count += 1;
+                if first_read_error.is_none() {
+                    first_read_error = Some(error.context(format!(
+                        "failed to read Hermes SQLite store: {}",
                         source.database.source_path.display()
-                    );
-                    read_failure_count += 1;
-                    if first_read_error.is_none() {
-                        first_read_error = Some(error.context(format!(
-                            "failed to read Hermes SQLite store: {}",
-                            source.database.source_path.display()
-                        )));
-                    }
+                    )));
                 }
             }
         }
