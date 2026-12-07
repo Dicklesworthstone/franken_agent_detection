@@ -216,6 +216,52 @@ fn ids(conversation: &NormalizedConversation) -> Vec<&str> {
 }
 
 #[test]
+fn visible_user_prompts_survive_expansion_multimodal_parts_and_replay() {
+    // Gemini CLI at 8ba1fdb, useSessionBrowser.test.ts: the user sees
+    // displayContent while the model receives the expanded content.
+    let prompts = [
+        json!({
+            "id": "prompt", "type": "user", "content": [{"text": "expanded file body"}],
+            "displayContent": [{"text": "Review @design.md"}, "and explain it"],
+        }),
+        json!({
+            "id": "attachment", "type": "user",
+            "content": [{"inlineData": {"data": "encoded data"}}],
+            "displayContent": {"text": "Describe this attachment"},
+        }),
+        json!({
+            "id": "fallback", "type": "user", "content": {"text": "Fallback question"},
+            "displayContent": [{"inlineData": {"data": "encoded data"}}],
+        }),
+        json!({
+            "id": "reply", "type": "gemini", "content": {"text": "Visible answer"},
+            "displayContent": "Not a user prompt",
+        }),
+    ];
+    let mut records = vec![header()];
+    records.extend(prompts.iter().cloned());
+    records.push(json!({"$patch": {"id": "prompt", "content": "updated model context"}}));
+    for fixture in [Fixture::new(&records), Fixture::legacy(&prompts)] {
+        let conversation = fixture.scan_all_routes();
+        assert_eq!(conversation.title.as_deref(), Some("Review @design.md"));
+        let texts: Vec<_> = conversation
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "Review @design.md\nand explain it",
+                "Describe this attachment",
+                "Fallback question",
+                "Visible answer",
+            ]
+        );
+    }
+}
+
+#[test]
 fn repeated_message_ids_replace_in_place_without_merging_distinct_replies() {
     let mut draft = message("reply", "gemini", "Draft answer");
     draft["tokens"] = json!({"input": 100, "output": 3, "total": 103});
@@ -462,7 +508,8 @@ fn replay_stays_correct_across_the_real_metadata_compaction_boundary() {
     final_reply["bulky_provider_payload"] = json!("x".repeat(64 * 1024));
     let records = [
         header(),
-        message("prompt", "user", "Final question"),
+        json!({"id": "prompt", "type": "user", "content": "expanded model prompt",
+            "displayContent": [{"text": "Final question"}]}),
         message("reply", "gemini", "Obsolete draft"),
         message("obsolete", "user", "Discarded branch"),
         final_reply,

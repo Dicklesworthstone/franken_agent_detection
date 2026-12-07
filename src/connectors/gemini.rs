@@ -793,7 +793,23 @@ fn normalize_gemini_message_content(
     raw: &Value,
     role: &str,
 ) -> (String, Vec<NormalizedInvocation>) {
-    let plain = raw.get("content").map(flatten_content).unwrap_or_default();
+    // Gemini writes displayContent when the visible prompt differs from what
+    // the model receives (e.g. @file expansion). Use the same authored text
+    // as its session browser, without flattening a potentially huge expansion.
+    let part_text = |value: &Value| {
+        if value.is_object() {
+            super::utils::extract_content_part(value).unwrap_or_default()
+        } else {
+            flatten_content(value)
+        }
+    };
+    if role == "user"
+        && let Some(display) = raw.get("displayContent").map(part_text)
+        && !display.trim().is_empty()
+    {
+        return (display, Vec::new());
+    }
+    let plain = raw.get("content").map(part_text).unwrap_or_default();
     if role != "assistant" {
         return (plain, Vec::new());
     }
