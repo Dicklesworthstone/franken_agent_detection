@@ -493,3 +493,48 @@ fn native_usage_matches_across_all_public_scan_entry_points() {
     assert_eq!(api_output(&plain[0]), 20);
     assert_eq!(fs::read(&file).unwrap(), bytes);
 }
+
+#[test]
+fn transcript_visibility_is_applied_to_the_replayed_request_and_response() {
+    let mut hidden = request(Some("fully-hidden"));
+    hidden["message"]["text"] = json!("internal prompt");
+    hidden["response"] = json!([{"value": "internal answer"}]);
+    hidden["completionTokens"] = json!(100);
+    let mut prompt_only = request(Some("response-visible"));
+    prompt_only["message"]["text"] = json!("system-generated follow-up");
+    prompt_only["completionTokens"] = json!(20);
+    let mut public = request(Some("public-request"));
+    public["message"]["text"] = json!("Visible prompt");
+    public["completionTokens"] = json!(30);
+    let entries = [
+        json!({"kind": 0, "v": session(vec![hidden, prompt_only, public])}),
+        json!({"kind": 1, "k": ["requests", 0, "hiddenFromTranscript"], "v": true}),
+        json!({"kind": 1, "k": ["requests", 1, "requestHiddenFromTranscript"], "v": true}),
+    ];
+    let log = entries
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let conversation = scan_bytes(log.as_bytes(), "jsonl");
+    let visible: Vec<_> = conversation
+        .messages
+        .iter()
+        .map(|message| {
+            (
+                message.role.as_str(),
+                message.extra["request_id"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        visible,
+        [
+            ("assistant", "response-visible"),
+            ("user", "public-request"),
+            ("assistant", "public-request")
+        ]
+    );
+    assert_eq!(conversation.title.as_deref(), Some("Visible prompt"));
+    assert_eq!(api_output(&conversation), 50);
+}

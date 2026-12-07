@@ -985,8 +985,11 @@ pub fn session_to_conversation(
         .into_iter()
         .flatten()
     {
-        // Requests marked hidden were removed on send; they never rendered.
-        if request.get("isHidden").and_then(Value::as_bool) == Some(true) {
+        // VS Code saves full-turn and prompt-only visibility separately in
+        // ISerializableChatRequestData. Keep the legacy isHidden behavior.
+        if request.get("hiddenFromTranscript") == Some(&Value::Bool(true))
+            || request.get("isHidden") == Some(&Value::Bool(true))
+        {
             continue;
         }
         let ts = request.get("timestamp").and_then(parse_timestamp);
@@ -995,7 +998,11 @@ pub fn session_to_conversation(
             ended_at = Some(ended_at.map_or(t, |e| e.max(t)));
         }
 
-        let user_text = request_text(request.get("message").unwrap_or(&Value::Null));
+        let user_text = request
+            .get("message")
+            .filter(|_| request.get("requestHiddenFromTranscript") != Some(&Value::Bool(true)))
+            .map(request_text)
+            .unwrap_or_default();
         if !user_text.trim().is_empty() {
             let mut extra = Map::new();
             if let Some(id) = request.get("requestId").and_then(Value::as_str) {
