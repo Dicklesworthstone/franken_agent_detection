@@ -1086,6 +1086,10 @@ chunked records against their SHA-256 digests. Detection requires the session
 and migration tables. Deleted sessions are omitted and `CASS_SKIP_SUBAGENTS`
 filters child sessions. The database also contains capability grants and other
 operational data. Hosts must exclude the database and sidecars from raw mirroring.
+Streaming delivers healthy sessions even when another session in the same
+workspace has damaged metadata or transcript records. Such a scan still returns
+an error identifying the failed session so the caller can retry it; consumer
+callback errors stop delivery immediately.
 
 Alma opens `~/Library/Application Support/alma/chat_threads.db` on macOS.
 On other platforms, select a local database explicitly. The reader checks

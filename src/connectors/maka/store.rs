@@ -6,6 +6,7 @@ use frankensqlite::{compat::RowExt, params};
 use serde_json::{Value, json};
 
 use super::{NormalizedConversation, SLUG, ScanContext, SqliteSource, records};
+use crate::connectors::source_read::SourceFailures;
 use crate::connectors::sqlite_sync::{Connection, ConnectionExt};
 use crate::connectors::utils::{MAX_SCAN_FILE_BYTES, env_var_nonempty};
 
@@ -119,7 +120,24 @@ struct Session {
     external: Option<String>,
 }
 
-fn sessions(db: &Connection, schema: &Schema) -> Result<Vec<Session>> {
+fn session(row: &frankensqlite::Row) -> Result<Session> {
+    Ok(Session {
+        id: row.get_typed(0)?,
+        title: row.get_typed(1)?,
+        backend: row.get_typed(2)?,
+        model: row.get_typed(3)?,
+        payload: row.get_typed(4)?,
+        created: row.get_typed(5)?,
+        updated: row.get_typed(6)?,
+        parent: row.get_typed(7)?,
+        subagent_parent: row.get_typed(8)?,
+        archived: row.get_typed(9)?,
+        adapter: row.get_typed(10)?,
+        external: row.get_typed(11)?,
+    })
+}
+
+fn sessions(db: &Connection, schema: &Schema) -> Result<Vec<Result<Session>>> {
     let optional = [
         "parent_session_id",
         "subagent_parent_session_id",
@@ -145,20 +163,10 @@ fn sessions(db: &Connection, schema: &Schema) -> Result<Vec<Session>> {
          FROM session_metadata s {visible} ORDER BY session_id"
     );
     Ok(db.query_map_collect(&sql, params![], |r| {
-        Ok(Session {
-            id: r.get_typed(0)?,
-            title: r.get_typed(1)?,
-            backend: r.get_typed(2)?,
-            model: r.get_typed(3)?,
-            payload: r.get_typed(4)?,
-            created: r.get_typed(5)?,
-            updated: r.get_typed(6)?,
-            parent: r.get_typed(7)?,
-            subagent_parent: r.get_typed(8)?,
-            archived: r.get_typed(9)?,
-            adapter: r.get_typed(10)?,
-            external: r.get_typed(11)?,
-        })
+        // Keep row conversion failures inside the batch: one invalid session
+        // must not prevent unrelated histories in this database being read.
+        let id: String = r.get_typed(0).unwrap_or_else(|_| "<invalid id>".into());
+        Ok(session(r).with_context(|| format!("invalid Maka session metadata for {id}")))
     })?)
 }
 
@@ -281,6 +289,62 @@ fn messages(
     Ok(transcript.finish())
 }
 
+fn project_session(
+    db: &Connection,
+    schema: &Schema,
+    session: Session,
+    source: &SqliteSource,
+    skip_children: bool,
+) -> Result<Option<NormalizedConversation>> {
+    if skip_children && (session.parent.is_some() || session.subagent_parent.is_some()) {
+        return Ok(None);
+    }
+    let payload: Value = serde_json::from_str(&session.payload)?;
+    if skip_children
+        && (["parentSessionId", "subagentParentSessionId"]
+            .iter()
+            .any(|key| payload[*key].is_string())
+            || payload
+                .pointer("/subagentParent/parentSessionId")
+                .is_some_and(Value::is_string))
+    {
+        return Ok(None);
+    }
+    let messages = messages(db, &session, schema)?;
+    if messages.is_empty() {
+        return Ok(None);
+    }
+    let workspace = ["cwd", "workspaceRoot"]
+        .into_iter()
+        .find_map(|key| payload[key].as_str().filter(|s| !s.is_empty()))
+        .map(PathBuf::from);
+    let mut conversation = NormalizedConversation {
+        agent_slug: SLUG.into(),
+        external_id: Some(session.id),
+        title: Some(session.title),
+        workspace,
+        source_path: source.database.source_path.clone(),
+        started_at: Some(session.created),
+        ended_at: session
+            .updated
+            .or_else(|| messages.iter().filter_map(|m| m.created_at).max()),
+        metadata: json!({
+            "origin": source.root.origin,
+            "backend": session.backend,
+            "model": session.model,
+            "project_id": payload.get("projectId").and_then(Value::as_str),
+            "is_archived": session.archived.map(|n| n != 0),
+            "parent_session_id": session.parent,
+            "subagent_parent_session_id": session.subagent_parent,
+            "external_adapter_id": session.adapter,
+            "external_source_session_id": session.external,
+        }),
+        messages,
+    };
+    source.root.apply_workspace_rewrite(&mut conversation);
+    Ok(Some(conversation))
+}
+
 pub(super) fn read(
     db: &Connection,
     source: &SqliteSource,
@@ -292,55 +356,21 @@ pub(super) fn read(
     };
     let skip_children = env_var_nonempty("CASS_SKIP_SUBAGENTS")
         .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1"));
-    for session in sessions(db, &schema)? {
-        if skip_children && (session.parent.is_some() || session.subagent_parent.is_some()) {
-            continue;
-        }
+    let mut failures = SourceFailures::default();
+    for row in sessions(db, &schema)? {
         ctx.tick();
-        let payload: Value = serde_json::from_str(&session.payload)?;
-        if skip_children
-            && (["parentSessionId", "subagentParentSessionId"]
-                .iter()
-                .any(|key| payload[*key].is_string())
-                || payload
-                    .pointer("/subagentParent/parentSessionId")
-                    .is_some_and(Value::is_string))
-        {
-            continue;
+        let projected = row.and_then(|session| {
+            let id = session.id.clone();
+            project_session(db, &schema, session, source, skip_children)
+                .with_context(|| format!("Maka session {id}"))
+        });
+        match projected {
+            // Callback cancellation must stop immediately, even if an earlier
+            // session failed. Only source failures are accumulated.
+            Ok(Some(conversation)) => emit(conversation)?,
+            Ok(None) => {}
+            Err(error) => failures.record(&source.database.source_path, error),
         }
-        let messages = messages(db, &session, &schema)?;
-        if messages.is_empty() {
-            continue;
-        }
-        let workspace = ["cwd", "workspaceRoot"]
-            .into_iter()
-            .find_map(|key| payload[key].as_str().filter(|s| !s.is_empty()))
-            .map(PathBuf::from);
-        let mut conversation = NormalizedConversation {
-            agent_slug: SLUG.into(),
-            external_id: Some(session.id),
-            title: Some(session.title),
-            workspace,
-            source_path: source.database.source_path.clone(),
-            started_at: Some(session.created),
-            ended_at: session
-                .updated
-                .or_else(|| messages.iter().filter_map(|m| m.created_at).max()),
-            metadata: json!({
-                "origin": source.root.origin,
-                "backend": session.backend,
-                "model": session.model,
-                "project_id": payload.get("projectId").and_then(Value::as_str),
-                "is_archived": session.archived.map(|n| n != 0),
-                "parent_session_id": session.parent,
-                "subagent_parent_session_id": session.subagent_parent,
-                "external_adapter_id": session.adapter,
-                "external_source_session_id": session.external,
-            }),
-            messages,
-        };
-        source.root.apply_workspace_rewrite(&mut conversation);
-        emit(conversation)?;
     }
-    Ok(())
+    failures.finish("maka sessions")
 }

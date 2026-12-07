@@ -32,6 +32,87 @@ fn fixture(path: &Path) {
         .unwrap();
 }
 
+fn add_healthy_siblings(db: &Connection) {
+    use franken_agent_detection::connectors::sqlite_sync::ConnectionExt;
+    use frankensqlite::params;
+
+    for id in ["a-healthy", "z-healthy"] {
+        db.execute_compat(
+            "INSERT INTO session_metadata SELECT ?1,name,payload_json,model,backend,
+             created_at,last_message_at,is_archived,parent_session_id,
+             external_adapter_id,external_source_session_id
+             FROM session_metadata WHERE session_id='s'",
+            params![id],
+        )
+        .unwrap();
+        db.execute_compat(
+            "INSERT INTO session_messages VALUES (?1,0,'healthy','user',100,
+             '{\"id\":\"healthy\",\"type\":\"user\",\"text\":\"Healthy sibling\"}')",
+            params![id],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn malformed_sessions_do_not_hide_healthy_siblings_in_the_same_database() {
+    for damage in [
+        "UPDATE session_metadata SET payload_json='{' WHERE session_id='s'",
+        "UPDATE session_metadata SET created_at='invalid timestamp' WHERE session_id='s'",
+        "UPDATE session_messages SET record_json='{' WHERE session_id='s' AND sequence=0",
+        "UPDATE session_messages SET message_id='wrong' WHERE session_id='s' AND sequence=0",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("runtime.sqlite");
+        fixture(&path);
+        let writer = Connection::open(path.to_str().unwrap()).unwrap();
+        add_healthy_siblings(&writer);
+        writer.execute(damage).unwrap();
+        drop(writer);
+
+        let mut delivered = Vec::new();
+        let error = MakaConnector::new()
+            .scan_with_callback(&context(&path), &mut |conversation| {
+                assert_eq!(conversation.messages[0].content, "Healthy sibling");
+                delivered.push(conversation.external_id.unwrap());
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(delivered, ["a-healthy", "z-healthy"], "{damage}");
+        let diagnostic = format!("{error:#}");
+        assert!(diagnostic.contains("Maka session"), "{diagnostic}");
+        assert!(diagnostic.contains("1 source(s)"), "{diagnostic}");
+        assert!(MakaConnector::new().scan(&context(&path)).is_err());
+    }
+}
+
+#[test]
+fn consumer_cancellation_takes_precedence_over_an_earlier_session_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("runtime.sqlite");
+    fixture(&path);
+    let writer = Connection::open(path.to_str().unwrap()).unwrap();
+    add_healthy_siblings(&writer);
+    writer
+        .execute("UPDATE session_metadata SET payload_json='{' WHERE session_id='a-healthy'")
+        .unwrap();
+    drop(writer);
+
+    let mut delivered = Vec::new();
+    let error = MakaConnector::new()
+        .scan_with_callback(&context(&path), &mut |conversation| {
+            delivered.push(conversation.external_id.unwrap());
+            Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "consumer stopped").into())
+        })
+        .unwrap_err();
+    assert_eq!(delivered, ["s"]);
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    assert_eq!(error.to_string(), "consumer stopped");
+}
+
 #[test]
 fn projects_only_the_ordered_session_transcript_and_attributes_usage_once() {
     let temp = tempfile::tempdir().unwrap();
@@ -144,7 +225,17 @@ fn chunked_user_record_requires_all_verified_chunks() {
     writer
         .execute("UPDATE session_message_chunks SET sha256='bad' WHERE chunk_index=1")
         .unwrap();
+    add_healthy_siblings(&writer);
     drop(writer);
+    let mut delivered = Vec::new();
+    let error = MakaConnector::new()
+        .scan_with_callback(&ctx, &mut |conversation| {
+            delivered.push(conversation.external_id.unwrap());
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(delivered, ["a-healthy", "z-healthy"]);
+    assert!(format!("{error:#}").contains("checksum mismatch"));
     assert!(
         format!("{:#}", MakaConnector::new().scan(&ctx).unwrap_err()).contains("checksum mismatch")
     );
