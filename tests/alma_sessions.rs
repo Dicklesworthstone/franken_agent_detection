@@ -37,7 +37,11 @@ fn context(root: &Path, since: Option<i64>) -> ScanContext {
 }
 
 fn scan(root: &Path) -> Vec<NormalizedConversation> {
-    AlmaConnector::new().scan(&context(root, None)).unwrap()
+    let (_, factory) = get_connector_factories()
+        .into_iter()
+        .find(|(slug, _)| *slug == "alma")
+        .expect("registered Alma connector");
+    factory().scan(&context(root, None)).unwrap()
 }
 
 fn detect(root: &Path) -> bool {
@@ -324,4 +328,63 @@ fn alma_cron_child() {
             );
         }
     }
+}
+
+#[test]
+fn malformed_threads_report_incomplete_after_healthy_callbacks() {
+    let temp = tempdir().unwrap();
+    let db = database(temp.path(), FIXTURE);
+    let writer = Connection::open(db.to_str().unwrap()).unwrap();
+    writer.execute_batch(
+        r#"INSERT INTO chat_threads(id,title,metadata,created_at,updated_at) VALUES
+           ('a-bad-meta','bad','{','2026-01-01T00:00:00Z','2026-01-01T00:01:00Z'),
+           ('b-bad-body','bad','{}','2026-01-01T00:00:00Z','2026-01-01T00:01:00Z'),
+           ('c-bad-node','bad','{}','2026-01-01T00:00:00Z','2026-01-01T00:01:00Z'),
+           ('d-healthy','healthy','{}','2026-01-01T00:00:00Z','2026-01-01T00:01:00Z');
+           INSERT INTO chat_messages(id,thread_id,depth,message,timestamp,metadata,created_at,updated_at) VALUES
+           ('bad-body','b-bad-body',0,'{"role":"user","parts":"PRIVATE_BAD_SHAPE"}','t','{}','t','t'),
+           ('bad-meta','c-bad-node',0,'{"role":"user","parts":[]}','t','{','t','t'),
+           ('healthy','d-healthy',0,'{"role":"assistant","parts":[{"type":"data-future","text":{"opaque":"PRIVATE_EXTENSION"}},{"type":"text","text":"Readable answer"}]}','t','{}','t','t');"#
+    ).unwrap();
+    drop(writer);
+
+    let connector = AlmaConnector::new();
+    let ctx = context(&db, None);
+    let mut delivered = Vec::new();
+    let error = connector
+        .scan_with_callback(&ctx, &mut |conv| {
+            delivered.push(conv);
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(
+        delivered
+            .iter()
+            .filter_map(|c| c.external_id.as_deref())
+            .collect::<Vec<_>>(),
+        ["d-healthy", "visible"]
+    );
+    assert_eq!(delivered[0].messages[0].content, "Readable answer");
+    assert!(
+        !serde_json::to_string(&delivered)
+            .unwrap()
+            .contains("PRIVATE_")
+    );
+    let reason = format!("{error:#}");
+    assert!(
+        reason.contains("3 malformed Alma conversation(s)"),
+        "{reason}"
+    );
+    assert!(!reason.contains("PRIVATE_"));
+    assert!(connector.scan(&ctx).is_err());
+
+    let mut calls = 0;
+    let cancelled = connector
+        .scan_with_callback(&ctx, &mut |_| {
+            calls += 1;
+            anyhow::bail!("stop import now")
+        })
+        .unwrap_err();
+    assert_eq!(calls, 1);
+    assert_eq!(cancelled.to_string(), "stop import now");
 }

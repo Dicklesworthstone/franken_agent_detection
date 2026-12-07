@@ -85,7 +85,7 @@ cursor = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"
 # OpenCode: SQLite database access for v1.2+ opencode.db
 opencode = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
 # Alma desktop 0.4.977: local-only, schema-checked chat history.
-alma = ["connectors", "dep:frankensqlite", "dep:asupersync", "dep:urlencoding"]
+alma = ["connectors", "dep:frankensqlite", "dep:asupersync", "dep:urlencoding", "serde_json/raw_value"]
 # ZCode CLI/Desktop: schema-admitted session SQLite (cass #573).
 t3code = ["connectors", "dep:frankensqlite", "dep:asupersync"]
 zcode = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]

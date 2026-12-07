@@ -312,6 +312,66 @@ fn messages(
     Ok(messages)
 }
 
+struct Options {
+    channel_mappings: bool,
+    message_meta: bool,
+    include_cron: bool,
+}
+
+fn project_thread(
+    db: &Connection,
+    path: &Path,
+    thread: Thread,
+    options: &Options,
+) -> Result<Option<NormalizedConversation>> {
+    let meta: Value = serde_json::from_str(&thread.metadata)
+        .with_context(|| format!("invalid Alma thread metadata for {}", thread.id))?;
+    let thread_cron = meta["isCron"] == true
+        || nonempty(&meta["cronFor"])
+        || thread.title.starts_with("⏰ Cron:");
+    if thread_cron && !options.include_cron {
+        return Ok(None);
+    }
+    let all = nodes(db, &thread.id, options.message_meta)?;
+    let active = active_branch(&all, &meta["activePath"]);
+    let branch = if active.is_some() {
+        "active_path"
+    } else {
+        "all_messages"
+    };
+    let mut selected = active.unwrap_or_else(|| all.iter().collect());
+    // A scheduled run can deliver a report into an interactive bridge.
+    // Classify these deliveries individually on the selected branch.
+    selected.retain(|node| {
+        node.metadata["isCompactionIndicator"] != true
+            && (options.include_cron || !node.is_cron_message())
+    });
+    let messages = messages(db, &thread.id, &selected, thread_cron)?;
+    if messages.is_empty() {
+        return Ok(None);
+    }
+    let cron = thread_cron || messages.iter().all(|msg| msg.extra["is_cron"] == true);
+    let channel = channel(db, &thread, options.channel_mappings)?;
+    let ended_at = millis(&thread.updated)
+        .into_iter()
+        .chain(messages.iter().filter_map(|m| m.created_at))
+        .max();
+    Ok(Some(NormalizedConversation {
+        agent_slug: "alma".into(),
+        external_id: Some(thread.id),
+        title: Some(thread.title),
+        workspace: thread
+            .workspace
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from),
+        source_path: path.to_owned(),
+        started_at: millis(&thread.created),
+        ended_at,
+        metadata: json!({"source":"alma","channel":channel,"branch":branch,"is_cron":cron,"model":thread.model}),
+        messages,
+    }))
+}
+
 pub(super) fn visit_threads(
     db: &Connection,
     path: &Path,
@@ -324,53 +384,29 @@ pub(super) fn visit_threads(
     let message_meta = columns(db, "chat_messages")?.contains("metadata");
     let include_cron = env_var_nonempty("CASS_ALMA_INCLUDE_CRON")
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let options = Options {
+        channel_mappings,
+        message_meta,
+        include_cron,
+    };
+    let mut first_invalid = None;
+    let mut invalid_count = 0;
     for thread in threads(db)? {
-        let meta: Value =
-            serde_json::from_str(&thread.metadata).context("invalid Alma thread metadata")?;
-        let thread_cron = meta["isCron"] == true
-            || nonempty(&meta["cronFor"])
-            || thread.title.starts_with("⏰ Cron:");
-        if thread_cron && !include_cron {
-            continue;
+        match project_thread(db, path, thread, &options) {
+            Ok(Some(conversation)) => emit(conversation)?,
+            Ok(None) => {}
+            Err(error) if error.is::<serde_json::Error>() => {
+                // Report the record's identity without copying malformed transcript
+                // content from a serde diagnostic into logs or downstream errors.
+                tracing::warn!(%error, "skipping malformed Alma conversation");
+                first_invalid.get_or_insert_with(|| error.to_string());
+                invalid_count += 1;
+            }
+            Err(error) => return Err(error),
         }
-        let all = nodes(db, &thread.id, message_meta)?;
-        let active = active_branch(&all, &meta["activePath"]);
-        let branch = if active.is_some() {
-            "active_path"
-        } else {
-            "all_messages"
-        };
-        let mut selected = active.unwrap_or_else(|| all.iter().collect());
-        // A scheduled run can deliver a report into an interactive bridge.
-        // Classify these deliveries individually on the selected branch.
-        selected.retain(|node| {
-            node.metadata["isCompactionIndicator"] != true
-                && (include_cron || !node.is_cron_message())
-        });
-        let messages = messages(db, &thread.id, &selected, thread_cron)?;
-        if messages.is_empty() {
-            continue;
-        }
-        let cron = thread_cron || messages.iter().all(|msg| msg.extra["is_cron"] == true);
-        let channel = channel(db, &thread, channel_mappings)?;
-        let ended_at = millis(&thread.updated)
-            .into_iter()
-            .chain(messages.iter().filter_map(|m| m.created_at))
-            .max();
-        emit(NormalizedConversation {
-            agent_slug: "alma".into(),
-            external_id: Some(thread.id),
-            title: Some(thread.title),
-            workspace: thread
-                .workspace
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from),
-            source_path: path.to_owned(),
-            started_at: millis(&thread.created),
-            ended_at,
-            metadata: json!({"source":"alma","channel":channel,"branch":branch,"is_cron":cron,"model":thread.model}),
-            messages,
-        })?;
+    }
+    if let Some(first) = first_invalid {
+        anyhow::bail!("{invalid_count} malformed Alma conversation(s); first error: {first}");
     }
     Ok(())
 }

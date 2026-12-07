@@ -5,20 +5,33 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 #[derive(Deserialize)]
-struct UiMessage {
+struct UiMessage<'a> {
     role: String,
-    #[serde(default)]
-    parts: Vec<Part>,
+    #[serde(default, borrow)]
+    parts: Vec<&'a serde_json::value::RawValue>,
+}
+
+#[derive(Deserialize)]
+struct PartType {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(Deserialize)]
+struct TextPart {
+    text: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Part {
-    #[serde(rename = "type")]
-    kind: String,
-    text: Option<String>,
+struct FilePart {
     filename: Option<String>,
     media_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolPart {
     tool_call_id: Option<String>,
     input: Option<Value>,
     raw_input: Option<Value>,
@@ -54,7 +67,7 @@ fn render_value(value: &Value) -> String {
 
 fn render_tool(
     name: &str,
-    part: Part,
+    part: ToolPart,
     lines: &mut Vec<String>,
     calls: &mut Vec<NormalizedInvocation>,
 ) {
@@ -91,11 +104,15 @@ pub(super) fn render(raw: &str) -> serde_json::Result<Option<NormalizedMessage>>
     }
     let mut lines = Vec::new();
     let mut calls = Vec::new();
-    for part in message.parts {
-        match part.kind.as_str() {
+    for raw_part in message.parts {
+        // Unknown extension payloads can use arbitrary fields and types.
+        // Only decode fields for the part kinds that Alma projects.
+        let PartType { kind } = serde_json::from_str(raw_part.get())?;
+        match kind.as_str() {
             "text" | "reasoning" => {
+                let part: TextPart = serde_json::from_str(raw_part.get())?;
                 if let Some(text) = part.text.filter(|s| !s.trim().is_empty()) {
-                    lines.push(if part.kind == "reasoning" {
+                    lines.push(if kind == "reasoning" {
                         format!("[Thinking] {text}")
                     } else {
                         text
@@ -103,6 +120,7 @@ pub(super) fn render(raw: &str) -> serde_json::Result<Option<NormalizedMessage>>
                 }
             }
             "file" => {
+                let part: FilePart = serde_json::from_str(raw_part.get())?;
                 let name = part
                     .filename
                     .as_deref()
@@ -118,9 +136,14 @@ pub(super) fn render(raw: &str) -> serde_json::Result<Option<NormalizedMessage>>
                 ));
             }
             kind if message.role == "assistant" && kind.starts_with("tool-") => {
-                let name = kind["tool-".len()..].trim().to_owned();
+                let name = kind["tool-".len()..].trim();
                 if !name.is_empty() {
-                    render_tool(&name, part, &mut lines, &mut calls);
+                    render_tool(
+                        name,
+                        serde_json::from_str(raw_part.get())?,
+                        &mut lines,
+                        &mut calls,
+                    );
                 }
             }
             _ => {}
