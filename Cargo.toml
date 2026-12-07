@@ -28,13 +28,13 @@ include = [
 [dependencies]
 # --- Always-on (detection + connector shared) ---
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "7"
 
 # --- Optional: connector infrastructure ---
 anyhow = { version = "1", optional = true }
-serde_json = { version = "1", optional = true }
 walkdir = { version = "2", optional = true }
 tracing = { version = "0.1", optional = true }
 dotenvy = { version = "0.15", optional = true }
@@ -67,7 +67,6 @@ default = []
 # Base connector support: shared deps for built-in non-SQLite connectors
 connectors = [
     "dep:anyhow",
-    "dep:serde_json",
     "dep:walkdir",
     "dep:tracing",
     "dep:dotenvy",

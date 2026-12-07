@@ -27,6 +27,7 @@ pub mod connectors;
 mod copilot_roots;
 mod devin_roots;
 mod hermes_roots;
+mod mcode_paths;
 mod omp_roots;
 mod openclaw_roots;
 pub mod types;
@@ -187,6 +188,7 @@ const KNOWN_CONNECTORS: &[&str] = &[
     "kimi",
     "kiro",
     "maka",
+    "mcode",
     "muse",
     "omp",
     "opencode",
@@ -258,6 +260,7 @@ pub fn canonical_connector_slug(slug: &str) -> Option<&'static str> {
         "prime_agent" | "prime-agent" | "primeagent" => Some("prime_agent"),
         "qwen" | "qwen-code" | "qwen-cli" => Some("qwen"),
         "maka" => Some("maka"),
+        "mcode" | "minimax-code" => Some("mcode"),
         "t3code" | "t3-code" => Some("t3code"),
         "shelley" | "shelley-db" => Some("shelley"),
         "vibe" | "vibe-cli" => Some("vibe"),
@@ -946,6 +949,7 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
             }
         }
         "alma" => out.extend(alma_database()),
+        "mcode" => out.extend(mcode_paths::data_root()),
         "t3code" => out.extend(t3_home()),
         "craft_agent" => out.extend(craft_config_dir()),
         "aider" => {
@@ -1609,6 +1613,15 @@ fn t3_home() -> Option<PathBuf> {
     home.map(|dir| dir.join(".t3"))
 }
 
+fn mcode_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
+    let found = roots
+        .iter()
+        .filter(|root| mcode_paths::has_session(root))
+        .cloned()
+        .collect::<Vec<_>>();
+    detect_roots("mcode", &found, "MiniMax Code v2 sessions")
+}
+
 fn maka_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
     #[cfg(feature = "maka")]
     {
@@ -1697,6 +1710,9 @@ fn entry_from_detect(slug: &'static str) -> InstalledAgentDetectionEntry {
     if slug == "dsh" {
         return dsh_detection_entry(&default_probe_roots(slug));
     }
+    if slug == "mcode" {
+        return mcode_detection_entry(&default_probe_roots(slug));
+    }
     if slug == "maka" {
         return maka_detection_entry(&default_probe_roots(slug));
     }
@@ -1727,6 +1743,9 @@ fn entry_from_override(slug: &'static str, roots: &[PathBuf]) -> InstalledAgentD
     }
     if slug == "dsh" {
         return dsh_detection_entry(roots);
+    }
+    if slug == "mcode" {
+        return mcode_detection_entry(roots);
     }
     if slug == "maka" {
         return maka_detection_entry(roots);
@@ -1815,7 +1834,7 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
                 "craft_agent" => Vec::new(), // config directory also holds encrypted credentials
                 "codebuff" => vec![tilde(&[".config", "manicode", "projects"])],
                 // Mixed-content store: never copy it as a raw remote source.
-                "alma" | "zcode" | "t3code" | "maka" => Vec::new(),
+                "alma" | "zcode" | "t3code" | "maka" | "mcode" => Vec::new(),
                 "aider" => vec![tilde(&[".aider.chat.history.md"]), tilde(&[".aider"])],
                 "amp" => vec![
                     tilde(&[".local", "share", "amp"]),
@@ -2889,6 +2908,7 @@ mod tests {
                             | "zcode"
                             | "t3code"
                             | "maka"
+                            | "mcode"
                     ),
                 "connector {slug} has empty tilde paths"
             );
@@ -2909,7 +2929,7 @@ mod tests {
         {
             // Slugs with no scan implementation at all (no module under
             // `connectors/`). Everything else must register a factory.
-            let detection_only: HashSet<&str> = HashSet::from(["windsurf"]);
+            let detection_only: HashSet<&str> = HashSet::from(["windsurf", "mcode"]);
             let feature_gated: HashMap<&str, bool> = HashMap::from([
                 ("alma", cfg!(feature = "alma")),
                 ("codebuff", cfg!(feature = "codebuff")),
