@@ -735,3 +735,149 @@ fn default_scans_follow_home_and_runtime_override_for_subagents() {
         );
     }
 }
+
+fn write_legacy_session(runtime: &Path) -> (PathBuf, PathBuf) {
+    let project = runtime.join("tmp/legacy");
+    let transcript = project.join("chats/session-legacy.json");
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(
+        &transcript,
+        serde_json::to_vec(&json!({
+            "sessionId": "legacy", "messages": [{"type": "user", "content": "Legacy question"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let config = project.join("config.json");
+    fs::write(&config, br#"{"workspace":"/private/workspace"}"#).unwrap();
+    (transcript, config)
+}
+
+#[test]
+fn qwen_metadata_exclusions_child() {
+    let Some(runtime) = std::env::var_os("FAD_QWEN_EXCLUDED_METADATA_STORE") else {
+        return;
+    };
+    let ctx = ScanContext::local_default(PathBuf::from(runtime), None);
+    let connector = QwenConnector::new();
+    let sources = connector.discover_source_files(&ctx).unwrap();
+    assert_eq!(sources.len(), 2);
+    assert!(
+        sources
+            .iter()
+            .all(|s| s.role == DiscoveredSourceRole::PrimarySessionLog)
+    );
+    let conversations = connector.scan(&ctx).unwrap();
+    assert_eq!(conversations.len(), 2);
+    let subagent = conversations
+        .iter()
+        .find(|c| c.metadata["is_sidechain"] == true)
+        .unwrap();
+    assert_eq!(subagent.title.as_deref(), Some("Inspect the source"));
+    assert!(subagent.metadata.get("description").is_none());
+    let legacy = conversations
+        .iter()
+        .find(|c| c.external_id.as_deref() == Some("legacy"))
+        .unwrap();
+    assert!(legacy.workspace.is_none());
+    let mut incremental = ctx;
+    incremental.since_ts = Some(1_500_000_000);
+    assert!(connector.scan(&incremental).unwrap().is_empty());
+    assert!(
+        connector
+            .discover_source_files(&incremental)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn metadata_only_changes_refresh_legacy_and_subagents_unless_excluded() {
+    let fixture = Fixture::new(&basic_records());
+    fixture.write_metadata(&metadata());
+    let (legacy, config) = write_legacy_session(&fixture.runtime);
+    for path in [&fixture.transcript, &legacy] {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000)))
+            .unwrap();
+    }
+    let mut ctx = fixture.context(&fixture.runtime);
+    ctx.since_ts = Some(1_500_000_000);
+    let connector = QwenConnector::new();
+    assert_eq!(connector.discover_source_files(&ctx).unwrap().len(), 4);
+    let conversations = connector.scan(&ctx).unwrap();
+    assert_eq!(conversations.len(), 2);
+    assert!(
+        conversations
+            .iter()
+            .any(|c| c.workspace.as_deref() == Some(Path::new("/private/workspace")))
+    );
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "qwen_metadata_exclusions_child", "--nocapture"])
+        .env("FAD_QWEN_EXCLUDED_METADATA_STORE", &fixture.runtime)
+        .env(
+            "CASS_EXCLUDE_PATHS",
+            format!("{},{}", fixture.metadata().display(), config.display()),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn sidecar_creation_or_removal_during_scan_retries_and_delivers_healthy_siblings() {
+    for previously_present in [true, false] {
+        let fixture = Fixture::new(&basic_records());
+        let (legacy, _) = write_legacy_session(&fixture.runtime);
+        if previously_present {
+            fixture.write_metadata(&metadata());
+        }
+        let metadata = fixture.metadata();
+        let visits = std::sync::atomic::AtomicUsize::new(0);
+        let ctx = fixture
+            .context(&fixture.runtime)
+            .with_progress_tick(std::sync::Arc::new(move || {
+                if visits.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    if previously_present {
+                        fs::remove_file(&metadata).unwrap();
+                    } else {
+                        fs::write(&metadata, b"{}").unwrap();
+                    }
+                }
+            }));
+        let mut delivered = Vec::new();
+        let error = QwenConnector::new()
+            .scan_with_callback(&ctx, &mut |c| {
+                delivered.push(c.source_path);
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.downcast_ref::<std::io::Error>().is_some());
+        assert_eq!(delivered, [legacy]);
+    }
+}
+
+#[test]
+fn rewriting_legacy_config_during_delivery_requires_retry() {
+    let fixture = Fixture::new(&basic_records());
+    let (legacy, config) = write_legacy_session(&fixture.runtime);
+    let error = QwenConnector::new()
+        .scan_with_callback(&fixture.context(&legacy), &mut |c| {
+            assert_eq!(
+                c.workspace.as_deref(),
+                Some(Path::new("/private/workspace"))
+            );
+            fs::write(&config, b"{}")?;
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(error.downcast_ref::<std::io::Error>().is_some());
+}

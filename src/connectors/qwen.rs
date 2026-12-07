@@ -244,73 +244,65 @@ impl QwenConnector {
         roots
     }
 
-    fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
+    fn visit_sources(
+        ctx: &ScanContext,
+        mut visit: impl FnMut(
+            &ScanRoot,
+            DiscoveredSourceFile,
+            Option<DiscoveredSourceFile>,
+            Option<PathBuf>,
+        ) -> Result<()>,
+    ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
-        let mut out = Vec::new();
-        let mut seen_files: HashSet<PathBuf> = HashSet::new();
+        let mut seen_files = HashSet::new();
         for source_root in Self::source_roots(ctx) {
             let root = source_root.root;
             if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
-            for session_path in Self::session_files(&root.path, source_root.include_legacy) {
-                if path_is_excluded(&session_path, &excluded_paths) {
-                    continue;
-                }
-                if !seen_files.insert(qwen_source_key(&session_path)) {
-                    continue;
-                }
-                if !qwen_source_modified_since(&session_path, ctx.since_ts) {
-                    continue;
-                }
-                out.push(
-                    DiscoveredSourceFile::new(
-                        "qwen",
-                        &root,
-                        session_path.clone(),
-                        DiscoveredSourceRole::PrimarySessionLog,
-                        true,
-                    )
-                    .with_fs_metadata(),
-                );
-                if let Some(metadata) = subagent_metadata_path(&session_path)
-                    && metadata.is_file()
-                    && !path_is_excluded(&metadata, &excluded_paths)
+            for path in Self::session_files(&root.path, source_root.include_legacy) {
+                if path_is_excluded(&path, &excluded_paths)
+                    || !seen_files.insert(qwen_source_key(&path))
                 {
-                    out.push(
-                        DiscoveredSourceFile::new(
-                            "qwen",
-                            &root,
-                            metadata,
-                            DiscoveredSourceRole::MetadataSidecar,
-                            false,
-                        )
-                        .with_fs_metadata(),
-                    );
+                    continue;
                 }
-                if session_path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-                    && let Some(project_dir) = session_path.parent().and_then(Path::parent)
-                {
-                    let config = project_dir.join("config.json");
-                    if config.exists() && !path_is_excluded(&config, &excluded_paths) {
-                        out.push(
+                let candidate = metadata_path(&path)
+                    .filter(|metadata| !path_is_excluded(metadata, &excluded_paths));
+                let (sidecar, absent_sidecar) = match candidate {
+                    Some(metadata) if metadata.is_file() => (
+                        Some(
                             DiscoveredSourceFile::new(
                                 "qwen",
                                 &root,
-                                config,
+                                metadata,
                                 DiscoveredSourceRole::MetadataSidecar,
                                 false,
                             )
                             .with_fs_metadata(),
-                        );
-                    }
+                        ),
+                        None,
+                    ),
+                    absent => (None, absent),
+                };
+                if !file_modified_since(&path, ctx.since_ts)
+                    && !sidecar
+                        .as_ref()
+                        .is_some_and(|file| file_modified_since(&file.source_path, ctx.since_ts))
+                {
+                    continue;
                 }
+                let transcript = DiscoveredSourceFile::new(
+                    "qwen",
+                    &root,
+                    path,
+                    DiscoveredSourceRole::PrimarySessionLog,
+                    true,
+                )
+                .with_fs_metadata();
+                visit(&root, transcript, sidecar, absent_sidecar)?;
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -337,96 +329,88 @@ impl Connector for QwenConnector {
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
-        let excluded_paths = excluded_scan_paths_from_env()?;
-        let mut seen_files: HashSet<PathBuf> = HashSet::new();
         let mut failures = SourceFailures::default();
-        for source_root in Self::source_roots(ctx) {
-            let root = source_root.root;
-            if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
-                continue;
+        Self::visit_sources(ctx, |root, transcript, sidecar, absent_sidecar| {
+            let path = &transcript.source_path;
+            let snapshots = SourceSnapshot::capture(&transcript).and_then(|primary| {
+                let metadata = sidecar.as_ref().map(SourceSnapshot::capture).transpose()?;
+                Ok((primary, metadata))
+            });
+            ctx.tick();
+            let (primary, metadata) = match snapshots {
+                Ok(pair) => pair,
+                Err(error) => {
+                    failures.record(path, error);
+                    return Ok(());
+                }
+            };
+            let sidecar = sidecar.as_ref().map(|file| file.source_path.as_path());
+            let check = || -> Result<()> {
+                primary.check(path)?;
+                if let Some((snapshot, path)) = metadata.as_ref().zip(sidecar) {
+                    snapshot
+                        .check(path)
+                        .with_context(|| format!("check Qwen metadata {}", path.display()))?;
+                }
+                if absent_sidecar.as_ref().is_some_and(|file| file.is_file()) {
+                    return Err(std::io::Error::other(
+                        "Qwen metadata appeared during scanning; retry required",
+                    )
+                    .into());
+                }
+                Ok(())
+            };
+            let parsed = match check().and_then(|()| parse_qwen_session(path, sidecar)) {
+                Err(error) if error.downcast_ref::<std::io::Error>().is_some() => {
+                    failures.record(path, error);
+                    return Ok(());
+                }
+                parsed => parsed,
+            };
+            if let Err(error) = check() {
+                failures.record(path, error);
+                return Ok(());
             }
-
-            for session_path in Self::session_files(&root.path, source_root.include_legacy) {
-                if path_is_excluded(&session_path, &excluded_paths) {
-                    continue;
-                }
-                if !seen_files.insert(qwen_source_key(&session_path)) {
-                    continue;
-                }
-
-                if !qwen_source_modified_since(&session_path, ctx.since_ts) {
-                    continue;
-                }
-                let discovered = DiscoveredSourceFile::new(
-                    "qwen",
-                    &root,
-                    session_path.clone(),
-                    DiscoveredSourceRole::PrimarySessionLog,
-                    true,
-                )
-                .with_fs_metadata();
-                let snapshot = SourceSnapshot::capture(&discovered);
-                ctx.tick();
-                let snapshot = match snapshot.and_then(|snapshot| {
-                    snapshot.check(&session_path)?;
-                    Ok(snapshot)
-                }) {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        failures.record(&session_path, error);
-                        continue;
-                    }
-                };
-
-                // Preserve the original reader error when the source also
-                // disappears before its final filesystem check.
-                let parsed = match parse_qwen_session(&session_path) {
-                    Err(error) if error.downcast_ref::<std::io::Error>().is_some() => {
-                        failures.record(&session_path, error);
-                        continue;
-                    }
-                    parsed => parsed,
-                };
-                if let Err(error) = snapshot.check(&session_path) {
-                    failures.record(&session_path, error);
-                    continue;
-                }
-                match parsed {
-                    Ok(Some(mut conv)) => {
-                        root.apply_workspace_rewrite(&mut conv);
-                        on_conversation(conv)?;
-                        if let Err(error) = snapshot.check(&session_path) {
-                            failures.record(&session_path, error);
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::debug!(
-                            path = %session_path.display(),
-                            error = %e,
-                            "qwen parse error"
-                        );
+            match parsed {
+                Ok(Some(mut conversation)) => {
+                    root.apply_workspace_rewrite(&mut conversation);
+                    on_conversation(conversation)?;
+                    if let Err(error) = check() {
+                        failures.record(path, error);
                     }
                 }
+                Ok(None) => {}
+                Err(error) => tracing::debug!(path = %path.display(), %error, "qwen parse error"),
             }
-        }
-
+            Ok(())
+        })?;
         failures.finish("qwen")
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
-        Self::discover_sources(ctx)
+        let mut files = Vec::new();
+        let mut seen_sidecars = HashSet::new();
+        Self::visit_sources(ctx, |_, transcript, sidecar, _| {
+            files.push(transcript);
+            if let Some(sidecar) = sidecar
+                && seen_sidecars.insert(qwen_source_key(&sidecar.source_path))
+            {
+                files.push(sidecar);
+            }
+            Ok(())
+        })?;
+        Ok(files)
     }
 }
 
-fn subagent_metadata_path(path: &Path) -> Option<PathBuf> {
-    QwenConnector::is_subagent_session_file(path).then(|| path.with_extension("meta.json"))
-}
-
-fn qwen_source_modified_since(path: &Path, since_ts: Option<i64>) -> bool {
-    file_modified_since(path, since_ts)
-        || subagent_metadata_path(path)
-            .is_some_and(|metadata| metadata.is_file() && file_modified_since(&metadata, since_ts))
+fn metadata_path(path: &Path) -> Option<PathBuf> {
+    if QwenConnector::is_subagent_session_file(path) {
+        return Some(path.with_extension("meta.json"));
+    }
+    if path.extension()?.eq_ignore_ascii_case("json") {
+        return Some(path.parent()?.parent()?.join("config.json"));
+    }
+    None
 }
 
 fn qwen_source_key(path: &Path) -> PathBuf {
@@ -651,6 +635,7 @@ fn parse_qwen_jsonl(
     reader: impl BufRead,
     path: &Path,
     compact: bool,
+    sidecar: Option<&Path>,
 ) -> Result<Option<NormalizedConversation>> {
     let QwenHistory {
         records,
@@ -726,7 +711,7 @@ fn parse_qwen_jsonl(
         messages,
     };
     if let Some(agent_id) = agent_id {
-        annotate_qwen_subagent(&mut conversation, &agent_id)?;
+        annotate_qwen_subagent(&mut conversation, &agent_id, sidecar)?;
     }
     Ok(Some(conversation))
 }
@@ -780,21 +765,17 @@ fn sanitize_subagent_component(value: &str) -> String {
 }
 
 fn read_subagent_metadata(path: &Path) -> Result<Option<Value>> {
-    let file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
+    let file = fs::File::open(path)?;
     if file.metadata()?.len() > MAX_SUBAGENT_METADATA_BYTES {
-        anyhow::bail!("qwen: subagent metadata exceeds the 1 MiB cap");
+        return Ok(None);
     }
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     file.take(MAX_SUBAGENT_METADATA_BYTES + 1)
-        .read_to_string(&mut text)?;
-    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_SUBAGENT_METADATA_BYTES {
-        anyhow::bail!("qwen: subagent metadata exceeds the 1 MiB cap");
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SUBAGENT_METADATA_BYTES {
+        return Ok(None);
     }
-    Ok(Some(serde_json::from_str(&text)?))
+    Ok(serde_json::from_slice(&bytes).ok())
 }
 
 fn subagent_metadata_text<'a>(metadata: &'a Value, key: &str) -> Option<&'a str> {
@@ -803,7 +784,11 @@ fn subagent_metadata_text<'a>(metadata: &'a Value, key: &str) -> Option<&'a str>
         .filter(|text| !text.trim().is_empty() && text.len() <= 4096)
 }
 
-fn annotate_qwen_subagent(conversation: &mut NormalizedConversation, agent_id: &str) -> Result<()> {
+fn annotate_qwen_subagent(
+    conversation: &mut NormalizedConversation,
+    agent_id: &str,
+    sidecar: Option<&Path>,
+) -> Result<()> {
     let parent_id = conversation
         .external_id
         .as_deref()
@@ -819,38 +804,31 @@ fn annotate_qwen_subagent(conversation: &mut NormalizedConversation, agent_id: &
     conversation.metadata["agent_id"] = agent_id.into();
     conversation.metadata["is_sidechain"] = true.into();
 
-    let metadata_path = conversation.source_path.with_extension("meta.json");
-    match read_subagent_metadata(&metadata_path) {
-        Ok(Some(metadata))
-            if metadata["agentId"] == agent_id && metadata["parentSessionId"] == parent_id =>
-        {
-            for (native, normalized) in [
-                ("agentType", "agent_type"),
-                ("description", "description"),
-                ("parentAgentId", "parent_agent_id"),
-                ("toolUseId", "tool_use_id"),
-                ("model", "model"),
-                ("status", "status"),
-                ("createdAt", "created_at"),
-                ("lastUpdatedAt", "last_updated_at"),
-            ] {
-                if let Some(text) = subagent_metadata_text(&metadata, native) {
-                    conversation.metadata[normalized] = text.into();
-                }
+    if let Some(path) = sidecar
+        && let Some(metadata) = read_subagent_metadata(path)
+            .with_context(|| format!("read Qwen metadata {}", path.display()))?
+        && metadata["agentId"] == agent_id
+        && metadata["parentSessionId"] == parent_id
+    {
+        for (native, normalized) in [
+            ("agentType", "agent_type"),
+            ("description", "description"),
+            ("parentAgentId", "parent_agent_id"),
+            ("toolUseId", "tool_use_id"),
+            ("model", "model"),
+            ("status", "status"),
+            ("createdAt", "created_at"),
+            ("lastUpdatedAt", "last_updated_at"),
+        ] {
+            if let Some(text) = subagent_metadata_text(&metadata, native) {
+                conversation.metadata[normalized] = text.into();
             }
-            if let Some(description) = subagent_metadata_text(&metadata, "description") {
-                conversation.title = Some(description.chars().take(100).collect());
-            }
-            // The sidecar's model and stats describe the agent as a whole.
-            // They cannot replace per-reply model identity or usage.
         }
-        Ok(None) => {}
-        Ok(Some(_)) => {
-            tracing::debug!(path = %metadata_path.display(), "qwen: ignoring mismatched subagent metadata");
+        if let Some(description) = subagent_metadata_text(&metadata, "description") {
+            conversation.title = Some(description.chars().take(100).collect());
         }
-        Err(error) => {
-            tracing::debug!(path = %metadata_path.display(), %error, "qwen: ignoring unreadable subagent metadata");
-        }
+        // The sidecar's model and stats describe the agent as a whole.
+        // They cannot replace per-reply model identity or usage.
     }
     conversation.external_id = Some(external_id);
     Ok(())
@@ -1027,14 +1005,17 @@ fn compact_qwen_record(record: &Value, tool_call_count: usize) -> Value {
 }
 
 /// Parse a Qwen session file into a `NormalizedConversation`.
-fn parse_qwen_session(path: &Path) -> Result<Option<NormalizedConversation>> {
+fn parse_qwen_session(
+    path: &Path,
+    sidecar: Option<&Path>,
+) -> Result<Option<NormalizedConversation>> {
     if path
         .extension()
         .is_some_and(|extension| extension == "jsonl")
     {
         let file = fs::File::open(path)?;
         let compact = file.metadata()?.len() >= LARGE_SESSION_EXTRA_COMPACT_THRESHOLD_BYTES;
-        return parse_qwen_jsonl(BufReader::new(file), path, compact);
+        return parse_qwen_jsonl(BufReader::new(file), path, compact, sidecar);
     }
     // Whole-session JSON loads into a full DOM; enforce the project's
     // 100MB scan cap (chatgpt policy).
@@ -1131,7 +1112,7 @@ fn parse_qwen_session(path: &Path) -> Result<Option<NormalizedConversation>> {
 
     // Try to infer workspace from the directory structure
     // Pattern: ~/.qwen/tmp/<project-hash>/chats/session-*.json
-    let workspace = infer_workspace(path);
+    let workspace = sidecar.map(read_workspace).transpose()?.flatten();
 
     let title = messages.iter().find(|m| m.role == "user").map(|m| {
         m.content
@@ -1162,28 +1143,26 @@ fn parse_qwen_session(path: &Path) -> Result<Option<NormalizedConversation>> {
     }))
 }
 
-/// Try to infer workspace from the session path or nearby files.
-/// Path pattern: `~/.qwen/tmp/<project-hash>/chats/session-*.json`
-fn infer_workspace(path: &Path) -> Option<PathBuf> {
-    // Go up to the project-hash directory (parent of "chats")
-    let chats_dir = path.parent()?;
-    let project_dir = chats_dir.parent()?;
-
-    // Check for a config/workspace file in the project directory
-    let config_path = project_dir.join("config.json");
-    if let Ok(Some(content)) = read_capped(&config_path) {
-        if let Ok(val) = serde_json::from_str::<Value>(content.trim_start_matches('\u{feff}')) {
-            for key in &["workspace", "projectPath", "cwd", "path"] {
-                if let Some(path_str) = val.get(*key).and_then(|v| v.as_str()) {
-                    if !path_str.is_empty() {
-                        return Some(PathBuf::from(path_str));
-                    }
-                }
-            }
-        }
-    }
-
-    None
+/// Read the project config admitted alongside this legacy JSON transcript.
+fn read_workspace(path: &Path) -> Result<Option<PathBuf>> {
+    let Some(bytes) = super::utils::read_capped_bytes(path)
+        .with_context(|| format!("read Qwen config {}", path.display()))?
+    else {
+        return Ok(None);
+    };
+    let Ok(config) =
+        serde_json::from_slice::<Value>(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+    else {
+        return Ok(None);
+    };
+    Ok(["workspace", "projectPath", "cwd", "path"]
+        .iter()
+        .find_map(|key| {
+            config[*key]
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(PathBuf::from)
+        }))
 }
 
 #[cfg(test)]
@@ -1239,6 +1218,7 @@ mod tests {
                 },
                 Path::new("/fixture/chats/session.jsonl"),
                 false,
+                None,
             );
             let error = result.unwrap_err();
             let io_error = error.downcast_ref::<io::Error>().unwrap();
