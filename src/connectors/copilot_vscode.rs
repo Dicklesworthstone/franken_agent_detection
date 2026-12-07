@@ -878,6 +878,36 @@ fn response_error(request: &Value) -> Option<&Value> {
         .or_else(|| request.pointer("/result/errorDetails"))
 }
 
+fn undo_stop(request: &Value) -> Option<&str> {
+    request
+        .pointer("/shouldBeRemovedOnSend/afterUndoStop")
+        .and_then(Value::as_str)
+        .filter(|stop| !stop.is_empty())
+}
+
+/// VS Code exports `entireResponse`. Its `ResponseView` displays the parts
+/// before the selected undo stop, omitting an opening code fence immediately
+/// before the stop when a `codeblockUri` immediately follows it.
+fn retained_response_parts<'a>(parts: &'a [Value], stop: Option<&str>) -> &'a [Value] {
+    let Some(stop) = stop else { return parts };
+    let Some(mut end) = parts
+        .iter()
+        .position(|part| part["kind"] == "undoStop" && part["id"].as_str() == Some(stop))
+    else {
+        return parts;
+    };
+    if end > 0 && parts.get(end + 1).is_some_and(|part| part["kind"] == "codeblockUri") {
+        let preceding = &parts[end - 1];
+        // toExport unwraps markdownContent to a bare IMarkdownString.
+        if preceding["kind"] == "markdownContent"
+            || (preceding.get("kind").is_none() && preceding["value"].is_string())
+        {
+            end -= 1;
+        }
+    }
+    &parts[..end]
+}
+
 fn visible_error_message<'a>(request: &Value, error: &'a Value) -> Option<&'a str> {
     // Pending and NeedsInput states restore as Cancelled. In older stores
     // the isCanceled flag applies when the serialized model state is absent.
@@ -888,12 +918,7 @@ fn visible_error_message<'a>(request: &Value, error: &'a Value) -> Option<&'a st
             || request["isCanceled"] == true,
             |state| matches!(state, 0 | 2 | 4),
         );
-    if canceled
-        || request
-            .pointer("/shouldBeRemovedOnSend/afterUndoStop")
-            .and_then(Value::as_str)
-            .is_some_and(|stop| !stop.is_empty())
-    {
+    if canceled || undo_stop(request).is_some() {
         return None;
     }
     error["message"]
@@ -909,12 +934,11 @@ fn response_messages(request: &Value, timestamp: Option<i64>) -> Vec<NormalizedM
     let hidden = error.is_some_and(|details| {
         details["responseIsFiltered"] == true || details["responseIsRedacted"] == true
     });
-    for part in request["response"]
+    let parts = request["response"]
         .as_array()
-        .filter(|_| !hidden)
-        .into_iter()
-        .flatten()
-    {
+        .map_or(&[][..], Vec::as_slice);
+    let retained = retained_response_parts(parts, undo_stop(request));
+    for part in if hidden { &[] } else { retained } {
         let text = match part.get("kind").and_then(Value::as_str) {
             None | Some("markdownContent") => part["value"].as_str(),
             Some("markdownVuln") => part.pointer("/content/value").and_then(Value::as_str),
@@ -956,7 +980,13 @@ fn response_messages(request: &Value, timestamp: Option<i64>) -> Vec<NormalizedM
             assistant.content.push_str(text);
         }
     }
-    let usage = compact_response_usage(request);
+    // Native counters also cover the discarded suffix. A partial response
+    // cannot report those counters as its own exact usage.
+    let usage = if retained.len() == parts.len() {
+        compact_response_usage(request)
+    } else {
+        None
+    };
     let has_usage = usage
         .as_ref()
         .is_some_and(|fields| fields.contains_key("token_usage"));
@@ -1147,6 +1177,7 @@ pub fn session_to_conversation(
         // ISerializableChatRequestData. Keep the legacy isHidden behavior.
         if request.get("hiddenFromTranscript") == Some(&Value::Bool(true))
             || request.get("isHidden") == Some(&Value::Bool(true))
+            || (request["shouldBeRemovedOnSend"].is_object() && undo_stop(request).is_none())
         {
             continue;
         }

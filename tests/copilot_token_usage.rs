@@ -747,3 +747,61 @@ fn incomplete_replies_and_legacy_error_only_turns_retain_the_visible_explanation
     assert_eq!(conversation.messages[2].extra["request_id"], "partial");
     assert_eq!(conversation.messages[3].extra["request_id"], "legacy");
 }
+
+#[test]
+fn restored_checkpoint_removes_later_calls_and_whole_undone_turns() {
+    let mut partial = request(Some("partially-undone"));
+    partial["response"] = json!([
+        {"value":"Kept introduction."},
+        {"kind":"toolInvocationSerialized","toolId":"kept","toolCallId":"kept-call",
+         "toolSpecificData":{"kind":"simpleToolInvocation","output":"Kept result."}},
+        {"value":"```rust\n"},
+        {"kind":"undoStop","id":"checkpoint"},
+        {"kind":"codeblockUri","uri":{"path":"/unpublished"}},
+        {"value":"discarded edit"},
+        {"kind":"toolInvocationSerialized","toolId":"discarded","toolCallId":"discarded-call"}
+    ]);
+    partial["completionTokens"] = json!(987);
+    partial["result"] = json!({"errorDetails":{"message":"discarded failure"}});
+    let mut whole = request(Some("whole-undo"));
+    whole["message"]["text"] = json!("discarded prompt");
+    whole["completionTokens"] = json!(654);
+    let entries = [
+        json!({"kind":0,"v":session(vec![partial,whole])}),
+        json!({"kind":1,"k":["requests",0,"shouldBeRemovedOnSend"],"v":{"requestId":"partially-undone","afterUndoStop":"checkpoint"}}),
+        json!({"kind":1,"k":["requests",1,"shouldBeRemovedOnSend"],"v":{"requestId":"whole-undo"}}),
+    ];
+    let log = entries
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let conversation = scan_bytes(log.as_bytes(), "jsonl");
+    let contents: Vec<_> = conversation
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(contents, ["Inspect the project", "Kept introduction.", "Kept result."]);
+    assert_eq!(
+        conversation.messages[1].invocations[0].call_id.as_deref(),
+        Some("kept-call")
+    );
+    assert_eq!(api_output(&conversation), 0);
+    let indexed = serde_json::to_string(&conversation).unwrap();
+    for removed in ["discarded", "whole-undo", "```rust", "/unpublished"] {
+        assert!(!indexed.contains(removed));
+    }
+}
+
+#[test]
+fn unknown_undo_stop_retains_the_response_as_vscode_does() {
+    let mut row = request(Some("missing-stop"));
+    row["shouldBeRemovedOnSend"] =
+        json!({"requestId":"missing-stop","afterUndoStop":"not-present"});
+    row["completionTokens"] = json!(20);
+    let conversation = scan(vec![row]);
+    assert_eq!(conversation.messages.len(), 2);
+    assert_eq!(conversation.messages[1].content, "Answer text.");
+    assert_eq!(api_output(&conversation), 20);
+}
