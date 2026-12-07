@@ -330,3 +330,52 @@ fn incremental_scan_filters_the_same_sources_as_discovery() {
     let history = "selected/.aider.chat.history.md";
     Fixture::new().run(history, None, &[], &[], Some(i64::MAX));
 }
+
+#[test]
+fn native_announcements_attribute_only_subsequent_replies_in_the_same_run() {
+    let temp = TempDir::new().unwrap();
+    let file = temp.path().join(HISTORY);
+    // Aider's get_announcements() prints "Model:" for a single model and
+    // "Main model:" when a distinct weak model is also in use.
+    std::fs::write(
+        &file,
+        concat!(
+            "# aider chat started at 2026-01-01 10:00:00\n",
+            "> Aider v0.86.1  \n> Model: gpt-4o with diff edit format  \n",
+            "\n#### First line  \n####   \n#### Last line  \n",
+            "\n#### Second prompt  \n\nFirst response.\n",
+            "Main model: example in the answer\n",
+            "````markdown\n```\n> Model: example in a fence\n",
+            "#### /run example\n~~~\n````\n",
+            "> Main model: claude-sonnet-4-5 with diff edit format  \n",
+            "> Weak model: gpt-4o-mini  \n",
+            "\n#### Summarize this snippet  \n#### ~~~sh  \n",
+            "#### /run echo example  \n#### ~~~  \n\nSecond response.\n",
+            "# aider chat started at 2026-01-02 10:00:00\n",
+            "\n#### New run  \n\nThird response.\n",
+        ),
+    )
+    .unwrap();
+    let ctx = ScanContext::with_roots(PathBuf::new(), vec![ScanRoot::local(file)], None);
+    let conversation = AiderConnector::new().scan(&ctx).unwrap().pop().unwrap();
+    let prompts: Vec<_> = conversation
+        .messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .collect();
+    assert_eq!(prompts.len(), 4);
+    assert_eq!(prompts[0].content, "First line\n\nLast line");
+    assert_eq!(prompts[1].content, "Second prompt");
+    assert!(prompts[2].invocations.is_empty());
+    let replies: Vec<_> = conversation
+        .messages
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .collect();
+    assert_eq!(replies.len(), 3);
+    assert!(replies[0].content.contains("#### /run example"));
+    assert_eq!(replies[0].extra["model"], "gpt-4o");
+    assert_eq!(replies[1].extra["model"], "claude-sonnet-4-5");
+    assert!(replies[2].extra.get("model").is_none());
+    assert!(conversation.metadata.get("model").is_none());
+}

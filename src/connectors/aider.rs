@@ -89,9 +89,10 @@ impl AiderConnector {
     }
 
     fn extract_model_from_line(line: &str) -> Option<String> {
-        let trimmed = line.trim_start().trim_start_matches('>').trim_start();
+        let trimmed = line.trim_start();
         let rest = trimmed
             .strip_prefix("Main model:")
+            .or_else(|| trimmed.strip_prefix("Model:"))
             .or_else(|| trimmed.strip_prefix("Models:"))?;
         let model = rest
             .trim_start()
@@ -103,15 +104,11 @@ impl AiderConnector {
 
     fn extract_invocations(role: &str, content: &str) -> Vec<NormalizedInvocation> {
         let mut invocations = Vec::new();
-        let mut in_code_block = false;
+        let mut fence = None;
 
         for line in content.lines() {
             let trimmed_start = line.trim_start();
-            if trimmed_start.starts_with("```") {
-                in_code_block = !in_code_block;
-                continue;
-            }
-            if in_code_block {
+            if fenced_line(line, &mut fence) {
                 continue;
             }
             let trimmed = trimmed_start.trim_end();
@@ -501,32 +498,49 @@ impl HistoryBlock {
     }
 }
 
-/// Splits an Aider chat history into messages by its line markers.
-///
-/// Markers inside fenced code blocks stay content: a reply may quote `> ` or
-/// `#### `. Model headings update the active model on every line, including
-/// inside a fence, and each flushed message keeps invocation and model
-/// metadata from [`AiderConnector::build_message`].
+/// Track matching Markdown fences so examples cannot become prompts, tool
+/// calls, or model announcements. Delimiters include their own lines.
+fn fenced_line(line: &str, fence: &mut Option<(u8, usize)>) -> bool {
+    let trimmed = line.trim_start();
+    let bytes = trimmed.as_bytes();
+    let Some(&marker @ (b'`' | b'~')) = bytes.first() else {
+        return fence.is_some();
+    };
+    let length = bytes.iter().take_while(|&&byte| byte == marker).count();
+    if let Some((open, minimum)) = *fence {
+        if marker == open && length >= minimum && trimmed[length..].trim().is_empty() {
+            *fence = None;
+        }
+        return true;
+    }
+    if length >= 3 && !(marker == b'`' && trimmed[length..].contains('`')) {
+        *fence = Some((marker, length));
+        return true;
+    }
+    false
+}
+
+/// Split the writer's prompt, status and reply records. A model announcement
+/// applies to subsequent replies until the next announcement or run header.
 fn parse_history_messages(content: &str) -> (Vec<NormalizedMessage>, Option<String>) {
     let mut messages = Vec::new();
     let mut block = HistoryBlock::Preamble;
     let mut text = String::new();
-    let mut in_fence = false;
+    let mut fence = None;
+    let mut blank_separator = false;
     let mut active_model: Option<String> = None;
 
     for line in content.lines() {
-        if let Some(model) = AiderConnector::extract_model_from_line(line) {
-            active_model = Some(model);
-        }
-        let fence = line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~");
         let session_start = line.starts_with("# aider chat started at");
         if session_start {
             // Each run writes this header; an unclosed fence cannot span it.
-            in_fence = false;
+            fence = None;
         }
+        let was_fenced = fence.is_some();
+        let fenced = fenced_line(line, &mut fence);
         let (next, body) = if session_start {
             (Some(HistoryBlock::Preamble), line)
-        } else if in_fence {
+        } else if was_fenced {
             (None, line)
         } else if let Some(prompt) = line
             .strip_prefix("#### ")
@@ -542,12 +556,11 @@ fn parse_history_messages(content: &str) -> (Vec<NormalizedMessage>, Option<Stri
         } else {
             (None, line)
         };
-        if fence {
-            in_fence = !in_fence;
-        }
         if let Some(next) = next {
             // The launch banner's status lines belong to the session header.
-            let continues = (next == block && next != HistoryBlock::Preamble)
+            let continues = (next == block
+                && next != HistoryBlock::Preamble
+                && !(next == HistoryBlock::User && blank_separator))
                 || (block == HistoryBlock::Preamble && next == HistoryBlock::Status);
             if !continues {
                 if !text.trim().is_empty() {
@@ -563,6 +576,17 @@ fn parse_history_messages(content: &str) -> (Vec<NormalizedMessage>, Option<Stri
                 text.clear();
                 block = next;
             }
+        }
+        // The writer prefixes every line of one multiline prompt, including
+        // blank lines. An unprefixed blank separates distinct user inputs.
+        blank_separator = line.trim().is_empty();
+        if session_start {
+            active_model = None;
+        } else if !fenced
+            && matches!(block, HistoryBlock::Preamble | HistoryBlock::Status)
+            && let Some(model) = AiderConnector::extract_model_from_line(body)
+        {
+            active_model = Some(model);
         }
         text.push_str(body);
         text.push('\n');
