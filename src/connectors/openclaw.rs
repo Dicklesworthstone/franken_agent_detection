@@ -304,7 +304,9 @@ impl OpenClawConnector {
             );
         }
 
-        roots.extend(Self::find_agent_session_dirs_at(&Self::agents_from_scan_path(path)));
+        roots.extend(Self::find_agent_session_dirs_at(
+            &Self::agents_from_scan_path(path),
+        ));
 
         roots.sort();
         roots.dedup();
@@ -558,7 +560,9 @@ impl OpenClawConnector {
             }
         }
 
-        roots.extend(Self::find_agent_db_paths_at(&Self::agents_from_scan_path(path)));
+        roots.extend(Self::find_agent_db_paths_at(&Self::agents_from_scan_path(
+            path,
+        )));
 
         roots.sort();
         roots.dedup();

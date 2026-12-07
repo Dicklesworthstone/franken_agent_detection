@@ -830,9 +830,7 @@ fn scan_codex_with_hooks(
 
                                 match payload_type {
                                     Some(
-                                        "web_search_call"
-                                        | "local_shell_call"
-                                        | "tool_search_call"
+                                        "web_search_call" | "local_shell_call" | "tool_search_call"
                                         | "tool_search_output",
                                     ) => {
                                         if let Some(message) = response_items::parse(
@@ -993,16 +991,13 @@ fn scan_codex_with_hooks(
                                         // unknown parts are not identified by
                                         // their rendered text, and user-shell
                                         // commands are distinct user activity.
-                                        let pairable_prompt = payload
-                                            .get("item")
-                                            .is_some_and(|item| {
+                                        let pairable_prompt =
+                                            payload.get("item").is_some_and(|item| {
                                                 item.get("type").and_then(Value::as_str)
                                                     == Some("UserMessage")
-                                                    && item
-                                                        .get("content")
-                                                        .is_some_and(
-                                                            user_prompts::text_only_content,
-                                                        )
+                                                    && item.get("content").is_some_and(
+                                                        user_prompts::text_only_content,
+                                                    )
                                             });
                                         for message in completed_items::parse(
                                             &val,

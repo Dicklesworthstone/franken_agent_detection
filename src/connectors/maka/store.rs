@@ -289,9 +289,12 @@ pub(super) fn read(
         ctx.tick();
         let payload: Value = serde_json::from_str(&session.payload)?;
         if skip_children
-            && ["parentSessionId", "subagentParentSessionId"]
+            && (["parentSessionId", "subagentParentSessionId"]
                 .iter()
                 .any(|key| payload[*key].is_string())
+                || payload
+                    .pointer("/subagentParent/parentSessionId")
+                    .is_some_and(Value::is_string))
         {
             continue;
         }

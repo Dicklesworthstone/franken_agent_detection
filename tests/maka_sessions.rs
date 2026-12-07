@@ -162,3 +162,43 @@ fn a_final_tool_call_does_not_take_usage_from_the_authored_reply() {
     assert_eq!(messages[1].extra["usage"]["input"], 20);
     assert!(messages[2].extra.get("usage").is_none());
 }
+
+#[test]
+fn nested_subagent_lineage_is_filtered_without_denormalized_columns() {
+    const KEY: &str = "FAD_MAKA_LINEAGE_ROOT";
+    if let Some(path) = std::env::var_os(KEY) {
+        let conversations = MakaConnector::new()
+            .scan(&context(Path::new(&path)))
+            .unwrap();
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].external_id.as_deref(), Some("s"));
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("runtime.sqlite");
+    fixture(&db);
+    let writer = Connection::open(db.to_str().unwrap()).unwrap();
+    writer.execute_batch(
+        r#"INSERT INTO session_metadata VALUES
+        ('child','Child','{"subagentParent":{"parentSessionId":"s"}}','model','native',100,110,0,NULL,NULL,NULL);
+        INSERT INTO session_messages VALUES
+        ('child',0,'child-u','user',100,'{"type":"user","id":"child-u","text":"child prompt"}');"#,
+    ).unwrap();
+    drop(writer);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "nested_subagent_lineage_is_filtered_without_denormalized_columns",
+        ])
+        .env(KEY, &db)
+        .env("CASS_SKIP_SUBAGENTS", "1")
+        .env_remove("CASS_EXCLUDE_PATHS")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

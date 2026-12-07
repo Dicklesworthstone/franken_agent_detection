@@ -127,6 +127,8 @@ impl RolloutRoot {
         };
         let id = rollout_session_path(&logical);
         // Keep a usable filename identity for non-UTF-8 ancestor paths.
-        id.to_str().or_else(|| id.file_name()?.to_str()).map(str::to_owned)
+        id.to_str()
+            .or_else(|| id.file_name()?.to_str())
+            .map(str::to_owned)
     }
 }
