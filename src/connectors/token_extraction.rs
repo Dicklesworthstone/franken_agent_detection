@@ -1500,6 +1500,7 @@ pub fn extract_tokens_for_agent(
         "claude_code" | "claude" => extract_claude_code_tokens(extra),
         "codex" => extract_codex_tokens(extra),
         "dsh" => extract_dsh_tokens(extra),
+        "maka" => extract_maka_tokens(extra),
         "alma" => extract_alma_tokens(extra, role),
         "zcode" => extract_zcode_tokens(extra, role),
         "gemini" => extract_gemini_tokens(extra, role),
@@ -1985,6 +1986,46 @@ fn extract_alma_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
         usage.data_source = TokenDataSource::Api;
     }
     usage
+}
+
+fn extract_maka_tokens(extra: &Value) -> ExtractedTokenUsage {
+    let read = |key: &str| extra.get("usage")?.get(key)?.as_i64().filter(|n| *n >= 0);
+    let input = read("input");
+    let cache_read = read("cacheHitInput").or_else(|| read("cacheRead"));
+    let cache_write = read("cacheWriteInput").or_else(|| read("cacheCreation"));
+    let cached = cache_read
+        .unwrap_or(0)
+        .checked_add(cache_write.unwrap_or(0));
+    // Maka includes cached tokens in input. Only split out credible subsets
+    // so total_tokens() can sum the disjoint components.
+    let split = cached.filter(|n| input.is_none_or(|total| *n <= total));
+    let model_name = extra
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let calls = extra
+        .pointer("/cass/tool_call_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    ExtractedTokenUsage {
+        provider: model_name
+            .as_deref()
+            .map(|name| normalize_model(name).provider),
+        model_name,
+        input_tokens: input.map(|n| n - split.unwrap_or(0)),
+        cache_read_tokens: cache_read.filter(|_| split.is_some()),
+        cache_creation_tokens: cache_write.filter(|_| split.is_some()),
+        output_tokens: read("output"),
+        thinking_tokens: read("reasoning"),
+        data_source: if input.is_some() || read("output").is_some() {
+            TokenDataSource::Api
+        } else {
+            TokenDataSource::Estimated
+        },
+        has_tool_calls: calls > 0,
+        tool_call_count: u32::try_from(calls).unwrap_or(u32::MAX),
+        ..Default::default()
+    }
 }
 
 fn extract_dsh_tokens(extra: &Value) -> ExtractedTokenUsage {

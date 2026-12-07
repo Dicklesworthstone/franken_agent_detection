@@ -1,0 +1,212 @@
+//! Read the session projections in Apache Maka desktop workspace databases.
+//! Hosts must exclude the database and its sidecars from raw mirroring because
+//! the same container holds operational state and capability grants.
+
+mod records;
+mod store;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use frankensqlite::compat::OpenFlags;
+
+use super::source_read::SourceFailures;
+use super::sqlite_source::{SqliteSource, sidecar_path};
+use super::sqlite_sync::{Connection, open_with_flags};
+use super::utils::{excluded_scan_paths_from_env, path_is_excluded};
+use super::{
+    Connector, DiscoveredSourceFile, ScanContext, ScanRoot, franken_detection_for_connector,
+};
+use crate::{DetectionResult, NormalizedConversation};
+
+const SLUG: &str = "maka";
+const DATABASE: &str = "runtime.sqlite";
+
+#[derive(Default)]
+pub struct MakaConnector;
+
+impl MakaConnector {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+fn database_event(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|s| s.to_str()),
+        Some(
+            "runtime.sqlite"
+                | "runtime.sqlite-wal"
+                | "runtime.sqlite-shm"
+                | "runtime.sqlite-journal"
+        )
+    )
+}
+
+fn workspace_list(path: &Path) -> bool {
+    path.ends_with("Maka/workspaces") || path.ends_with("maka/workspaces")
+}
+
+fn selected_paths(root: &Path, excluded: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    if database_event(root) {
+        return Ok(vec![root.with_file_name(DATABASE)]);
+    }
+    let list = if workspace_list(root) {
+        root.to_owned()
+    } else if root.ends_with("Maka") || root.ends_with("maka") {
+        root.join("workspaces")
+    } else {
+        return Ok(vec![root.join(DATABASE)]);
+    };
+    if path_is_excluded(&list, excluded) {
+        return Ok(Vec::new());
+    }
+    let entries = match std::fs::read_dir(&list) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(e).with_context(|| format!("list Maka workspaces in {}", list.display()));
+        }
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            paths.push(entry.path().join(DATABASE));
+        }
+    }
+    Ok(paths)
+}
+
+fn sources(roots: &[ScanRoot], ctx: Option<&ScanContext>) -> Result<Vec<SqliteSource>> {
+    let excluded = excluded_scan_paths_from_env()?;
+    let mut sources = BTreeMap::new();
+    // Visit narrow selections first so an exact watcher event retains its own
+    // provenance and mappings when a broader selection names the same file.
+    let mut ordered: Vec<_> = roots.iter().collect();
+    ordered.sort_by_key(|root| std::cmp::Reverse(root.path.components().count()));
+    for root in ordered {
+        if root.origin.is_remote() || path_is_excluded(&root.path, &excluded) {
+            continue;
+        }
+        for path in selected_paths(&root.path, &excluded)? {
+            let Some(source) = SqliteSource::new(SLUG, root.clone(), path.clone(), &excluded)
+            else {
+                continue;
+            };
+            let key = std::fs::canonicalize(&path)?;
+            if [&path, &key]
+                .into_iter()
+                .any(|p| path_is_excluded(&sidecar_path(p, "-journal"), &excluded))
+                || ctx.is_some_and(|ctx| !source.modified_since(ctx))
+            {
+                continue;
+            }
+            sources.entry(key).or_insert(source);
+        }
+    }
+    Ok(sources.into_values().collect())
+}
+
+fn open(path: &Path) -> Result<Connection> {
+    open_with_flags(
+        path.to_str().context("Maka database path is not UTF-8")?,
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .with_context(|| format!("open Maka workspace {}", path.display()))
+}
+
+pub(crate) fn detect_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let roots: Vec<_> = roots.iter().cloned().map(ScanRoot::local).collect();
+    sources(&roots, None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|source| {
+            let path = source.database.source_path;
+            open(&path)
+                .and_then(|db| store::schema(&db))
+                .ok()
+                .flatten()
+                .map(|_| path)
+        })
+        .collect()
+}
+
+fn scan_sources(ctx: &ScanContext) -> Result<Vec<SqliteSource>> {
+    if !ctx.use_default_detection() {
+        return sources(&ctx.scan_roots, Some(ctx));
+    }
+    let path = &ctx.data_dir;
+    let roots = if database_event(path)
+        || workspace_list(path)
+        || path.parent().is_some_and(workspace_list)
+        || path.ends_with("Maka")
+        || path.ends_with("maka")
+        || path.join(DATABASE).is_file()
+    {
+        vec![path.clone()]
+    } else {
+        crate::default_probe_roots(SLUG)
+    };
+    let roots: Vec<_> = roots.into_iter().map(ScanRoot::local).collect();
+    sources(&roots, Some(ctx))
+}
+
+impl Connector for MakaConnector {
+    fn detect(&self) -> DetectionResult {
+        franken_detection_for_connector(SLUG).unwrap_or_else(DetectionResult::not_found)
+    }
+
+    fn supports_streaming_scan(&self) -> bool {
+        true
+    }
+
+    fn scan(&self, ctx: &ScanContext) -> Result<Vec<NormalizedConversation>> {
+        let mut sessions = Vec::new();
+        self.scan_with_callback(ctx, &mut |session| {
+            sessions.push(session);
+            Ok(())
+        })?;
+        Ok(sessions)
+    }
+
+    fn scan_with_callback(
+        &self,
+        ctx: &ScanContext,
+        emit: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
+        let mut failures = SourceFailures::default();
+        for source in scan_sources(ctx)? {
+            ctx.tick();
+            let mut callback_failed = false;
+            let result = open(&source.database.source_path).and_then(|db| {
+                db.read_transaction(|db| {
+                    store::read(db, &source, ctx, &mut |conversation| {
+                        let result = emit(conversation);
+                        callback_failed = result.is_err();
+                        result
+                    })
+                })
+            });
+            if let Err(error) = result {
+                if callback_failed {
+                    return Err(error);
+                }
+                failures.record(&source.database.source_path, error);
+            }
+        }
+        failures.finish(SLUG)
+    }
+
+    fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
+        let mut files = Vec::new();
+        for source in scan_sources(ctx)? {
+            if store::schema(&open(&source.database.source_path)?)?.is_some() {
+                files.extend(source.files().cloned());
+            }
+        }
+        Ok(files)
+    }
+}

@@ -37,6 +37,8 @@ pub mod hermes;
 pub mod jsonl;
 pub mod kimi;
 pub mod kiro;
+#[cfg(feature = "maka")]
+pub mod maka;
 pub mod muse;
 pub mod omp;
 pub mod openclaw;
@@ -59,6 +61,7 @@ mod sqlite_source;
     feature = "antigravity-sqlite",
     feature = "cursor",
     feature = "opencode",
+    feature = "maka",
     feature = "t3code",
     feature = "zcode",
     feature = "goose",
@@ -349,6 +352,8 @@ pub fn get_connector_factories() -> Vec<(&'static str, fn() -> Box<dyn Connector
     v.push(("codebuff", || Box::new(codebuff::CodebuffConnector::new())));
     #[cfg(feature = "opencode")]
     v.push(("opencode", || Box::new(opencode::OpenCodeConnector::new())));
+    #[cfg(feature = "maka")]
+    v.push(("maka", || Box::new(maka::MakaConnector::new())));
     #[cfg(feature = "t3code")]
     v.push(("t3code", || Box::new(t3code::T3CodeConnector::new())));
     #[cfg(feature = "zcode")]

@@ -1,0 +1,164 @@
+#![cfg(feature = "maka")]
+
+use std::fs;
+use std::path::Path;
+
+use franken_agent_detection::connectors::sqlite_sync::Connection;
+use franken_agent_detection::{
+    AgentDetectOptions, AgentDetectRootOverride, Connector, MakaConnector, ScanContext, ScanRoot,
+    detect_installed_agents, extract_tokens_for_agent,
+};
+
+fn context(root: &Path) -> ScanContext {
+    ScanContext::with_roots(root.into(), vec![ScanRoot::local(root.into())], None)
+}
+
+fn fixture(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    Connection::open(path.to_str().unwrap())
+        .unwrap()
+        .execute_batch(include_str!("../fixtures/maka/workspace.sql"))
+        .unwrap();
+}
+
+#[test]
+fn projects_only_the_ordered_session_transcript_and_attributes_usage_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspaces = temp.path().join("Maka/workspaces");
+    let db = workspaces.join("red/runtime.sqlite");
+    fixture(&db);
+    let other = workspaces.join("unrelated/runtime.sqlite");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    Connection::open(other.to_str().unwrap())
+        .unwrap()
+        .execute("CREATE TABLE unrelated(x)")
+        .unwrap();
+
+    let connector = MakaConnector::new();
+    let detected = detect_installed_agents(&AgentDetectOptions {
+        only_connectors: Some(vec!["maka".into()]),
+        include_undetected: true,
+        root_overrides: vec![AgentDetectRootOverride {
+            slug: "maka".into(),
+            root: workspaces.clone(),
+        }],
+    })
+    .unwrap();
+    assert_eq!(
+        detected.installed_agents[0].root_paths,
+        [db.to_string_lossy().as_ref()]
+    );
+    let old_files = fs::read_dir(db.parent().unwrap()).unwrap().count();
+    let ctx = context(&workspaces);
+    assert_eq!(
+        connector.discover_source_files(&ctx).unwrap()[0].source_path,
+        db
+    );
+    let convs = connector.scan(&ctx).unwrap();
+    assert_eq!(convs.len(), 1);
+    let c = &convs[0];
+    assert_eq!(c.external_id.as_deref(), Some("s"));
+    assert_eq!(c.workspace.as_deref(), Some(Path::new("/work/project")));
+    assert_eq!(c.metadata["is_archived"], true);
+    assert_eq!(c.metadata["external_source_session_id"], "adapter-1");
+    assert_eq!(c.messages.len(), 5);
+    assert_eq!(c.messages[0].content, "Question");
+    assert_eq!(c.messages[1].content, "Reasoning\n\nAnswer");
+    assert_eq!(
+        c.messages[2].invocations[0].call_id.as_deref(),
+        Some("call")
+    );
+    assert_eq!(c.messages[3].extra["tool_call_id"], "call");
+    assert_eq!(c.messages[3].content, "Tool output");
+    let usage: Vec<_> = c
+        .messages
+        .iter()
+        .map(|msg| extract_tokens_for_agent("maka", &msg.extra, &msg.content, &msg.role))
+        .collect();
+    assert_eq!(
+        usage
+            .iter()
+            .filter(|u| u.data_source
+                == franken_agent_detection::connectors::token_extraction::TokenDataSource::Api)
+            .count(),
+        1
+    );
+    assert_eq!(usage[4].input_tokens, Some(16));
+    assert_eq!(usage[4].total_tokens(), Some(30));
+    assert_eq!(usage[4].thinking_tokens, Some(3));
+    assert_eq!(usage[2].tool_call_count, 1);
+    assert!(!serde_json::to_string(c).unwrap().contains("secret"));
+    assert_eq!(
+        fs::read_dir(db.parent().unwrap()).unwrap().count(),
+        old_files
+    );
+    let missing = db.with_file_name("runtime.sqlite-wal");
+    assert_eq!(connector.scan(&context(&missing)).unwrap().len(), 1);
+}
+
+#[test]
+fn chunked_user_record_requires_all_verified_chunks() {
+    use franken_agent_detection::connectors::sqlite_sync::ConnectionExt;
+    use frankensqlite::params;
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("runtime.sqlite");
+    fixture(&db);
+    let writer = Connection::open(db.to_str().unwrap()).unwrap();
+    writer.execute_batch("CREATE TABLE session_message_payloads(session_id TEXT,sequence INTEGER,record_bytes INTEGER,sha256 TEXT); CREATE TABLE session_message_chunks(session_id TEXT,sequence INTEGER,chunk_index INTEGER,data BLOB,sha256 TEXT);").unwrap();
+    let text = "chunked message".repeat(6000);
+    let body =
+        serde_json::to_vec(&serde_json::json!({"id":"u","type":"user","text":text})).unwrap();
+    writer.execute(r#"UPDATE session_messages SET record_json='{"$maka":"session-message-chunks-v1"}' WHERE session_id='s' AND sequence=0"#).unwrap();
+    writer
+        .execute_compat(
+            "INSERT INTO session_message_payloads VALUES ('s',0,?1,?2)",
+            params![
+                i64::try_from(body.len()).unwrap(),
+                format!("{:x}", Sha256::digest(&body))
+            ],
+        )
+        .unwrap();
+    for (i, chunk) in body.chunks(64 * 1024).enumerate() {
+        writer
+            .execute_compat(
+                "INSERT INTO session_message_chunks VALUES ('s',0,?1,?2,?3)",
+                params![
+                    i64::try_from(i).unwrap(),
+                    chunk.to_vec(),
+                    format!("{:x}", Sha256::digest(chunk))
+                ],
+            )
+            .unwrap();
+    }
+    drop(writer);
+    let ctx = context(&db);
+    assert_eq!(
+        MakaConnector::new().scan(&ctx).unwrap()[0].messages[0].content,
+        text
+    );
+    let writer = Connection::open(db.to_str().unwrap()).unwrap();
+    writer
+        .execute("UPDATE session_message_chunks SET sha256='bad' WHERE chunk_index=1")
+        .unwrap();
+    drop(writer);
+    assert!(
+        format!("{:#}", MakaConnector::new().scan(&ctx).unwrap_err()).contains("checksum mismatch")
+    );
+}
+
+#[test]
+fn a_final_tool_call_does_not_take_usage_from_the_authored_reply() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("runtime.sqlite");
+    fixture(&db);
+    Connection::open(db.to_str().unwrap())
+        .unwrap()
+        .execute("DELETE FROM session_messages WHERE message_id='end'")
+        .unwrap();
+    let conversations = MakaConnector::new().scan(&context(&db)).unwrap();
+    let messages = &conversations[0].messages;
+    assert_eq!(messages[1].extra["model"], "turn-model");
+    assert_eq!(messages[1].extra["usage"]["input"], 20);
+    assert!(messages[2].extra.get("usage").is_none());
+}

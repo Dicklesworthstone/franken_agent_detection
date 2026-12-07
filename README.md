@@ -922,6 +922,7 @@ scan reports the source failure.
 | `cursor` | Cursor Composer/legacy SQLite history; native Agent JSONL is available with `connectors` |
 | `opencode`, `goose`, `hermes`, `crush`, `devin`, `shelley` | SQLite-backed stores for those agents |
 | `zcode` | Schema-aware ZCode CLI / Desktop SQLite transcripts |
+| `maka` | Apache Maka desktop workspace SQLite transcripts |
 | `alma` | Local Alma desktop chat threads from a schema-checked SQLite database |
 | `t3code` | T3 Code SQLite thread history across provider handoffs and V1/V2 migrations |
 | `openclaw-sqlite` | OpenClaw 2 per-agent SQLite transcripts (zstd events included) |
@@ -1071,9 +1072,20 @@ selected owner's metadata scope and exclusion policy.
 | `prime_agent` | Prime Agent | session JSONL |
 | `shelley` | Shelley | `shelley.db` |
 | `windsurf` | Windsurf | detection only |
+| `maka` | Apache Maka | Reads the desktop workspace `runtime.sqlite` session projection with the `maka` feature |
 | `alma` | Alma desktop 0.4.977 | Local `chat_threads.db` with the `alma` feature |
 | `t3code` | T3 Code | Workspace threads from V1 and V2 SQLite projections with the `t3code` feature |
 | `zcode` | ZCode CLI / Desktop | `~/.zcode/cli/db/db.sqlite` and explicit database overrides |
+
+Maka discovers `Maka/workspaces/<workspace>/runtime.sqlite` and its lowercase
+profile spelling under the platform configuration directory. The reader supports
+the desktop session schema reported in [CASS #570](https://github.com/Dicklesworthstone/coding_agent_session_search/issues/570).
+It emits prompts, assistant reasoning and replies, tool calls and linked results
+in journal order, and associates recorded usage with the owning turn. It checks
+chunked records against their SHA-256 digests. Detection requires the session
+and migration tables. Deleted sessions are omitted and `CASS_SKIP_SUBAGENTS`
+filters child sessions. The database also contains capability grants and other
+operational data. Hosts must exclude the database and sidecars from raw mirroring.
 
 Alma opens `~/Library/Application Support/alma/chat_threads.db` on macOS.
 On other platforms, select a local database explicitly. The reader checks

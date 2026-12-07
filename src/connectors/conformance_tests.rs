@@ -759,6 +759,7 @@ mod conformance {
                     "bonsai",
                     "t3code",
                     "alma",
+                    "maka",
                     "antigravity",
                     "cline",
                     "codebuff",
@@ -975,6 +976,15 @@ mod conformance {
                     crate::connectors::sqlite_sync::Connection::open(path.to_str().unwrap())
                         .unwrap()
                         .execute_batch(include_str!("../../fixtures/alma/session.sql"))
+                        .unwrap();
+                    path
+                }
+                #[cfg(feature = "maka")]
+                "maka" => {
+                    let path = base.join("runtime.sqlite");
+                    crate::connectors::sqlite_sync::Connection::open(path.to_str().unwrap())
+                        .unwrap()
+                        .execute_batch(include_str!("../../fixtures/maka/workspace.sql"))
                         .unwrap();
                     path
                 }
@@ -1382,6 +1392,7 @@ mod conformance {
                     "bonsai",
                     "t3code",
                     "alma",
+                    "maka",
                     "antigravity",
                     "cline",
                     "codebuff",

@@ -68,6 +68,8 @@ pub use connectors::goose::GooseConnector;
 pub use connectors::grok_bot::GrokBotConnector;
 #[cfg(feature = "hermes")]
 pub use connectors::hermes::HermesConnector;
+#[cfg(feature = "maka")]
+pub use connectors::maka::MakaConnector;
 #[cfg(feature = "opencode")]
 pub use connectors::opencode::OpenCodeConnector;
 #[cfg(feature = "connectors")]
@@ -184,6 +186,7 @@ const KNOWN_CONNECTORS: &[&str] = &[
     "hermes",
     "kimi",
     "kiro",
+    "maka",
     "muse",
     "omp",
     "opencode",
@@ -254,6 +257,7 @@ pub fn canonical_connector_slug(slug: &str) -> Option<&'static str> {
         "pi_durable" | "pi-durable" | "pidurable" => Some("pi_durable"),
         "prime_agent" | "prime-agent" | "primeagent" => Some("prime_agent"),
         "qwen" | "qwen-code" | "qwen-cli" => Some("qwen"),
+        "maka" => Some("maka"),
         "t3code" | "t3-code" => Some("t3code"),
         "shelley" | "shelley-db" => Some("shelley"),
         "vibe" | "vibe-cli" => Some("vibe"),
@@ -925,6 +929,11 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
 
     match slug {
+        "maka" => {
+            if let Some(config) = dirs::config_dir() {
+                out.extend(["Maka", "maka"].map(|name| config.join(name).join("workspaces")));
+            }
+        }
         "alma" => out.extend(alma_database()),
         "t3code" => out.extend(t3_home()),
         "craft_agent" => out.extend(craft_config_dir()),
@@ -1589,6 +1598,27 @@ fn t3_home() -> Option<PathBuf> {
     home.map(|dir| dir.join(".t3"))
 }
 
+fn maka_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
+    #[cfg(feature = "maka")]
+    {
+        detect_roots(
+            "maka",
+            &connectors::maka::detect_paths(roots),
+            "Maka schema",
+        )
+    }
+    #[cfg(not(feature = "maka"))]
+    {
+        let _ = roots;
+        InstalledAgentDetectionEntry {
+            slug: "maka".into(),
+            detected: false,
+            root_paths: Vec::new(),
+            evidence: vec!["compiled without the `maka` cargo feature".into()],
+        }
+    }
+}
+
 fn t3_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
     #[cfg(feature = "t3code")]
     {
@@ -1656,6 +1686,9 @@ fn entry_from_detect(slug: &'static str) -> InstalledAgentDetectionEntry {
     if slug == "dsh" {
         return dsh_detection_entry(&default_probe_roots(slug));
     }
+    if slug == "maka" {
+        return maka_detection_entry(&default_probe_roots(slug));
+    }
     if slug == "t3code" {
         return t3_detection_entry(&default_probe_roots(slug));
     }
@@ -1683,6 +1716,9 @@ fn entry_from_override(slug: &'static str, roots: &[PathBuf]) -> InstalledAgentD
     }
     if slug == "dsh" {
         return dsh_detection_entry(roots);
+    }
+    if slug == "maka" {
+        return maka_detection_entry(roots);
     }
     if slug == "t3code" {
         return t3_detection_entry(roots);
@@ -1768,7 +1804,7 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
                 "craft_agent" => Vec::new(), // config directory also holds encrypted credentials
                 "codebuff" => vec![tilde(&[".config", "manicode", "projects"])],
                 // Mixed-content store: never copy it as a raw remote source.
-                "alma" | "zcode" | "t3code" => Vec::new(),
+                "alma" | "zcode" | "t3code" | "maka" => Vec::new(),
                 "aider" => vec![tilde(&[".aider.chat.history.md"]), tilde(&[".aider"])],
                 "amp" => vec![
                     tilde(&[".local", "share", "amp"]),
@@ -2841,6 +2877,7 @@ mod tests {
                             | "bonsai"
                             | "zcode"
                             | "t3code"
+                            | "maka"
                     ),
                 "connector {slug} has empty tilde paths"
             );
@@ -2872,6 +2909,7 @@ mod tests {
                 ("hermes", cfg!(feature = "hermes")),
                 ("opencode", cfg!(feature = "opencode")),
                 ("zcode", cfg!(feature = "zcode")),
+                ("maka", cfg!(feature = "maka")),
                 ("t3code", cfg!(feature = "t3code")),
                 ("shelley", cfg!(feature = "shelley")),
             ]);

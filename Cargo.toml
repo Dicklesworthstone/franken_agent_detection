@@ -46,6 +46,7 @@ base64 = { version = "0.23", optional = true }
 
 # --- Optional: ChatGPT encrypted conversations ---
 aes-gcm = { version = "0.11", optional = true }
+sha2 = { version = "0.11", optional = true }
 blake3 = { version = "1", optional = true }
 url = { version = "2", optional = true }
 
@@ -86,8 +87,11 @@ cursor = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"
 opencode = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
 # Alma desktop 0.4.977: local-only, schema-checked chat history.
 alma = ["connectors", "dep:frankensqlite", "dep:asupersync", "dep:urlencoding", "serde_json/raw_value"]
-# ZCode CLI/Desktop: schema-admitted session SQLite (cass #573).
+
+# Apache Maka desktop workspace transcripts, including SHA-256-verified chunks.
+maka = ["connectors", "dep:frankensqlite", "dep:asupersync", "dep:sha2"]
 t3code = ["connectors", "dep:frankensqlite", "dep:asupersync"]
+# ZCode CLI/Desktop: schema-admitted session SQLite (cass #573).
 zcode = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
 # Goose: SQLite database access for Goose sessions.db
 goose = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
@@ -156,6 +160,7 @@ all-connectors = [
     "opencode",
     "zcode",
     "t3code",
+    "maka",
     "goose",
     "grok-bot",
     "hermes",
