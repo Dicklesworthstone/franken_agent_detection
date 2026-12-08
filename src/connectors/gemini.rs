@@ -25,6 +25,7 @@ use crate::types::{
     DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
 };
 
+mod exports;
 mod subagents;
 
 /// Final JSONL history in insertion order, with one retained value per native ID.
@@ -352,6 +353,22 @@ impl GeminiConnector {
         files
     }
 
+    fn selected_files(root: &Path) -> Vec<PathBuf> {
+        // An export has no provider-specific filename. Only an exact file
+        // selection admits it for schema inspection, never a directory walk.
+        if Self::export_candidate(root) && fs::symlink_metadata(root).is_ok_and(|m| m.is_file()) {
+            vec![root.to_path_buf()]
+        } else {
+            Self::session_files(root)
+        }
+    }
+
+    fn export_candidate(path: &Path) -> bool {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            && !crate::is_gemini_session_file(path)
+    }
+
     fn should_compact_large_message_extra(file_size_bytes: Option<u64>) -> bool {
         file_size_bytes.is_some_and(|size| size >= LARGE_SESSION_EXTRA_COMPACT_THRESHOLD_BYTES)
     }
@@ -379,7 +396,9 @@ impl GeminiConnector {
 
     fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let mut roots: Vec<ScanRoot> = if ctx.use_default_detection() {
-            if let Some(configured) = crate::env_override_roots("gemini") {
+            if Self::export_candidate(&ctx.data_dir) && !ctx.data_dir.is_dir() {
+                vec![ScanRoot::local(ctx.data_dir.clone())]
+            } else if let Some(configured) = crate::env_override_roots("gemini") {
                 configured.into_iter().map(ScanRoot::local).collect()
             } else if Self::looks_like_root(&ctx.data_dir) {
                 vec![ScanRoot::local(ctx.data_dir.clone())]
@@ -395,6 +414,21 @@ impl GeminiConnector {
         } else {
             let mut explicit = Vec::new();
             for scan_root in &ctx.scan_roots {
+                if let Some(remote) = &scan_root.mirrored_source_path
+                    && remote.to_ascii_lowercase().ends_with(".json")
+                {
+                    if let Some(path) = scan_root.mirrored_file() {
+                        explicit.push(scan_root.with_path(path));
+                    }
+                    continue;
+                }
+                if scan_root.mirrored_source_path.is_none()
+                    && Self::export_candidate(&scan_root.path)
+                    && !scan_root.path.is_dir()
+                {
+                    explicit.push(scan_root.clone());
+                    continue;
+                }
                 let mut resolved_mirror = false;
                 for store in [&[".gemini", "tmp"][..], &[".cache", ".gemini", "tmp"][..]] {
                     if let Some(path) = scan_root.mirrored_store(store) {
@@ -461,23 +495,30 @@ impl GeminiConnector {
             if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
-            for file in Self::session_files(&root.path) {
+            for file in Self::selected_files(&root.path) {
                 if path_is_excluded(&file, &excluded_paths)
                     || !file_modified_since(&file, ctx.since_ts)
                     || !seen.insert(fs::canonicalize(&file).unwrap_or_else(|_| file.clone()))
                 {
                     continue;
                 }
-                out.push(
-                    DiscoveredSourceFile::new(
-                        "gemini",
-                        &root,
-                        file,
-                        DiscoveredSourceRole::PrimarySessionLog,
-                        true,
-                    )
-                    .with_fs_metadata(),
-                );
+                let source = DiscoveredSourceFile::new(
+                    "gemini",
+                    &root,
+                    file.clone(),
+                    DiscoveredSourceRole::PrimarySessionLog,
+                    true,
+                )
+                .with_fs_metadata();
+                if Self::export_candidate(&file) {
+                    let snapshot = SourceSnapshot::capture(&source)?;
+                    let admitted = exports::admitted(&source)?;
+                    snapshot.check(&file)?;
+                    if !admitted {
+                        continue;
+                    }
+                }
+                out.push(source);
             }
         }
         Ok(out)
@@ -1003,7 +1044,7 @@ fn scan_gemini_with_hooks(
             continue;
         }
 
-        let files = GeminiConnector::session_files(&root.path);
+        let files = GeminiConnector::selected_files(&root.path);
 
         for file in files {
             // Skip files excluded or not modified since last scan (incremental indexing)
@@ -1025,6 +1066,17 @@ fn scan_gemini_with_hooks(
             // Capture before host hooks: a selected source changed by a hook
             // must not become a newly accepted snapshot of this scan.
             let snapshot = SourceSnapshot::capture(&discovered);
+            let portable = GeminiConnector::export_candidate(&file);
+            if portable {
+                match exports::admitted(&discovered) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        failures.record(&file, error);
+                        continue;
+                    }
+                }
+            }
             if !hooks.should_scan(&discovered) {
                 continue;
             }
@@ -1165,24 +1217,31 @@ fn scan_gemini_with_hooks(
                 continue;
             }
 
-            // Extract title from first user message
-            let title = messages
-                .iter()
-                .find(|m| m.role == "user" && !is_injected_context_message(&m.content))
-                .map(|m| {
-                    m.content
-                        .lines()
-                        .next()
-                        .unwrap_or(&m.content)
-                        .chars()
-                        .take(100)
-                        .collect::<String>()
-                })
+            // The session browser uses the recorded summary as its display name.
+            let title = val
+                .get("summary")
+                .and_then(Value::as_str)
+                .filter(|summary| !summary.trim().is_empty())
+                .map(str::to_owned)
                 .or_else(|| {
                     messages
-                        .first()
-                        .and_then(|m| m.content.lines().next())
-                        .map(|s| s.chars().take(100).collect())
+                        .iter()
+                        .find(|m| m.role == "user" && !is_injected_context_message(&m.content))
+                        .map(|m| {
+                            m.content
+                                .lines()
+                                .next()
+                                .unwrap_or(&m.content)
+                                .chars()
+                                .take(100)
+                                .collect::<String>()
+                        })
+                        .or_else(|| {
+                            messages
+                                .first()
+                                .and_then(|m| m.content.lines().next())
+                                .map(|s| s.chars().take(100).collect())
+                        })
                 });
 
             // Gemini saves WorkspaceContext directories in insertion order,
@@ -1193,6 +1252,9 @@ fn scan_gemini_with_hooks(
                 .map(PathBuf::from)
                 .or_else(|| extract_workspace_from_content(&messages))
                 .or_else(|| {
+                    if portable {
+                        return None;
+                    }
                     // Fallback to parent directory structure
                     // Structure: ~/.gemini/tmp/<hash>/chats/session-*.json
                     let session_directory = if subagent_parent.is_some() {
@@ -1220,6 +1282,10 @@ fn scan_gemini_with_hooks(
                 }),
                 messages,
             };
+            if portable {
+                conv.metadata["format"] = Value::from("session-export");
+                conv.metadata["origin"] = serde_json::to_value(&root.origin)?;
+            }
             if let Some(parent) = subagent_parent {
                 let agent = conv
                     .external_id
