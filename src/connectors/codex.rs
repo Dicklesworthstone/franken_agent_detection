@@ -779,6 +779,7 @@ fn scan_codex_with_hooks(
             let mut model_context = ModelContext::default();
             let mut native_history = completed_items::NativeHistory::default();
             let mut rollbacks = rollback::Rollbacks::default();
+            let mut mail_metadata = None;
 
             let snapshot;
             if matches!(
@@ -812,6 +813,10 @@ fn scan_codex_with_hooks(
                     };
                     let entry_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let created = val.get("timestamp").and_then(parse_timestamp);
+                    // Mail metadata applies only to the immediately following delivery.
+                    let mail_trigger = mail_metadata.take().and_then(|(previous, trigger)| {
+                        (line_idx.checked_sub(1) == Some(previous)).then_some(trigger)
+                    });
                     if rollbacks.observe(&val, messages.len()) {
                         native_history.close_rollback_scope();
                         usage_window.reset(messages.len());
@@ -833,6 +838,17 @@ fn scan_codex_with_hooks(
 
                     let next_message = messages.len();
                     match entry_type {
+                        "inter_agent_communication_metadata" => {
+                            mail_metadata = val["payload"]["trigger_turn"]
+                                .as_bool()
+                                .map(|flag| (line_idx, flag));
+                        }
+                        "inter_agent_communication" => {
+                            if let Some(mail) = response_items::standalone_mail(&val["payload"], created) {
+                                update_time_bounds(&mut started_at, &mut ended_at, created);
+                                messages.push(mail);
+                            }
+                        }
                         "session_meta" => {
                             if let Some(payload) = val.get("payload") {
                                 if native_thread.is_none() {
@@ -876,11 +892,17 @@ fn scan_codex_with_hooks(
                                         | "tool_search_output"
                                         | "image_generation_call",
                                     ) => {
-                                        if let Some(message) = response_items::parse(
+                                        if let Some(mut message) = response_items::parse(
                                             &val,
                                             created,
                                             compact_message_extra,
                                         ) {
+                                            if payload_type == Some("agent_message")
+                                                && let Some(trigger) = mail_trigger
+                                            {
+                                                message.extra["cass"]["response_item"]["trigger_turn"] =
+                                                    Value::Bool(trigger);
+                                            }
                                             update_time_bounds(
                                                 &mut started_at,
                                                 &mut ended_at,

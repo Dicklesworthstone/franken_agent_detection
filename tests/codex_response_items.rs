@@ -570,3 +570,51 @@ fn inter_agent_mail_preserves_addressing_and_plaintext_without_model_attribution
         }
     }
 }
+
+#[test]
+fn standalone_and_paired_agent_deliveries_keep_the_sender_and_trigger() {
+    // openai/codex@464d46e4 history/src/tests.rs and
+    // core/src/session/mail_publication_tests.rs (the newer two-record writer).
+    let standalone = |id, text| json!({"type":"inter_agent_communication","payload":{
+        "id":id, "author":"/root/worker", "recipient":"/root", "other_recipients":["/root/reviewer"],
+        "content":text, "trigger_turn":true
+    }});
+    let flag = |trigger| json!({"type":"inter_agent_communication_metadata","payload":{"trigger_turn":trigger}});
+    let paired = |id| raw(json!({"type":"agent_message","id":id,"author":"/root/worker","recipient":"/root",
+        "content":[{"type":"input_text","text":"Repeat"}]}));
+    let mut sealed = standalone("sealed", "UNEXPECTED_PLAINTEXT");
+    sealed["payload"]["encrypted_content"] = json!("CIPHERTEXT");
+    let records = [
+        session(), turn("turn-a"),
+        raw(json!({"type":"message","role":"assistant","id":"local","content":"Local reply"})),
+        standalone("first", "Repeat"), sealed, flag(false), paired("second"),
+        flag(true), json!({"type":"event_msg","payload":{"type":"unknown"}}), paired("third"),
+        json!({"type":"event_msg","payload":{"type":"token_count","input_tokens":11,"output_tokens":2}}),
+    ];
+    for compact in [false, true] {
+        let conv = scan(&records, compact);
+        assert_eq!(conv.messages.len(), 5);
+        assert_eq!(extract_codex_tokens(&conv.messages[0].extra).input_tokens, Some(11));
+        let mail = &conv.messages[1..];
+        assert_eq!(mail[0].content, "Repeat");
+        let receipt = &mail[0].extra["cass"]["inter_agent_communication"];
+        assert_eq!(receipt["trigger_turn"], true);
+        assert_eq!(receipt["recipient"], "/root");
+        assert_eq!(receipt["other_recipients"], json!(["/root/reviewer"]));
+        assert_eq!(mail[0].extra["cass"]["item_id"], "first");
+        assert_eq!(mail[0].extra["cass"]["turn_id"], "turn-a");
+        assert_eq!(mail[1].content, "[Encrypted agent message content]");
+        let normalized = serde_json::to_string(&mail[1]).unwrap();
+        assert!(!normalized.contains("CIPHERTEXT"));
+        assert!(!normalized.contains("UNEXPECTED_PLAINTEXT"));
+        assert_eq!(mail[2].extra["cass"]["response_item"]["trigger_turn"], false);
+        assert!(mail[3].extra["cass"]["response_item"].get("trigger_turn").is_none());
+        for msg in mail {
+            assert_eq!(msg.author.as_deref(), Some("/root/worker"));
+            assert_eq!(msg.role, "assistant");
+            let usage = extract_codex_tokens(&msg.extra);
+            assert!(usage.input_tokens.is_none());
+            assert!(usage.model_name.is_none());
+        }
+    }
+}

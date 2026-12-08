@@ -151,6 +151,42 @@ fn invocation(
 /// active model. Keep the sender/recipient even when raw extras are compacted.
 pub(super) fn is_agent_message(message: &NormalizedMessage) -> bool {
     message.extra["cass"]["response_item"]["type"] == "agent_message"
+        || message.extra["cass"]["record_type"] == "inter_agent_communication"
+}
+
+/// Older histories store an entire delivery in one record. The modern writer
+/// emits a trigger flag followed by the addressed agent_message itself.
+pub(super) fn standalone_mail(
+    payload: &Value,
+    created_at: Option<i64>,
+) -> Option<NormalizedMessage> {
+    let sender = label(payload, "author")?;
+    let recipient = label(payload, "recipient")?;
+    // Encrypted content takes precedence in the producer's model projection.
+    let encrypted = payload["encrypted_content"].is_string();
+    let content = if encrypted {
+        "[Encrypted agent message content]"
+    } else {
+        payload["content"].as_str().filter(|s| !s.trim().is_empty())?
+    };
+    let mut delivery = json!({
+        "author": sender, "recipient": recipient, "content_complete": !encrypted,
+        "other_recipients": string_array(&payload["other_recipients"]),
+    });
+    if let Some(flag) = payload["trigger_turn"].as_bool() {
+        delivery["trigger_turn"] = Value::Bool(flag);
+    }
+    Some(NormalizedMessage {
+        idx: 0,
+        role: "assistant".to_owned(),
+        author: Some(sender.to_owned()),
+        created_at,
+        content: content.to_owned(),
+        extra: json!({"cass":{"record_type":"inter_agent_communication",
+            "inter_agent_communication": delivery, "tool_call_count": 0}}),
+        invocations: Vec::new(),
+        snippets: Vec::new(),
+    })
 }
 
 fn agent_message(
