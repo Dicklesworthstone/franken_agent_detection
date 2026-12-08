@@ -83,6 +83,8 @@ use crate::types::{
     DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
 };
 
+mod exports;
+
 pub struct OpenCodeConnector;
 
 #[cfg(feature = "opencode")]
@@ -1019,41 +1021,11 @@ impl OpenCodeConnector {
                 }
                 data["content"] = serde_json::Value::Array(parts);
             }
-            let Some((role, author, mut content)) = v2_message_content(&row.message_type, &data)
-            else {
+            let col_ts = row.time_created_raw.as_ref().and_then(normalize_sqlite_ts_value);
+            let Some(message) = normalize_v2_message(
+                &row.session_id, &row.id, &row.message_type, row.seq, &data, col_ts,
+            ) else {
                 continue;
-            };
-            let invocations = v2_message_invocations(&row.message_type, &data);
-            if content.trim().is_empty() {
-                if invocations.is_empty() {
-                    continue;
-                }
-                content = invocations
-                    .iter()
-                    .map(|inv| format!("[Tool: {}]", inv.name))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-            }
-            let col_ts = row
-                .time_created_raw
-                .as_ref()
-                .and_then(normalize_sqlite_ts_value);
-            let created_at = normalize_opencode_timestamp(
-                data.pointer("/time/created")
-                    .and_then(serde_json::Value::as_i64),
-            )
-            .or(col_ts);
-            let tool_call_count = invocations.len();
-            let extra = build_v2_message_extra(&row, &data, tool_call_count);
-            let message = NormalizedMessage {
-                idx: 0,
-                role: role.to_string(),
-                author,
-                created_at,
-                content,
-                extra,
-                invocations,
-                snippets: Vec::new(),
             };
             pending_by_session
                 .entry(row.session_id)
@@ -1521,10 +1493,56 @@ impl Connector for OpenCodeConnector {
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
+        let selection = exports::Selection::new(ctx);
+        let mut seen_ids = HashSet::new();
+        let mut callback_failed = false;
+        let store_result = if selection.include_stores {
+            Self::scan_stores(ctx, !selection.exports.is_empty(), &mut seen_ids, &mut |conversation| {
+                let result = on_conversation(conversation);
+                callback_failed = result.is_err();
+                result
+            })
+        } else {
+            Ok(())
+        };
+        if callback_failed {
+            return store_result;
+        }
+        selection.visit(ctx, |file, conversation| {
+            if let Some(id) = &conversation.external_id {
+                let source = file.origin.source_id;
+                if !seen_ids.insert((source, id.clone())) {
+                    return Ok(());
+                }
+            }
+            on_conversation(conversation)
+        })?;
+        store_result
+    }
+
+    fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
+        let selection = exports::Selection::new(ctx);
+        let mut files = if selection.include_stores {
+            Self::discover_sources(ctx)?
+        } else {
+            Vec::new()
+        };
+        selection.visit(ctx, |file, _| {
+            files.push(file);
+            Ok(())
+        })?;
+        Ok(files)
+    }
+}
+
+impl OpenCodeConnector {
+    fn scan_stores(
+        ctx: &ScanContext,
+        track_export_owners: bool,
+        seen_ids: &mut HashSet<(String, String)>,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
-        // Migrated copies share IDs within one source. Separate remote
-        // origins can legitimately contain the same ID and must both survive.
-        let mut seen_ids = HashSet::<(String, String)>::new();
         #[cfg(feature = "opencode")]
         let (native_ids, failed_native_directories, sqlite_result) = {
             let mut native_ids = HashMap::<String, HashSet<String>>::new();
@@ -1604,6 +1622,7 @@ impl Connector for OpenCodeConnector {
         // --- Phase 2: Fall back to JSON file storage (pre-v1.2) ---
         // Use the same scoped roots as discovery, retaining their provenance.
         let mut seen_session_files: HashSet<PathBuf> = HashSet::new();
+        let mut unchanged_legacy_ids = Vec::new();
 
         for root in Self::storage_source_roots(ctx) {
             if path_is_excluded(&root.path, &excluded_paths) {
@@ -1652,6 +1671,9 @@ impl Connector for OpenCodeConnector {
                     continue;
                 }
                 if !session_has_updates(&session_file, &message_dir, &part_dir, ctx.since_ts) {
+                    if track_export_owners && let Ok(session) = parse_session_file(&session_file) {
+                        unchanged_legacy_ids.push((root.origin.source_id.clone(), session.id));
+                    }
                     continue;
                 }
                 ctx.tick();
@@ -1736,11 +1758,13 @@ impl Connector for OpenCodeConnector {
             }
         }
 
+        if track_export_owners {
+            seen_ids.extend(unchanged_legacy_ids);
+            for (origin, ids) in native_ids {
+                seen_ids.extend(ids.into_iter().map(|id| (origin.clone(), id)));
+            }
+        }
         sqlite_result
-    }
-
-    fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
-        Self::discover_sources(ctx)
     }
 }
 
@@ -1854,7 +1878,6 @@ fn can_discover_database(path: &Path) -> bool {
 /// `id` (OpenCode's `SessionMessageData`). `None` for rows that carry no
 /// transcript text: `idle`, the `agent-`/`model-`/`location-switched` selection
 /// events, and compactions that did not complete.
-#[cfg(feature = "opencode")]
 fn v2_message_content(
     message_type: &str,
     data: &serde_json::Value,
@@ -1916,7 +1939,6 @@ fn v2_message_content(
 /// parts: text as-is, reasoning as `[Reasoning]`, and a tool call's text
 /// results as `[Tool Output]` and failures as `[Tool Error]`. A failed tool
 /// may have both output and an error; file results carry no text.
-#[cfg(feature = "opencode")]
 fn assemble_v2_assistant_content(data: &serde_json::Value) -> String {
     let mut pieces: Vec<String> = Vec::new();
     let items = data
@@ -1964,7 +1986,6 @@ fn assemble_v2_assistant_content(data: &serde_json::Value) -> String {
     pieces.join("\n\n")
 }
 
-#[cfg(feature = "opencode")]
 fn v2_message_invocations(
     message_type: &str,
     data: &serde_json::Value,
@@ -2140,29 +2161,55 @@ fn build_v1_message_extra(
     serde_json::Value::Object(extra)
 }
 
-#[cfg(feature = "opencode")]
+fn normalize_v2_message(
+    session_id: &str,
+    id: &str,
+    message_type: &str,
+    seq: Option<i64>,
+    data: &serde_json::Value,
+    fallback_ts: Option<i64>,
+) -> Option<NormalizedMessage> {
+    let (role, author, mut content) = v2_message_content(message_type, data)?;
+    let invocations = v2_message_invocations(message_type, data);
+    if content.trim().is_empty() {
+        if invocations.is_empty() {
+            return None;
+        }
+        content = invocations.iter().map(|inv| format!("[Tool: {}]", inv.name)).collect::<Vec<_>>().join("\n");
+    }
+    let created_at = normalize_opencode_timestamp(
+        data.pointer("/time/created").and_then(serde_json::Value::as_i64)
+    ).or(fallback_ts);
+    let extra = build_v2_message_extra(id, session_id, message_type, seq, data, invocations.len());
+    Some(NormalizedMessage {
+        idx: 0, role: role.to_owned(), author, created_at, content, extra, invocations, snippets: Vec::new(),
+    })
+}
+
 fn build_v2_message_extra(
-    row: &SqliteV2MessageRow,
+    id: &str,
+    session_id: &str,
+    message_type: &str,
+    seq: Option<i64>,
     data: &serde_json::Value,
     tool_call_count: usize,
 ) -> serde_json::Value {
     let mut extra = serde_json::Map::new();
     extra.insert(
         "message_id".to_string(),
-        serde_json::Value::String(row.id.clone()),
+        serde_json::Value::String(id.to_string()),
     );
     extra.insert(
         "session_id".to_string(),
-        serde_json::Value::String(row.session_id.clone()),
+        serde_json::Value::String(session_id.to_string()),
     );
     extra.insert(
         "type".to_string(),
-        serde_json::Value::String(row.message_type.clone()),
+        serde_json::Value::String(message_type.to_string()),
     );
     extra.insert(
         "seq".to_string(),
-        row.seq
-            .map_or(serde_json::Value::Null, serde_json::Value::from),
+        seq.map_or(serde_json::Value::Null, serde_json::Value::from),
     );
     if let Some(model_id) = data
         .pointer("/model/id")
@@ -2423,64 +2470,9 @@ fn load_messages_with_exclusions(
         }
         sort_parts_for_message(&mut parts);
 
-        // Assemble message content and invocations from parts
-        let invocations = extract_invocations_from_parts(&parts);
-        let mut content_text = assemble_content_from_parts(&parts);
-        if content_text.trim().is_empty() {
-            if invocations.is_empty() {
-                continue;
-            }
-            content_text = invocations
-                .iter()
-                .map(|inv| format!("[Tool: {}]", inv.name))
-                .collect::<Vec<_>>()
-                .join("\n");
+        if let Some(message) = normalize_v1_message(&msg_info, &parts) {
+            pending.push((message.created_at, msg_info.id, message));
         }
-
-        // Determine role
-        let role = msg_info
-            .role
-            .clone()
-            .unwrap_or_else(|| "assistant".to_string());
-
-        // Determine timestamp
-        let created_at =
-            normalize_opencode_timestamp(msg_info.time.as_ref().and_then(|t| t.created));
-
-        // Author from model_id for assistant messages
-        let resolved_model_id =
-            resolve_v1_model_id(msg_info.model_id.as_deref(), msg_info.model.as_ref());
-        let resolved_provider_id =
-            resolve_v1_provider_id(msg_info.provider_id.as_deref(), msg_info.model.as_ref());
-        let author = if role == "assistant" {
-            resolved_model_id.clone()
-        } else {
-            Some("user".to_string())
-        };
-
-        let message_id = msg_info.id.clone();
-        let extra = build_v1_message_extra(
-            &message_id,
-            msg_info.session_id.as_deref(),
-            resolved_model_id.as_deref(),
-            resolved_provider_id.as_deref(),
-            msg_info.tokens.as_ref(),
-            invocations.len(),
-        );
-        pending.push((
-            created_at,
-            message_id.clone(),
-            NormalizedMessage {
-                idx: 0, // Will be assigned later
-                role,
-                author,
-                created_at,
-                content: content_text,
-                extra,
-                invocations,
-                snippets: Vec::new(),
-            },
-        ));
     }
 
     // Sort by timestamp, then by message id to ensure deterministic ordering.
@@ -2493,6 +2485,55 @@ fn load_messages_with_exclusions(
     crate::types::reindex_messages(&mut messages);
 
     Ok(messages)
+}
+
+fn normalize_v1_message(msg_info: &MessageInfo, parts: &[PartInfo]) -> Option<NormalizedMessage> {
+    let invocations = extract_invocations_from_parts(parts);
+    let mut content_text = assemble_content_from_parts(parts);
+    if content_text.trim().is_empty() {
+        if invocations.is_empty() {
+            return None;
+        }
+        content_text = invocations
+            .iter()
+            .map(|inv| format!("[Tool: {}]", inv.name))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    // Determine role
+    let role = msg_info
+        .role
+        .clone()
+        .unwrap_or_else(|| "assistant".to_string());
+
+    // Determine timestamp
+    let created_at =
+        normalize_opencode_timestamp(msg_info.time.as_ref().and_then(|t| t.created));
+
+    // Author from model_id for assistant messages
+    let resolved_model_id =
+        resolve_v1_model_id(msg_info.model_id.as_deref(), msg_info.model.as_ref());
+    let resolved_provider_id =
+        resolve_v1_provider_id(msg_info.provider_id.as_deref(), msg_info.model.as_ref());
+    let author = if role == "assistant" {
+        resolved_model_id.clone()
+    } else {
+        Some("user".to_string())
+    };
+
+    let message_id = &msg_info.id;
+    let extra = build_v1_message_extra(
+        message_id,
+        msg_info.session_id.as_deref(),
+        resolved_model_id.as_deref(),
+        resolved_provider_id.as_deref(),
+        msg_info.tokens.as_ref(),
+        invocations.len(),
+    );
+    Some(NormalizedMessage {
+        idx: 0, role, author, created_at, content: content_text, extra, invocations, snippets: Vec::new(),
+    })
 }
 
 fn sort_parts_for_message(parts: &mut [PartInfo]) {

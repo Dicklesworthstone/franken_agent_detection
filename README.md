@@ -1096,7 +1096,7 @@ selected owner's metadata scope and exclusion policy.
 | `kimi`, `kiro`, `qwen`, `vibe`, `muse` | Kimi Code, Kiro CLI, Qwen Code, Mistral Vibe, Muse Code | their session logs |
 | `omp` | Oh My Pi | session JSONL, profiles and XDG layouts |
 | `openclaw` | OpenClaw | active and archived session JSONL; OpenClaw 2 SQLite |
-| `opencode` | OpenCode | JSON files and `opencode.db` |
+| `opencode` | OpenCode | Legacy JSON directories, selected 1.x and 2.x session export JSON, and `opencode.db` |
 | `openhands` | OpenHands | conversation event JSON |
 | `pi_agent` | pi-mono and `pi_agent_rust` | session JSONL; SQLite sessions with `pi-sqlite` |
 | `dsh` | DeepSeek Harness | Version 1–4 session logs under `$DSH_HOME/sessions` (default `~/.dsh/sessions`), with the `dsh` feature |
@@ -1110,6 +1110,8 @@ selected owner's metadata scope and exclusion policy.
 | `alma` | Alma desktop 0.4.977 | Local `chat_threads.db` with the `alma` feature |
 | `t3code` | T3 Code | Workspace threads from V1 and V2 SQLite projections with the `t3code` feature |
 | `zcode` | ZCode CLI / Desktop | `~/.zcode/cli/db/db.sqlite` and explicit database overrides |
+
+OpenCode can index a portable 1.x `opencode export` or 2.x `opencode session export` file. Pass its `.json` path as a scan root. Exported messages retain their recorded order, model and token metadata, tool calls, and workspace. When a native store and an export share a session ID within one origin, the native store takes precedence.
 
 Windsurf indexes the plaintext JSONL files saved by Cascade's
 `post_cascade_response_with_transcript` hook. Each trajectory retains its native
