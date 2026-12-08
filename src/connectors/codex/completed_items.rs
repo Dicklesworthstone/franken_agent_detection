@@ -48,6 +48,12 @@ pub(super) struct Identity {
 }
 
 impl NativeHistory {
+    pub(super) fn close_rollback_scope(&mut self) {
+        self.turn_id = None;
+        self.pending.clear();
+        self.paired.clear();
+    }
+
     pub(super) fn scope(&self) -> (Option<&str>, Option<&str>) {
         (self.thread_id.as_deref(), self.turn_id.as_deref())
     }
@@ -653,6 +659,7 @@ fn merged_text(first: &str, second: &str) -> String {
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct Key {
+    generation: u64,
     thread: Option<String>,
     turn: Option<String>,
     role: String,
@@ -690,6 +697,7 @@ fn keys(message: &NormalizedMessage) -> Vec<Key> {
                 return None;
             }
             Some(Key {
+                generation: extra.get("rollback_generation").and_then(Value::as_u64).unwrap_or(0),
                 thread: label(extra, "thread_id").map(str::to_owned),
                 turn: label(extra, "turn_id").map(str::to_owned),
                 role: message.role.clone(),

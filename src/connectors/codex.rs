@@ -2,6 +2,7 @@ mod assistant_replies;
 mod completed_items;
 mod reader;
 mod response_items;
+mod rollback;
 mod sources;
 mod user_prompts;
 
@@ -765,6 +766,7 @@ fn scan_codex_with_hooks(
             let mut ended_at = None;
             let mut session_cwd: Option<PathBuf> = None;
             let mut native_thread = None;
+            let mut rollback_metadata = None;
             // Pair individual records, not all occurrences of prompt text.
             // Capture stream/turn identity before large-message extra compaction.
             let mut user_prompts = user_prompts::UserPrompts::default();
@@ -772,6 +774,7 @@ fn scan_codex_with_hooks(
             let mut usage_window = UsageWindow::default();
             let mut model_context = ModelContext::default();
             let mut native_history = completed_items::NativeHistory::default();
+            let mut rollbacks = rollback::Rollbacks::default();
 
             let snapshot;
             if matches!(
@@ -805,6 +808,11 @@ fn scan_codex_with_hooks(
                     };
                     let entry_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let created = val.get("timestamp").and_then(parse_timestamp);
+                    if rollbacks.observe(&val, messages.len()) {
+                        native_history.close_rollback_scope();
+                        usage_window.reset(messages.len());
+                        model_context.model = None;
+                    }
                     let identity = native_history.observe(&val);
                     let reply_projection = assistant_replies::Projection::from_record(&val);
 
@@ -1211,6 +1219,7 @@ fn scan_codex_with_hooks(
                     }
                 }
                 snapshot = reader.into_snapshot();
+                rollback_metadata = rollbacks.annotate(&mut messages, user_prompts.event_copies());
                 user_prompts.finish(&mut messages);
                 completed_items::coalesce(&mut messages);
                 crate::types::reindex_messages(&mut messages);
@@ -1304,8 +1313,13 @@ fn scan_codex_with_hooks(
                 continue;
             }
 
-            let title = messages
-                .iter()
+            let visible = || {
+                messages.iter().filter(|m| {
+                    rollback_metadata.is_none()
+                        || m.extra.pointer("/cass/rolled_back").and_then(Value::as_bool) == Some(false)
+                })
+            };
+            let title = visible()
                 .find(|m| m.role == "user" && !is_injected_context_message(&m.content))
                 .map(|m| {
                     m.content
@@ -1317,8 +1331,8 @@ fn scan_codex_with_hooks(
                         .collect::<String>()
                 })
                 .or_else(|| {
-                    messages
-                        .first()
+                    visible()
+                        .next()
                         .and_then(|m| m.content.lines().next())
                         .map(|s| s.chars().take(100).collect())
                 });
@@ -1336,6 +1350,9 @@ fn scan_codex_with_hooks(
             };
             if let Some(thread) = native_thread {
                 conv.metadata["codex"] = thread;
+            }
+            if let Some(rollback) = rollback_metadata {
+                conv.metadata["codex"]["rollback"] = rollback;
             }
             root.apply_workspace_rewrite(&mut conv);
             on_conversation(conv)?;

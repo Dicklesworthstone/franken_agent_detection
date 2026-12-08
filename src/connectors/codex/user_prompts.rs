@@ -52,6 +52,10 @@ pub(super) struct UserPrompts {
 }
 
 impl UserPrompts {
+    pub(super) fn event_copies(&self) -> &[usize] {
+        &self.event_copies
+    }
+
     /// Observe a user message immediately before it is appended to the private
     /// conversation. Physical record indices come from `RolloutReader`; skipped
     /// records and metadata therefore also separate possible pairs.
