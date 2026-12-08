@@ -673,6 +673,12 @@ fn excluded_export_files_and_parent_directories_never_reach_source_hooks() {
         &temp.path().join("archive"),
         &[simple(Some("excluded"), "Private archive")],
     );
+    let decoy = source
+        .parent()
+        .unwrap()
+        .join("conversations-other/decoy.json");
+    fs::create_dir_all(decoy.parent().unwrap()).unwrap();
+    fs::write(&decoy, simple(Some("decoy"), "Unselected").to_string()).unwrap();
     let home = temp.path().join("empty-home");
     fs::create_dir_all(&home).unwrap();
     for excluded in [source.as_path(), source.parent().unwrap()] {
@@ -703,18 +709,22 @@ fn chatgpt_export_exclusion_child() {
     let Some(source) = std::env::var_os("FAD_CHATGPT_EXPORT_FIXTURE").map(PathBuf::from) else {
         return;
     };
-    let ctx = context(&source);
-    assert!(connector().discover_source_files(&ctx).unwrap().is_empty());
-    connector()
-        .scan_with_source_boundaries(
-            &ctx,
-            &mut SourceScanHooks {
-                should_scan_source: Some(&mut |_| panic!("excluded source reached skip hook")),
-                on_source_complete: Some(&mut |_| panic!("excluded source reached completion")),
-            },
-            &mut |_| panic!("excluded source emitted a conversation"),
-        )
-        .unwrap();
+    for ctx in [
+        context(&source),
+        mirror_context(source.parent().unwrap(), "/exports/conversations.json"),
+    ] {
+        assert!(connector().discover_source_files(&ctx).unwrap().is_empty());
+        connector()
+            .scan_with_source_boundaries(
+                &ctx,
+                &mut SourceScanHooks {
+                    should_scan_source: Some(&mut |_| panic!("excluded source reached skip hook")),
+                    on_source_complete: Some(&mut |_| panic!("excluded source reached completion")),
+                },
+                &mut |_| panic!("excluded source emitted a conversation"),
+            )
+            .unwrap();
+    }
 }
 
 #[test]
@@ -1072,4 +1082,186 @@ fn same_length_replacement_with_preserved_mtime_never_completes_a_stale_snapshot
             .as_deref(),
         Some("replaced")
     );
+}
+
+fn mirror_context(container: &Path, source: &str) -> ScanContext {
+    let root = ScanRoot::remote(
+        container.into(),
+        Origin::remote("archive-host"),
+        Some(Platform::Macos),
+    )
+    .with_mirrored_source_path(source);
+    ScanContext::with_roots(PathBuf::new(), vec![root], None)
+}
+
+#[test]
+fn copied_files_preserve_the_selected_native_or_export_format() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let path = dir.join("conversations-000.json");
+    let sibling = dir.join("conversations-other/unselected.json");
+    fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+    fs::write(
+        &sibling,
+        simple(Some("unselected"), "other profile").to_string(),
+    )
+    .unwrap();
+    for (remote, exported) in [
+        ("/archive/conversations-000.json", true),
+        (
+            r"C:\copied\conversations-profile\conversations-000.json",
+            false,
+        ),
+    ] {
+        let value = simple(Some("selected"), "Selected");
+        fs::write(
+            &path,
+            if exported { json!([value]) } else { value }.to_string(),
+        )
+        .unwrap();
+        let ctx = mirror_context(dir, remote);
+        let discovered = connector().discover_source_files(&ctx).unwrap();
+        assert_eq!(discovered.len(), 1, "{remote}");
+        assert_eq!(discovered[0].source_path, path);
+        assert_eq!(discovered[0].origin, Origin::remote("archive-host"));
+        let mut receipts = Vec::new();
+        let mut results = Vec::new();
+        connector()
+            .scan_with_source_boundaries(
+                &ctx,
+                &mut SourceScanHooks {
+                    on_source_complete: Some(&mut |receipt| {
+                        assert_eq!(receipt.conversations_emitted, 1);
+                        receipts.push(receipt.source.clone());
+                        Ok(())
+                    }),
+                    ..Default::default()
+                },
+                &mut |conversation| {
+                    results.push(conversation);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(receipts, discovered);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].external_id.as_deref(), Some("selected"));
+        assert_eq!(
+            results[0].metadata["source"],
+            if exported {
+                "chatgpt_export"
+            } else {
+                "chatgpt_desktop"
+            }
+        );
+    }
+    for rejected in [
+        "/archive/missing/conversations-001.json",
+        "/archive/../archive/conversations-000.json",
+        "/archive/conversations-000.json/",
+        "/other/project/transcript.json",
+        "/other/project",
+    ] {
+        let ctx = mirror_context(dir, rejected);
+        assert!(
+            connector().discover_source_files(&ctx).unwrap().is_empty(),
+            "{rejected}"
+        );
+        assert!(connector().scan(&ctx).unwrap().is_empty(), "{rejected}");
+    }
+}
+
+#[test]
+fn copied_home_app_and_profile_scan_only_the_selected_payload() {
+    let temp = tempfile::tempdir().unwrap();
+    for (index, (remote, relative)) in [
+        (
+            "/Users/alice",
+            "alice/Library/Application Support/com.openai.chat/conversations-me/chat.json",
+        ),
+        (
+            "/Users/alice/",
+            "Library/Application Support/com.openai.chat/conversations-me/chat.json",
+        ),
+        (
+            "~/Library/Application Support/com.openai.chat",
+            "com.openai.chat/conversations-me/chat.json",
+        ),
+        (
+            "~/Library/Application Support/com.openai.chat/conversations-me",
+            "conversations-me/chat.json",
+        ),
+        (
+            "~/Library/Application Support/com.openai.chat/conversations-me/",
+            "chat.json",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let container = temp.path().join(index.to_string());
+        let file = container.join(relative);
+        let sibling = container.join("conversations-someone-else/other.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+        fs::write(&file, simple(Some("selected"), "Selected").to_string()).unwrap();
+        fs::write(
+            &sibling,
+            simple(Some("unselected"), "Unselected").to_string(),
+        )
+        .unwrap();
+        let ctx = mirror_context(&container, remote);
+        let discovered = connector().discover_source_files(&ctx).unwrap();
+        assert_eq!(discovered.len(), 1, "{remote}");
+        assert_eq!(discovered[0].source_path, file);
+        let conversations = connector().scan(&ctx).unwrap();
+        assert_eq!(conversations.len(), 1, "{remote}");
+        assert_eq!(conversations[0].source_path, file);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mirrored_files_and_profiles_reject_symlinks_to_other_stores() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let foreign = write_export(
+        &temp.path().join("elsewhere"),
+        &[simple(Some("foreign"), "Other")],
+    );
+    let container = temp.path().join("transport");
+    let app = container.join("com.openai.chat");
+    fs::create_dir_all(&app).unwrap();
+    symlink(&foreign, container.join("conversations.json")).unwrap();
+    symlink(foreign.parent().unwrap(), app.join("conversations-linked")).unwrap();
+    for source in ["/archive/conversations.json", "~/com.openai.chat"] {
+        assert!(
+            connector()
+                .discover_source_files(&mirror_context(&container, source))
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[cfg(feature = "chatgpt")]
+#[test]
+fn copied_encrypted_file_uses_the_original_profile_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("conversations.json");
+    let plaintext = serde_json::to_vec(&simple(Some("protected"), "Private history")).unwrap();
+    let nonce = Nonce::try_from([0x55_u8; 12].as_slice()).unwrap();
+    let ciphertext = Aes256Gcm::new_from_slice(&KEY)
+        .unwrap()
+        .encrypt(&nonce, plaintext.as_slice())
+        .unwrap();
+    fs::write(&file, [nonce.as_slice(), &ciphertext].concat()).unwrap();
+    let ctx = mirror_context(
+        temp.path(),
+        "~/com.openai.chat/conversations-v3-user/conversations.json",
+    );
+    let messages = connector().scan(&ctx).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].external_id.as_deref(), Some("protected"));
+    assert_eq!(messages[0].metadata["encrypted"], true);
 }

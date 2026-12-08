@@ -156,7 +156,9 @@ fn supports_home_mirror(store: &[&str]) -> bool {
         || is_cursor_store(store)
         || matches!(
             store,
-            [".hermes"]
+            ["Library", "Application Support", "com.openai.chat"]
+                | ["AppData", "Roaming", "com.openai.chat"]
+                | [".hermes"]
                 | [".codex", "sessions" | "archived_sessions"]
                 | [".windsurf", "transcripts"]
                 | [".gemini", "tmp"]

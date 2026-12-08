@@ -95,6 +95,18 @@ pub struct ChatGptConnector {
     encryption_key: Option<[u8; KEY_SIZE]>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceFormat {
+    Native { encrypted: bool },
+    Export,
+}
+
+enum Selection {
+    File(SourceFormat),
+    Profile { encrypted: bool },
+    App { follow_profile_links: bool },
+}
+
 struct ValidatedExport {
     bytes: Vec<u8>,
     reserved_ids: HashSet<String>,
@@ -318,44 +330,38 @@ impl ChatGptConnector {
     }
 
     fn conversation_dir_encryption(path: &Path) -> Option<bool> {
-        let name = path.file_name()?.to_str()?;
+        Self::profile_encryption(path.file_name()?.to_str()?)
+    }
+
+    fn profile_encryption(name: &str) -> Option<bool> {
         name.starts_with("conversations-")
             .then(|| name.contains("-v2-") || name.contains("-v3-"))
     }
 
     fn is_export_path(path: &Path) -> bool {
         let name = path.file_name().and_then(|name| name.to_str());
+        !path.is_dir() && Self::native_file_encryption(path).is_none() && Self::is_export_name(name)
+    }
+
+    fn is_export_name(name: Option<&str>) -> bool {
         let numbered_shard = name
             .and_then(|name| name.strip_prefix("conversations-"))
             .and_then(|suffix| suffix.strip_suffix(".json"))
             .is_some_and(|digits| digits.len() >= 3 && digits.bytes().all(|b| b.is_ascii_digit()));
-        (name == Some("conversations.json") || numbered_shard)
-            && !path.is_dir()
-            // Native storage versions retain their encryption rules even if
-            // an individual native conversation has this filename.
-            && Self::native_file_encryption(path).is_none()
+        name == Some("conversations.json") || numbered_shard
     }
 
-    /// Find conversation directories (both encrypted and unencrypted)
-    fn find_conversation_dirs(base: &PathBuf) -> Vec<(PathBuf, bool)> {
+    /// Enumerate only the immediate profile directories of a selected app.
+    fn find_conversation_dirs(base: &Path, follow_profile_links: bool) -> Vec<(PathBuf, bool)> {
         let mut dirs = Vec::new();
-
-        if !base.exists() {
-            return dirs;
-        }
-
-        // 1. Check if base itself is a conversation dir
-        if base.is_dir()
-            && let Some(is_encrypted) = Self::conversation_dir_encryption(base)
-        {
-            dirs.push((base.clone(), is_encrypted));
-            return dirs;
-        }
-
-        // 2. Check children (standard behavior)
         for entry in fs::read_dir(base).into_iter().flatten().flatten() {
             let path = entry.path();
-            if !path.is_dir() {
+            let is_dir = if follow_profile_links {
+                path.is_dir()
+            } else {
+                entry.file_type().is_ok_and(|kind| kind.is_dir())
+            };
+            if !is_dir {
                 continue;
             }
 
@@ -433,37 +439,113 @@ impl ChatGptConnector {
         files
     }
 
-    fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
-        let mut roots: Vec<ScanRoot> = if ctx.use_default_detection() {
-            if Self::native_file_encryption(&ctx.data_dir).is_some()
+    fn local_selection(path: &Path) -> Selection {
+        if let Some(encrypted) = Self::native_file_encryption(path) {
+            Selection::File(SourceFormat::Native { encrypted })
+        } else if Self::is_export_path(path) {
+            Selection::File(SourceFormat::Export)
+        } else if let Some(encrypted) = Self::conversation_dir_encryption(path) {
+            Selection::Profile { encrypted }
+        } else {
+            Selection::App {
+                follow_profile_links: true,
+            }
+        }
+    }
+
+    /// The transport container is not the selected source. Classify using the
+    /// original basename and parent, then resolve the file or store through
+    /// the mirror helpers (which reject traversal and symlinks).
+    fn mirrored_selections(root: &ScanRoot, source: &str) -> Vec<(ScanRoot, Selection)> {
+        let mut parts = source.rsplit(['/', '\\']).filter(|part| !part.is_empty());
+        let Some(leaf) = parts.next() else {
+            return Vec::new();
+        };
+        if matches!(
+            Path::new(leaf).extension().and_then(|ext| ext.to_str()),
+            Some("json" | "data")
+        ) {
+            let format = if let Some(encrypted) = parts.next().and_then(Self::profile_encryption) {
+                SourceFormat::Native { encrypted }
+            } else if Self::is_export_name(Some(leaf)) {
+                SourceFormat::Export
+            } else {
+                return Vec::new();
+            };
+            return root
+                .mirrored_file()
+                .map(|path| (root.with_path(path), Selection::File(format)))
+                .into_iter()
+                .collect();
+        }
+        if let Some(encrypted) = Self::profile_encryption(leaf) {
+            return root
+                .mirrored_store(&[leaf])
+                .map(|path| (root.with_path(path), Selection::Profile { encrypted }))
+                .into_iter()
+                .collect();
+        }
+        let stores: &[&[&str]] = &[
+            &["Library", "Application Support", "com.openai.chat"],
+            &["AppData", "Roaming", "com.openai.chat"],
+            &["com.openai.chat"],
+        ];
+        stores
+            .iter()
+            .filter_map(|store| {
+                root.mirrored_store(store).map(|path| {
+                    (
+                        root.with_path(path),
+                        Selection::App {
+                            follow_profile_links: false,
+                        },
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn source_roots(ctx: &ScanContext) -> Vec<(ScanRoot, Selection)> {
+        let mut roots = Vec::new();
+        if ctx.use_default_detection() {
+            let base = if Self::native_file_encryption(&ctx.data_dir).is_some()
                 || Self::is_export_path(&ctx.data_dir)
                 || Self::looks_like_base(&ctx.data_dir)
             {
-                vec![ScanRoot::local(ctx.data_dir.clone())]
-            } else if let Some(default_base) = Self::app_support_dir() {
-                vec![ScanRoot::local(default_base)]
+                Some(ctx.data_dir.clone())
             } else {
-                Vec::new()
+                Self::app_support_dir()
+            };
+            if let Some(base) = base {
+                let selection = Self::local_selection(&base);
+                roots.push((ScanRoot::local(base), selection));
             }
         } else {
-            let mut explicit = Vec::new();
             for root in &ctx.scan_roots {
+                if root.origin.is_remote()
+                    && let Some(source) = &root.mirrored_source_path
+                {
+                    roots.extend(Self::mirrored_selections(root, source));
+                    continue;
+                }
                 let mut candidates = Vec::new();
                 Self::append_explicit_roots(&mut candidates, &root.path);
-                explicit.extend(candidates.into_iter().map(|path| root.with_path(path)));
+                roots.extend(candidates.into_iter().map(|path| {
+                    let selection = Self::local_selection(&path);
+                    (root.with_path(path), selection)
+                }));
             }
-            explicit
-        };
+        }
 
         // Exact files and narrower stores own overlapping sources before
         // freshness filtering. A long directory alias must not steal ownership.
-        roots.sort_by_cached_key(|root| {
+        roots.sort_by_cached_key(|(root, _)| {
             (
                 std::cmp::Reverse(Self::source_identity(&root.path).components().count()),
                 root.path.clone(),
             )
         });
-        roots.dedup_by(|a, b| a.path == b.path);
+        roots.dedup_by(|(a, _), (b, _)| a.path == b.path);
         roots
     }
 
@@ -483,45 +565,56 @@ impl ChatGptConnector {
         &self,
         ctx: &ScanContext,
         excluded_paths: &[PathBuf],
-        on_source: &mut dyn FnMut(&ScanRoot, PathBuf, bool) -> Result<()>,
+        on_source: &mut dyn FnMut(&ScanRoot, PathBuf, SourceFormat) -> Result<()>,
     ) -> Result<()> {
         let mut seen_files = HashSet::new();
-        let mut visit_file = |root: &ScanRoot, path: PathBuf, is_encrypted: bool| {
-            if (is_encrypted && self.encryption_key.is_none())
+        let mut visit_file = |root: &ScanRoot, path: PathBuf, format: SourceFormat| {
+            if (matches!(format, SourceFormat::Native { encrypted: true })
+                && self.encryption_key.is_none())
                 || path_is_excluded(&path, excluded_paths)
                 || !seen_files.insert(Self::source_identity(&path))
                 || !file_modified_since(&path, ctx.since_ts)
             {
                 return Ok(());
             }
-            on_source(root, path, is_encrypted)
+            on_source(root, path, format)
         };
 
-        for root in Self::source_roots(ctx) {
+        for (root, selection) in Self::source_roots(ctx) {
             if !root.path.exists() || path_is_excluded(&root.path, excluded_paths) {
                 continue;
             }
-            if Self::is_export_path(&root.path) {
-                if root.path.is_file() {
-                    visit_file(&root, root.path.clone(), false)?;
+            let profiles = match selection {
+                Selection::File(format) => {
+                    if root.path.is_file() {
+                        visit_file(&root, root.path.clone(), format)?;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if let Some(is_encrypted) = Self::native_file_encryption(&root.path) {
-                if root.path.is_file() {
-                    visit_file(&root, root.path.clone(), is_encrypted)?;
+                Selection::Profile { encrypted } => {
+                    if !root.path.is_dir() {
+                        continue;
+                    }
+                    vec![(root.path.clone(), encrypted)]
                 }
-                continue;
-            }
-
-            for (dir_path, is_encrypted) in Self::find_conversation_dirs(&root.path) {
+                Selection::App {
+                    follow_profile_links,
+                } => Self::find_conversation_dirs(&root.path, follow_profile_links),
+            };
+            for (dir_path, is_encrypted) in profiles {
                 if path_is_excluded(&dir_path, excluded_paths)
                     || (is_encrypted && self.encryption_key.is_none())
                 {
                     continue;
                 }
                 for path in Self::conversation_files(&dir_path) {
-                    visit_file(&root, path, is_encrypted)?;
+                    visit_file(
+                        &root,
+                        path,
+                        SourceFormat::Native {
+                            encrypted: is_encrypted,
+                        },
+                    )?;
                 }
             }
         }
@@ -1268,7 +1361,7 @@ impl Connector for ChatGptConnector {
             tracing::warn!(path = %path.display(), %error, "ChatGPT source needs retry");
             first_failure.get_or_insert(error);
         };
-        self.visit_sources(ctx, &excluded_paths, &mut |root, path, is_encrypted| {
+        self.visit_sources(ctx, &excluded_paths, &mut |root, path, format| {
             let discovered = DiscoveredSourceFile::new(
                 "chatgpt",
                 root,
@@ -1278,7 +1371,7 @@ impl Connector for ChatGptConnector {
             )
             .with_fs_metadata();
             let snapshot = SourceSnapshot::capture(&discovered);
-            let is_export = Self::is_export_path(&path);
+            let is_encrypted = matches!(format, SourceFormat::Native { encrypted: true });
             if !hooks.should_scan(&discovered) {
                 return Ok(());
             }
@@ -1291,7 +1384,7 @@ impl Connector for ChatGptConnector {
                 }
             };
 
-            let emitted = if is_export {
+            let emitted = if format == SourceFormat::Export {
                 let export = match Self::read_export(&path) {
                     Ok(export) => export,
                     Err(error) => {
@@ -1441,7 +1534,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let base = dir.path().join("nonexistent");
 
-        let dirs = ChatGptConnector::find_conversation_dirs(&base);
+        let dirs = ChatGptConnector::find_conversation_dirs(&base, true);
         assert!(dirs.is_empty());
     }
 
@@ -1451,7 +1544,7 @@ mod tests {
         let conv_dir = dir.path().join("conversations-abc123");
         fs::create_dir_all(&conv_dir).unwrap();
 
-        let dirs = ChatGptConnector::find_conversation_dirs(&dir.path().to_path_buf());
+        let dirs = ChatGptConnector::find_conversation_dirs(dir.path(), true);
 
         assert_eq!(dirs.len(), 1);
         assert!(!dirs[0].1); // Not encrypted
@@ -1463,7 +1556,7 @@ mod tests {
         let conv_dir = dir.path().join("conversations-v2-abc123");
         fs::create_dir_all(&conv_dir).unwrap();
 
-        let dirs = ChatGptConnector::find_conversation_dirs(&dir.path().to_path_buf());
+        let dirs = ChatGptConnector::find_conversation_dirs(dir.path(), true);
 
         assert_eq!(dirs.len(), 1);
         assert!(dirs[0].1); // Encrypted
@@ -1475,7 +1568,7 @@ mod tests {
         let conv_dir = dir.path().join("conversations-v3-abc123");
         fs::create_dir_all(&conv_dir).unwrap();
 
-        let dirs = ChatGptConnector::find_conversation_dirs(&dir.path().to_path_buf());
+        let dirs = ChatGptConnector::find_conversation_dirs(dir.path(), true);
 
         assert_eq!(dirs.len(), 1);
         assert!(dirs[0].1); // Encrypted
@@ -1488,7 +1581,7 @@ mod tests {
         fs::create_dir_all(dir.path().join("conversations-v2-new")).unwrap();
         fs::create_dir_all(dir.path().join("other-folder")).unwrap();
 
-        let dirs = ChatGptConnector::find_conversation_dirs(&dir.path().to_path_buf());
+        let dirs = ChatGptConnector::find_conversation_dirs(dir.path(), true);
 
         assert_eq!(dirs.len(), 2);
         // One encrypted, one not
@@ -1504,7 +1597,7 @@ mod tests {
         fs::create_dir_all(dir.path().join("conversations-zed")).unwrap();
         fs::create_dir_all(dir.path().join("conversations-alpha")).unwrap();
 
-        let dirs = ChatGptConnector::find_conversation_dirs(&dir.path().to_path_buf());
+        let dirs = ChatGptConnector::find_conversation_dirs(dir.path(), true);
         assert_eq!(dirs.len(), 2);
 
         let names: Vec<_> = dirs
@@ -2265,7 +2358,7 @@ mod tests {
             let ctx = ScanContext::local_default(path.clone(), None);
             let roots = ChatGptConnector::source_roots(&ctx);
             assert_eq!(roots.len(), 1);
-            assert_eq!(roots[0].path, path);
+            assert_eq!(roots[0].0.path, path);
         }
     }
 
