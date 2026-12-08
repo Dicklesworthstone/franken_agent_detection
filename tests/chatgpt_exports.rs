@@ -1332,3 +1332,61 @@ fn interactive_replies_index_the_provider_markdown_and_preserve_tool_inputs() {
         }
     }
 }
+
+#[test]
+fn selected_export_bundles_find_only_their_own_shards() {
+    let temp = tempfile::tempdir().unwrap();
+    let bundle = temp.path().join("account-export");
+    fs::create_dir(&bundle).unwrap();
+    let first = bundle.join("conversations-000.json");
+    let second = bundle.join("conversations-001.json");
+    for (path, id) in [(&first, "one"), (&second, "two")] {
+        fs::write(path, serde_json::to_vec(&[simple(Some(id), id)]).unwrap()).unwrap();
+    }
+    fs::write(bundle.join("conversations-copy.json"), b"unrelated").unwrap();
+    write_export(
+        &bundle.join("attachments"),
+        &[simple(Some("other"), "Nested dump")],
+    );
+    assert!(connector().scan(&context(&bundle)).unwrap().is_empty());
+    for viewer in ["index.html", "chat.html"] {
+        let marker = bundle.join(viewer);
+        fs::write(&marker, b"viewer").unwrap();
+        for ctx in [
+            context(&bundle),
+            mirror_context(temp.path(), "/downloads/account-export"),
+        ] {
+            let connector = connector();
+            let discovered = connector.discover_source_files(&ctx).unwrap();
+            assert_eq!(
+                discovered
+                    .iter()
+                    .map(|source| &source.source_path)
+                    .collect::<Vec<_>>(),
+                [&first, &second]
+            );
+            let mut complete = Vec::new();
+            let mut ids = Vec::new();
+            connector
+                .scan_with_source_boundaries(
+                    &ctx,
+                    &mut SourceScanHooks {
+                        on_source_complete: Some(&mut |receipt| {
+                            complete.push(receipt.source.clone());
+                            Ok(())
+                        }),
+                        ..Default::default()
+                    },
+                    &mut |conv| {
+                        ids.push(conv.external_id.unwrap());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(ids, ["one", "two"]);
+            assert_eq!(complete, discovered);
+        }
+        assert!(connector().scan(&context(temp.path())).unwrap().is_empty());
+        fs::remove_file(marker).unwrap();
+    }
+}

@@ -351,6 +351,26 @@ impl ChatGptConnector {
         name == Some("conversations.json") || numbered_shard
     }
 
+    // Current account downloads include index.html; earlier downloads use chat.html.
+    // Only a selected bundle may discover loose shards. Never descend into attachments.
+    fn has_export_viewer(dir: &Path) -> bool {
+        ["chat.html", "index.html"]
+            .iter()
+            .any(|name| fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.is_file()))
+    }
+
+    fn export_members(dir: &Path) -> Result<Vec<PathBuf>> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if Self::is_export_name(entry.file_name().to_str()) && entry.file_type()?.is_file() {
+                files.push(entry.path());
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
     /// Enumerate only the immediate profile directories of a selected app.
     fn find_conversation_dirs(base: &Path, follow_profile_links: bool) -> Vec<(PathBuf, bool)> {
         let mut dirs = Vec::new();
@@ -405,7 +425,7 @@ impl ChatGptConnector {
             roots.push(base.to_path_buf());
             return;
         }
-        if Self::looks_like_base(base) {
+        if Self::looks_like_base(base) || Self::has_export_viewer(base) {
             roots.push(base.to_path_buf());
         }
 
@@ -490,7 +510,7 @@ impl ChatGptConnector {
             &["AppData", "Roaming", "com.openai.chat"],
             &["com.openai.chat"],
         ];
-        stores
+        let mut selections: Vec<_> = stores
             .iter()
             .filter_map(|store| {
                 root.mirrored_store(store).map(|path| {
@@ -502,7 +522,18 @@ impl ChatGptConnector {
                     )
                 })
             })
-            .collect()
+            .collect();
+        if let Some(dir) = root.mirrored_store(&[leaf])
+            && Self::has_export_viewer(&dir)
+        {
+            selections.push((
+                root.with_path(dir),
+                Selection::App {
+                    follow_profile_links: false,
+                },
+            ));
+        }
+        selections
     }
 
     fn source_roots(ctx: &ScanContext) -> Vec<(ScanRoot, Selection)> {
@@ -510,6 +541,7 @@ impl ChatGptConnector {
         if ctx.use_default_detection() {
             let base = if Self::native_file_encryption(&ctx.data_dir).is_some()
                 || Self::is_export_path(&ctx.data_dir)
+                || Self::has_export_viewer(&ctx.data_dir)
                 || Self::looks_like_base(&ctx.data_dir)
             {
                 Some(ctx.data_dir.clone())
@@ -599,7 +631,14 @@ impl ChatGptConnector {
                 }
                 Selection::App {
                     follow_profile_links,
-                } => Self::find_conversation_dirs(&root.path, follow_profile_links),
+                } => {
+                    if Self::has_export_viewer(&root.path) {
+                        for path in Self::export_members(&root.path)? {
+                            visit_file(&root, path, SourceFormat::Export)?;
+                        }
+                    }
+                    Self::find_conversation_dirs(&root.path, follow_profile_links)
+                }
             };
             for (dir_path, is_encrypted) in profiles {
                 if path_is_excluded(&dir_path, excluded_paths)

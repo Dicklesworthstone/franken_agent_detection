@@ -825,9 +825,10 @@ files enforce the 100 MiB limit during the read, before decryption.
 
 An explicitly selected `conversations.json` file or numbered shard such as
 `conversations-000.json` imports a plaintext ChatGPT export array. For split
-exports, pass each desired shard as a scan root. Discovery, freshness checks
-and completion receipts apply to each file independently. Selecting a directory
-does not discover unrelated exports. Native files within `conversations-*` retain their storage-version
+exports, select individual shards or the extracted account export directory containing
+`index.html` or `chat.html`. Directory scans read only the conversation JSON files
+at that level. Discovery, freshness checks and completion receipts apply to each
+shard independently, including when reading a mirrored export. Native files within `conversations-*` retain their storage-version
 rules, even when named `conversations.json`.
 
 ```rust
