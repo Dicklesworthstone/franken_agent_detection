@@ -1,4 +1,5 @@
-//! Read Cascade's opt-in plaintext transcript snapshots from its native store.
+//! Read Cascade hook transcripts and explicitly selected Download Trajectory exports.
+mod markdown;
 mod transcript;
 
 use std::collections::HashSet;
@@ -43,6 +44,9 @@ fn native_store(path: &Path) -> bool {
 }
 
 fn local_selection(path: &Path) -> Option<PathBuf> {
+    if markdown::is_export(path) {
+        return regular(path).then(|| path.to_owned());
+    }
     let store = Path::new(".windsurf/transcripts");
     if path.extension().is_some_and(|ext| ext == "jsonl") && path.parent().is_some_and(native_store)
     {
@@ -62,6 +66,12 @@ fn select(root: &ScanRoot) -> Option<PathBuf> {
     if root.mirrored_source_path.is_none() {
         return local_selection(&root.path);
     }
+    if let Some(file) = root
+        .mirrored_file()
+        .filter(|file| markdown::is_export(file))
+    {
+        return Some(file);
+    }
     // Cascade has a flat transcript directory. A file or unknown nested path
     // selected on the remote host must never promote the transport to a store.
     if let Some(suffix) = root.mirrored_source_suffix(&STORE)
@@ -80,7 +90,8 @@ fn sources(ctx: &ScanContext) -> Result<Vec<(ScanRoot, DiscoveredSourceFile)>> {
     let mut roots = ctx.scan_roots.clone();
     if ctx.use_default_detection() {
         let base = &ctx.data_dir;
-        let scoped = base.ends_with(".windsurf")
+        let scoped = (markdown::is_export(base) && !base.is_dir())
+            || base.ends_with(".windsurf")
             || base.ends_with(".windsurf/transcripts")
             || base
                 .parent()
@@ -150,7 +161,17 @@ impl Connector for WindsurfConnector {
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
-        Ok(sources(ctx)?.into_iter().map(|(_, file)| file).collect())
+        let mut confirmed = Vec::new();
+        let mut exports = HashSet::new();
+        for (root, source) in sources(ctx)? {
+            if markdown::admitted(&source)?
+                && (!markdown::is_export(&source.source_path)
+                    || exports.insert(markdown::external_id(&source.source_path, &root)))
+            {
+                confirmed.push(source);
+            }
+        }
+        Ok(confirmed)
     }
 
     fn scan(&self, ctx: &ScanContext) -> Result<Vec<NormalizedConversation>> {
@@ -184,16 +205,33 @@ impl Connector for WindsurfConnector {
         emit: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
         let mut failures = SourceFailures::default();
+        let mut exports = HashSet::new();
         for (root, source) in sources(ctx)? {
             let path = &source.source_path;
+            let is_export = markdown::is_export(path);
             let snapshot = SourceSnapshot::capture(&source);
+            match markdown::admitted(&source) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    failures.record(path, error);
+                    continue;
+                }
+            }
+            if is_export && !exports.insert(markdown::external_id(path, &root)) {
+                continue;
+            }
             if !hooks.should_scan(&source) {
                 continue;
             }
             ctx.tick();
             let read = snapshot.and_then(|snapshot| {
                 snapshot.check(path)?;
-                let messages = transcript::read(path, ctx)?;
+                let messages = if is_export {
+                    markdown::read(path, ctx)?
+                } else {
+                    transcript::read(path, ctx)?
+                };
                 snapshot.check(path)?;
                 Ok((snapshot, messages))
             });
@@ -214,13 +252,17 @@ impl Connector for WindsurfConnector {
                 .map(|line| line.trim().chars().take(120).collect());
             let mut conversation = NormalizedConversation {
                 agent_slug: "windsurf".into(),
-                external_id: path.file_stem().and_then(|s| s.to_str()).map(str::to_owned),
+                external_id: if is_export {
+                    Some(markdown::external_id(path, &root))
+                } else {
+                    path.file_stem().and_then(|s| s.to_str()).map(str::to_owned)
+                },
                 title,
                 workspace: None,
                 source_path: path.clone(),
                 started_at: messages.iter().filter_map(|m| m.created_at).min(),
                 ended_at: messages.iter().filter_map(|m| m.created_at).max(),
-                metadata: json!({"origin":root.origin, "source":"cascade_transcript"}),
+                metadata: json!({"origin":root.origin, "source": if is_export {"cascade_markdown_export"} else {"cascade_transcript"}}),
                 messages,
             };
             root.apply_workspace_rewrite(&mut conversation);
