@@ -12,9 +12,10 @@ use super::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks,
 };
+use super::source_read::{BudgetReader, SourceFailures, SourceSnapshot};
 use super::utils::{
     dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, extract_content_part,
-    path_is_excluded,
+    path_is_excluded, read_capped,
 };
 use super::{
     Connector, extract_invocations_from_content_blocks, file_modified_since, flatten_content,
@@ -780,38 +781,13 @@ fn scan_claude_with_callback_with_exclusions(
         on_conversation,
         excluded_paths,
         hooks,
-        &mut |path| fs::File::open(path).map(BufReader::new),
-        &mut |path| fs::read_to_string(path),
+        &mut |path| {
+            let file = fs::File::open(path)?;
+            let length = file.metadata()?.len();
+            Ok(BufReader::new(BudgetReader::new(file, length)))
+        },
+        &mut read_capped,
     )
-}
-
-/// Retain one original error and a count, rather than buffering failures for
-/// an entire corpus. Callback failures bypass this source-only recovery.
-#[derive(Default)]
-struct SourceReadFailures {
-    first: Option<anyhow::Error>,
-    count: usize,
-}
-
-impl SourceReadFailures {
-    fn record(&mut self, path: &Path, operation: &str, error: io::Error) {
-        tracing::warn!(path = %path.display(), %error, operation, "claude_code skipping unreadable source");
-        self.count += 1;
-        if self.first.is_none() {
-            self.first =
-                Some(anyhow::Error::new(error).context(format!("{operation} {}", path.display())));
-        }
-    }
-
-    fn finish(self) -> Result<()> {
-        match self.first {
-            Some(error) => Err(error.context(format!(
-                "Claude Code scan could not read {} source(s)",
-                self.count
-            ))),
-            None => Ok(()),
-        }
-    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -821,7 +797,7 @@ fn scan_claude_with_readers<R: BufRead>(
     excluded_paths: &[PathBuf],
     hooks: &mut SourceScanHooks<'_>,
     open_jsonl: &mut impl FnMut(&Path) -> io::Result<R>,
-    read_json: &mut impl FnMut(&Path) -> io::Result<String>,
+    read_json: &mut impl FnMut(&Path) -> io::Result<Option<String>>,
 ) -> Result<()> {
     let roots = ClaudeCodeConnector::source_roots(ctx);
     // Overlapping explicit roots (or a symlinked CLAUDE_CONFIG_DIR aliasing
@@ -830,7 +806,7 @@ fn scan_claude_with_readers<R: BufRead>(
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
 
     let mut file_count = 0;
-    let mut read_failures = SourceReadFailures::default();
+    let mut read_failures = SourceFailures::default();
 
     for selection in roots {
         let root = &selection.root;
@@ -877,6 +853,7 @@ fn scan_claude_with_readers<R: BufRead>(
                 true,
             )
             .with_fs_metadata();
+            let snapshot = SourceSnapshot::capture(&discovered);
             if !hooks.should_scan(&discovered) {
                 tracing::debug!(
                     path = %path.display(),
@@ -885,7 +862,17 @@ fn scan_claude_with_readers<R: BufRead>(
                 continue;
             }
             ctx.tick();
-            let file_size_bytes = fs::metadata(&path).ok().map(|metadata| metadata.len());
+            let snapshot = match snapshot.and_then(|snapshot| {
+                snapshot.check(&path)?;
+                Ok(snapshot)
+            }) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    read_failures.record(&path, error);
+                    continue;
+                }
+            };
+            let file_size_bytes = discovered.size_bytes;
             let compact_message_extra =
                 ClaudeCodeConnector::should_compact_large_message_extra(file_size_bytes);
             if compact_message_extra {
@@ -935,7 +922,7 @@ fn scan_claude_with_readers<R: BufRead>(
                 let reader = match open_jsonl(&path) {
                     Ok(reader) => reader,
                     Err(error) => {
-                        read_failures.record(&path, "open", error);
+                        read_failures.record(&path, error.into());
                         continue;
                     }
                 };
@@ -950,7 +937,7 @@ fn scan_claude_with_readers<R: BufRead>(
                     let val = match value_res {
                         Ok(val) => val,
                         Err(error) => {
-                            read_failures.record(&path, "read", error);
+                            read_failures.record(&path, error.into());
                             // Never emit or certify an incompletely read source.
                             continue 'sources;
                         }
@@ -1062,23 +1049,20 @@ fn scan_claude_with_readers<R: BufRead>(
                 }
                 crate::types::reindex_messages(&mut messages);
             } else {
-                if let Ok(metadata) = fs::metadata(&path)
-                    && metadata.len() > 100 * 1024 * 1024
-                {
-                    tracing::debug!(
-                        path = %path.display(),
-                        size_bytes = metadata.len(),
-                        "skipping large file (>100MB)"
-                    );
-                    continue;
-                }
-
                 let content_string = match read_json(&path) {
                     Ok(content) => content,
                     Err(error) => {
-                        read_failures.record(&path, "read", error);
+                        read_failures.record(&path, error.into());
                         continue;
                     }
+                };
+                if let Err(error) = snapshot.check(&path) {
+                    read_failures.record(&path, error);
+                    continue;
+                }
+                let Some(content_string) = content_string else {
+                    tracing::debug!(path = %path.display(), "skipping large file (>100 MiB)");
+                    continue;
                 };
                 let val: Value = match serde_json::from_str(&content_string) {
                     Ok(v) => v,
@@ -1189,6 +1173,10 @@ fn scan_claude_with_readers<R: BufRead>(
                 crate::types::reindex_messages(&mut messages);
             }
 
+            if let Err(error) = snapshot.check(&path) {
+                read_failures.record(&path, error);
+                continue;
+            }
             if messages.is_empty() {
                 if file_count <= 3 {
                     tracing::debug!(path = %path.display(), "claude_code no messages extracted");
@@ -1246,14 +1234,8 @@ fn scan_claude_with_readers<R: BufRead>(
             root.apply_workspace_rewrite(&mut conv);
             on_conversation(conv)?;
 
-            // Source complete: the (single) conversation derived from this
-            // transcript was delivered. Suppressed when the file changed
-            // while it was being parsed — the host must re-observe it.
-            if discovered.fs_metadata_changed() {
-                tracing::debug!(
-                    path = %path.display(),
-                    "claude_code source changed during parse; completion withheld"
-                );
+            if let Err(error) = snapshot.check(&path) {
+                read_failures.record(&path, error);
             } else {
                 hooks.complete(&SourceCompletion {
                     source: discovered,
@@ -1264,7 +1246,7 @@ fn scan_claude_with_readers<R: BufRead>(
         }
     }
 
-    read_failures.finish()
+    read_failures.finish("Claude Code")
 }
 
 impl Connector for ClaudeCodeConnector {

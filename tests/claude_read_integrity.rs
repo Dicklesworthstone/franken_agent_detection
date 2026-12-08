@@ -185,3 +185,74 @@ fn callback_errors_stop_immediately_even_after_a_deferred_source_failure() {
         }
     }
 }
+
+#[test]
+fn changed_sources_require_retry_and_only_healthy_siblings_complete() {
+    for extension in ["jsonl", "json"] {
+        for during_delivery in [false, true] {
+            let fixture = Fixture::new(&[&format!("a-changing.{extension}"), "b-healthy.jsonl"]);
+            let path = &fixture.files[0];
+            let original = if extension == "json" {
+                r#"{"messages":[{"role":"user","content":"old prompt"}]}"#
+            } else {
+                r#"{"type":"user","message":{"role":"user","content":"old prompt"}}"#
+            };
+            fs::write(path, original).unwrap();
+            let replace = || {
+                let modified = fs::metadata(path).unwrap().modified().unwrap();
+                fs::rename(path, path.with_extension("old")).unwrap();
+                fs::write(path, original.replace("old prompt", "new prompt")).unwrap();
+                // Keep the ledger timestamp and byte count identical on Unix.
+                if cfg!(unix) {
+                    fs::File::options()
+                        .write(true)
+                        .open(path)
+                        .unwrap()
+                        .set_modified(modified)
+                        .unwrap();
+                } else {
+                    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+                    io::Write::write_all(&mut file, b"\n").unwrap();
+                }
+            };
+            let mut delivered = Vec::new();
+            let mut completed = Vec::new();
+            let connector = ClaudeCodeConnector::new();
+            let error = connector
+                .scan_with_source_boundaries(
+                    &fixture.ctx,
+                    &mut SourceScanHooks {
+                        should_scan_source: Some(&mut |source| {
+                            if !during_delivery && source.source_path == *path {
+                                replace();
+                            }
+                            true
+                        }),
+                        on_source_complete: Some(&mut |completion| {
+                            completed.push(completion.source.source_path.clone());
+                            Ok(())
+                        }),
+                    },
+                    &mut |conversation| {
+                        if during_delivery && conversation.source_path == *path {
+                            replace();
+                        }
+                        delivered.push(conversation.messages[0].content.clone());
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("changed"));
+            if during_delivery {
+                assert_eq!(delivered, ["old prompt", "healthy prompt"]);
+            } else {
+                assert_eq!(delivered, ["healthy prompt"]);
+            }
+            assert_eq!(completed, [fixture.files[1].clone()]);
+            assert_eq!(
+                connector.scan(&fixture.ctx).unwrap()[0].messages[0].content,
+                "new prompt"
+            );
+        }
+    }
+}
