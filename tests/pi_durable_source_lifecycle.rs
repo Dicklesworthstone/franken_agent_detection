@@ -692,3 +692,125 @@ fn replaced_primary_and_documents_cannot_complete_after_delivery() {
         }
     }
 }
+
+#[test]
+fn byte_damage_in_a_later_commit_preserves_the_last_committed_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let connector = PiDurableConnector::new();
+    for (tail, diagnostic) in [
+        (
+            &b"{\"format\":1,\"text\":\"\xe2\x82"[..],
+            "torn_final_marker",
+        ),
+        (&b"\xff\n"[..], "corrupt_marker"),
+    ] {
+        let (main, doc) = store(temp.path());
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&main)
+            .unwrap()
+            .write_all(tail)
+            .unwrap();
+        // The component can also be interrupted in the middle of writing a
+        // metadata record. Only the confirmed, newline-terminated base counts.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&doc)
+            .unwrap()
+            .write_all(b"{\"text\":\"\xe2")
+            .unwrap();
+        if diagnostic == "corrupt_marker" {
+            append(
+                &main,
+                &json!({"type":"commit","format":1,"seq":3,"writes":[
+                    {"type":"entry","value":{"id":11,"conversationId":1,"kind":"pi.user","model":[
+                        {"role":"user","content":"after corruption","timestamp":NEW}]}}
+                ]}),
+            );
+        }
+        let ctx = context(&main, None);
+        assert_eq!(connector.discover_source_files(&ctx).unwrap().len(), 2);
+        let mut delivered = Vec::new();
+        connector
+            .scan_with_source_boundaries(
+                &ctx,
+                &mut SourceScanHooks {
+                    should_scan_source: None,
+                    on_source_complete: Some(&mut |_| {
+                        panic!("a damaged main log cannot authorize a receipt")
+                    }),
+                },
+                &mut |c| {
+                    delivered.push(c);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].messages.len(), 1);
+        assert_eq!(delivered[0].messages[0].content, "durable question");
+        assert_eq!(
+            delivered[0].workspace.as_deref(),
+            Some(Path::new("/remote/original"))
+        );
+        let diagnostics = connector.store_diagnostics(&ctx);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, diagnostic);
+    }
+}
+
+#[test]
+fn discovery_admits_large_first_commits_and_replays_their_full_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let (main, _) = store(temp.path());
+    let large_prompt = "long prompt ".repeat(100_000);
+    let mut marker: Value = serde_json::from_slice(&fs::read(&main).unwrap()).unwrap();
+    marker["writes"][2]["value"]["model"][0]["content"] = json!(large_prompt);
+    fs::write(&main, format!("\u{feff}\n{marker}\r\n")).unwrap();
+    let connector = PiDurableConnector::new();
+    for selection in [temp.path(), main.as_path()] {
+        let ctx = context(selection, None);
+        assert_eq!(
+            connector.discover_source_files(&ctx).unwrap()[0].source_path,
+            main
+        );
+        let conversations = connector.scan(&ctx).unwrap();
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].messages[0].content, large_prompt);
+    }
+}
+
+#[test]
+fn invalid_transactions_never_publish_part_of_a_batch_or_a_later_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let connector = PiDurableConnector::new();
+    let entry = json!({"type":"entry","value":{"id":11,"conversationId":1,"kind":"pi.user",
+        "model":[{"role":"user","content":"uncommitted","timestamp":NEW}]}});
+    for invalid in [
+        json!({"format":1,"type":"commit","seq":1,"writes":[entry]}),
+        json!({"format":1,"type":"commit","seq":2,"writes":[entry,
+            {"type":"document.change","id":2,"ordinal":-1}]}),
+        json!({"type":"commit","seq":2,"writes":[entry]}),
+    ] {
+        let (main, _) = store(temp.path());
+        append(&main, &invalid);
+        append(
+            &main,
+            &json!({"format":1,"type":"commit","seq":4,"writes":[entry]}),
+        );
+        let ctx = context(&main, None);
+        let convs = connector.scan(&ctx).unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].messages.len(), 1);
+        assert_eq!(convs[0].messages[0].content, "durable question");
+        assert_eq!(connector.store_diagnostics(&ctx)[0].code, "corrupt_marker");
+    }
+    let (main, _) = store(temp.path());
+    append(
+        &main,
+        &json!({"format":1,"type":"commit","seq":4,"writes":[entry]}),
+    );
+    let ctx = context(&main, None);
+    assert_eq!(connector.scan(&ctx).unwrap()[0].messages.len(), 2);
+    assert!(connector.store_diagnostics(&ctx).is_empty());
+}

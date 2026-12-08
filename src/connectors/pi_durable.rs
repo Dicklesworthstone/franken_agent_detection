@@ -66,8 +66,8 @@ use super::scan::{
 use super::source_read::SourceSnapshot;
 use super::sqlite_source::SqliteSource;
 use super::utils::{
-    dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, read_capped,
-    unwrap_skill_invocations,
+    MAX_SCAN_FILE_BYTES, dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded,
+    read_capped_bytes, unwrap_skill_invocations,
 };
 use super::{Connector, file_modified_since, franken_detection_for_connector};
 use crate::types::{
@@ -386,22 +386,39 @@ fn collect_default_layout(root: &ScanRoot, out: &mut Vec<StoreCandidate>) {
 /// version, so newer stores are reported rather than silently ignored).
 fn looks_like_jsonl_store(main: &Path) -> bool {
     use std::io::{BufRead, BufReader, Read};
+    #[derive(serde::Deserialize)]
+    struct Marker {
+        #[serde(rename = "type")]
+        kind: String,
+        #[serde(rename = "format")]
+        _format: i64,
+        #[serde(rename = "writes")]
+        _writes: Vec<serde::de::IgnoredAny>,
+    }
+
     let Ok(file) = std::fs::File::open(main) else {
         return false;
     };
-    // Markers can be large; cap the sniff so a stray huge file is not slurped.
-    let mut first = String::new();
-    if BufReader::new(file.take(1 << 20))
-        .read_line(&mut first)
-        .is_err()
-    {
-        return false;
+    // The first commit may contain entire messages. Use the same budget as
+    // replay, but only deserialize the envelope during discovery.
+    let mut reader = BufReader::new(file.take(MAX_SCAN_FILE_BYTES + 1));
+    let mut line = String::new();
+    let mut bytes = 0;
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            return false;
+        };
+        bytes += n as u64;
+        if n == 0 || bytes > MAX_SCAN_FILE_BYTES {
+            return false;
+        }
+        let record = line.trim_start_matches('\u{feff}').trim();
+        if !record.is_empty() {
+            return serde_json::from_str::<Marker>(record)
+                .is_ok_and(|marker| marker.kind == "commit");
+        }
     }
-    serde_json::from_str::<Value>(first.trim()).is_ok_and(|v| {
-        v.get("type").and_then(Value::as_str) == Some("commit")
-            && v.get("format").is_some_and(Value::is_i64)
-            && v.get("writes").is_some_and(Value::is_array)
-    })
 }
 
 /// Expand one explicit scan root: a store file, a store directory, an agent
@@ -606,6 +623,29 @@ fn as_i64(value: Option<&Value>) -> Option<i64> {
     value.and_then(Value::as_i64)
 }
 
+// The format-1 writer validates every operation before applying any of a
+// marker's writes (packages/durable/src/storage/jsonl/storage.ts).
+fn wire_integer(value: Option<&Value>) -> Option<i64> {
+    const MAX_SAFE_INTEGER: i64 = (1_i64 << 53) - 1;
+    as_i64(value).filter(|n| (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(n))
+}
+
+fn valid_main_operation(write: &Value) -> bool {
+    let id = |path| wire_integer(write.pointer(path)).is_some();
+    let ordinal = || wire_integer(write.get("ordinal")).is_some_and(|n| n >= 0);
+    match write.get("type").and_then(Value::as_str) {
+        Some("conversation" | "entry" | "submission") => id("/value/id"),
+        Some("task") => {
+            id("/value/id")
+                && write.pointer("/value/state/status").and_then(Value::as_str) == Some("terminal")
+        }
+        Some("document.retire") => id("/id"),
+        Some("task.sidecar" | "document.change") => id("/id") && ordinal(),
+        Some("document.create") => id("/record/id") && ordinal(),
+        _ => false,
+    }
+}
+
 /// Read the committed primary log. Discovery retains only document identities;
 /// scanning also retains transcript records, without reading unrelated sidecars.
 #[allow(clippy::too_many_lines)]
@@ -613,7 +653,7 @@ fn read_jsonl_main(
     main: &Path,
     retain_transcript: bool,
 ) -> Result<(DurableStore, BTreeMap<i64, AgentDocument>)> {
-    let content = read_capped(main)
+    let content = read_capped_bytes(main)
         .map_err(|error| {
             anyhow::Error::new(error).context(format!(
                 "failed to read durable main log {}",
@@ -629,21 +669,24 @@ fn read_jsonl_main(
 
     // Only newline-terminated lines are complete; the final segment (if any)
     // is a torn, unacknowledged append.
-    let mut segments: Vec<&str> = content.split('\n').collect();
-    let torn_tail = segments.pop().unwrap_or_default();
-    if !torn_tail.trim().is_empty() {
+    let mut segments = content.split(|byte| *byte == b'\n');
+    let torn_tail = segments.next_back().unwrap_or_default();
+    if !std::str::from_utf8(torn_tail).is_ok_and(|tail| tail.trim().is_empty()) {
         store.notes.push(note(
             "torn_final_marker",
             "main.jsonl ends with an incomplete marker; that commit is ignored",
         ));
     }
 
-    for (index, line) in segments.iter().enumerate() {
-        let line = line.trim_start_matches('\u{feff}').trim();
-        if line.is_empty() {
+    let mut previous_seq = 0;
+    for (index, bytes) in segments.enumerate() {
+        let line = std::str::from_utf8(bytes)
+            .ok()
+            .map(|line| line.trim_start_matches('\u{feff}').trim());
+        if line == Some("") {
             continue;
         }
-        let Ok(marker) = serde_json::from_str::<Value>(line) else {
+        let Some(marker) = line.and_then(|line| serde_json::from_str::<Value>(line).ok()) else {
             store.notes.push(note(
                 "corrupt_marker",
                 format!(
@@ -654,7 +697,7 @@ fn read_jsonl_main(
             break;
         };
         let format = as_i64(marker.get("format"));
-        if format != Some(SUPPORTED_JSONL_FORMAT) {
+        if format.is_some_and(|version| version != SUPPORTED_JSONL_FORMAT) {
             return Err(StoreError::UnsupportedVersion(format!(
                 "main.jsonl line {} has format {:?}; only format {SUPPORTED_JSONL_FORMAT} is supported",
                 index + 1,
@@ -663,7 +706,7 @@ fn read_jsonl_main(
             .into());
         }
         let (Some(seq), Some(writes)) = (
-            as_i64(marker.get("seq")),
+            wire_integer(marker.get("seq")),
             marker.get("writes").and_then(Value::as_array),
         ) else {
             store.notes.push(note(
@@ -675,7 +718,11 @@ fn read_jsonl_main(
             ));
             break;
         };
-        if marker.get("type").and_then(Value::as_str) != Some("commit") {
+        if format.is_none()
+            || marker.get("type").and_then(Value::as_str) != Some("commit")
+            || seq <= previous_seq
+            || !writes.iter().all(valid_main_operation)
+        {
             store.notes.push(note(
                 "corrupt_marker",
                 format!(
@@ -685,6 +732,8 @@ fn read_jsonl_main(
             ));
             break;
         }
+
+        previous_seq = seq;
 
         for write in writes {
             match write.get("type").and_then(Value::as_str) {
@@ -847,13 +896,13 @@ fn latest_confirmed_base(
     id: i64,
     doc: &AgentDocument,
 ) -> Result<Option<ConfirmedBase>> {
-    let content = read_capped(sidecar)?
+    let content = read_capped_bytes(sidecar)?
         .ok_or_else(|| anyhow!("{} is over the scan size cap", sidecar.display()))?;
     let mut best: Option<((i64, i64), Value)> = None;
-    let mut segments: Vec<&str> = content.split('\n').collect();
-    segments.pop(); // torn or empty tail: never confirmed
+    let mut segments = content.split(|byte| *byte == b'\n');
+    segments.next_back(); // torn or empty tail: never confirmed
     for line in segments {
-        let Ok(record) = serde_json::from_str::<Value>(line.trim()) else {
+        let Ok(record) = serde_json::from_slice::<Value>(line.trim_ascii()) else {
             continue;
         };
         let (Some(seq), Some(ordinal)) = (as_i64(record.get("seq")), as_i64(record.get("ordinal")))
