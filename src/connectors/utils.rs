@@ -751,6 +751,14 @@ pub(super) fn extract_content_part(item: &serde_json::Value) -> Option<String> {
 pub fn extract_invocations_from_content_blocks(
     val: &serde_json::Value,
 ) -> Vec<crate::types::NormalizedInvocation> {
+    extract_typed_tool_invocations(val, false)
+}
+
+/// Claude also records server tools alongside client tool invocations.
+pub(super) fn extract_typed_tool_invocations(
+    val: &serde_json::Value,
+    include_server_tools: bool,
+) -> Vec<crate::types::NormalizedInvocation> {
     let Some(arr) = val.as_array() else {
         return Vec::new();
     };
@@ -758,7 +766,9 @@ pub fn extract_invocations_from_content_blocks(
     let mut invocations = Vec::new();
     for item in arr {
         let item_type = item.get("type").and_then(|v| v.as_str());
-        if item_type != Some("tool_use") {
+        if item_type != Some("tool_use")
+            && !(include_server_tools && item_type == Some("server_tool_use"))
+        {
             continue;
         }
 

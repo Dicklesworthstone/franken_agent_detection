@@ -15,15 +15,16 @@ use super::scan::{
 use super::source_read::{BudgetReader, SourceFailures, SourceSnapshot};
 use super::utils::{
     dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, extract_content_part,
-    path_is_excluded, read_capped,
+    extract_typed_tool_invocations, path_is_excluded, read_capped,
 };
 use super::{
-    Connector, extract_invocations_from_content_blocks, file_modified_since, flatten_content,
-    franken_detection_for_connector, parse_timestamp, unwrap_skill_invocations,
+    Connector, file_modified_since, flatten_content, franken_detection_for_connector,
+    parse_timestamp, unwrap_skill_invocations,
 };
 use crate::types::{DetectionResult, NormalizedConversation, NormalizedMessage};
 
 mod mirror;
+mod server_tools;
 use mirror::SessionRoot;
 
 #[cfg(test)]
@@ -576,7 +577,7 @@ impl ClaudeCodeConnector {
 /// Claude exposes readable thinking separately from opaque signatures and
 /// redacted blocks. Preserve it in physical content order without changing
 /// generic content projection for the other providers.
-fn flatten_claude_content(value: &Value) -> String {
+fn flatten_claude_content(value: &Value, assistant: bool) -> String {
     let Some(blocks) = value.as_array() else {
         return flatten_content(value);
     };
@@ -588,6 +589,8 @@ fn flatten_claude_content(value: &Value) -> String {
                 .and_then(Value::as_str)
                 .filter(|text| !text.trim().is_empty())
                 .map(|text| format!("[Thinking] {text}"))
+        } else if assistant {
+            server_tools::text(block).or_else(|| extract_content_part(block))
         } else {
             extract_content_part(block)
         };
@@ -652,7 +655,16 @@ fn image_label(count: usize) -> String {
 /// Keep the image on its owning message. The envelope can contain a second
 /// full copy under toolUseResult, so never copy it into media-turn extras.
 fn project_message(raw: &Value, role: &str, content: Option<&Value>) -> (String, Option<Value>) {
-    let mut text = content.map(flatten_claude_content).unwrap_or_default();
+    let mut text = content
+        .map(|v| flatten_claude_content(v, role == "assistant"))
+        .unwrap_or_default();
+    if role == "assistant"
+        && let Some(extra) = content
+            .and_then(Value::as_array)
+            .and_then(|blocks| server_tools::extra(raw, blocks))
+    {
+        return (text, Some(extra));
+    }
     let Some(parts) = content.and_then(Value::as_array).filter(|_| role == "user") else {
         return (text, None);
     };
@@ -1030,7 +1042,7 @@ fn scan_claude_with_readers<R: BufRead>(
                         .get("message")
                         .and_then(|m| m.get("content"))
                         .or_else(|| val.get("content"));
-                    let (content_str, image_extra) = project_message(&val, role, content_val);
+                    let (content_str, projected_extra) = project_message(&val, role, content_val);
 
                     push_tool_results(content_val, created, &mut messages);
 
@@ -1043,8 +1055,9 @@ fn scan_claude_with_readers<R: BufRead>(
                         .and_then(|m| m.get("model"))
                         .and_then(|v| v.as_str())
                         .map(String::from);
-                    let mut invocations =
-                        content_val.map_or_else(Vec::new, extract_invocations_from_content_blocks);
+                    let mut invocations = content_val.map_or_else(Vec::new, |v| {
+                        extract_typed_tool_invocations(v, role == "assistant")
+                    });
                     unwrap_skill_invocations(&mut invocations);
 
                     messages.push(NormalizedMessage {
@@ -1053,7 +1066,7 @@ fn scan_claude_with_readers<R: BufRead>(
                         author,
                         created_at: created,
                         content: content_str,
-                        extra: if let Some(extra) = image_extra {
+                        extra: if let Some(extra) = projected_extra {
                             extra
                         } else if compact_message_extra {
                             ClaudeCodeConnector::compact_message_extra(&val)
@@ -1149,14 +1162,16 @@ fn scan_claude_with_readers<R: BufRead>(
                             .or_else(|| item.get("content"))
                             .or_else(|| item.get("text"));
                         push_tool_results(content_val, created, &mut messages);
-                        let (content_str, image_extra) = project_message(item, role, content_val);
+                        let (content_str, projected_extra) =
+                            project_message(item, role, content_val);
 
                         if content_str.trim().is_empty() {
                             continue;
                         }
 
-                        let mut invocations = content_val
-                            .map_or_else(Vec::new, extract_invocations_from_content_blocks);
+                        let mut invocations = content_val.map_or_else(Vec::new, |v| {
+                            extract_typed_tool_invocations(v, role == "assistant")
+                        });
                         unwrap_skill_invocations(&mut invocations);
 
                         messages.push(NormalizedMessage {
@@ -1169,7 +1184,7 @@ fn scan_claude_with_readers<R: BufRead>(
                                 .map(String::from),
                             created_at: created,
                             content: content_str,
-                            extra: if let Some(extra) = image_extra {
+                            extra: if let Some(extra) = projected_extra {
                                 extra
                             } else if compact_message_extra {
                                 ClaudeCodeConnector::compact_message_extra(item)

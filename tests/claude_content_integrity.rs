@@ -448,3 +448,77 @@ fn native_renames_take_precedence_over_generated_session_titles() {
     records.push(json!({"type":"custom-title","customTitle":""}));
     assert_eq!(title(&records), "Later generated name");
 }
+
+#[test]
+fn assistant_server_tool_activity_preserves_links_order_and_usage_without_opaque_payloads() {
+    // Claude Code #63553 records a call and result in independent assistant rows.
+    let search = reply(json!([
+        {"type":"text","text":"Look this up."},
+        {"type":"tool_use","name":"Read","id":"client-1","input":{"file_path":"notes"}},
+        {"type":"server_tool_use","name":"web_search","id":"search-1","input":{"query":"palette"}},
+        {"type":"web_search_tool_result","tool_use_id":"search-1","content":[
+            {"type":"web_search_result","title":"Color reference","url":"https://example.org/colors","encrypted_content":"opaque-payload"}]},
+        {"type":"text","text":"Done."}
+    ]));
+    let advisor =
+        reply(json!([{"type":"server_tool_use","name":"advisor","id":"advisor-1","input":{}}]));
+    let advice = reply(
+        json!([{"type":"advisor_tool_result","tool_use_id":"advisor-1","content":{"type":"advisor_result","text":"Use the second palette."}}]),
+    );
+    let private = reply(
+        json!([{"type":"advisor_tool_result","tool_use_id":"advisor-2","content":{"type":"advisor_redacted_result","encrypted_content":"opaque-payload"}}]),
+    );
+    let fetched = reply(
+        json!([{"type":"web_fetch_tool_result","tool_use_id":"fetch-1","content":{"type":"web_fetch_result","url":"https://example.org/doc","content":{"type":"document","title":"Reference","source":{"type":"base64","data":"opaque-payload"}}}}]),
+    );
+    let error = reply(
+        json!([{"type":"web_search_tool_result","tool_use_id":"search-2","content":{"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"}}]),
+    );
+    let rows = [search, advisor, advice, private, fetched, error];
+    for (jsonl, compact) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (_dir, ctx) = fixture(&rows, jsonl, compact);
+        let conv = one_conversation(&ctx);
+        assert_eq!(conv.messages.len(), 6);
+        let search = &conv.messages[0];
+        assert_eq!(
+            search.content,
+            "Look this up.\n[Tool: Read - notes]\n[Tool: web_search] palette\nColor reference\nhttps://example.org/colors\nDone."
+        );
+        assert_eq!(search.invocations.len(), 2);
+        assert_eq!(search.invocations[1].name, "web_search");
+        assert_eq!(search.invocations[1].call_id.as_deref(), Some("search-1"));
+        assert_eq!(
+            search.invocations[1].arguments.as_ref().unwrap()["query"],
+            "palette"
+        );
+        let usage = extract_tokens_for_agent(
+            &conv.agent_slug,
+            &search.extra,
+            &search.content,
+            &search.role,
+        );
+        assert_eq!(usage.tool_call_count, 2);
+        assert_eq!(usage.total_tokens(), Some(175));
+        assert_eq!(
+            search.extra["cass"]["server_tool_results"][0],
+            json!({"type":"web_search_tool_result","block_index":3,"tool_use_id":"search-1"})
+        );
+        assert_eq!(conv.messages[1].invocations[0].name, "advisor");
+        assert_eq!(conv.messages[2].content, "Use the second palette.");
+        assert_eq!(
+            conv.messages[2].extra["cass"]["server_tool_results"][0]["tool_use_id"],
+            "advisor-1"
+        );
+        assert_eq!(conv.messages[3].content, "[Redacted advisor result]");
+        assert_eq!(
+            conv.messages[4].content,
+            "https://example.org/doc\nReference"
+        );
+        assert_eq!(conv.messages[5].content, "[Tool error: max_uses_exceeded]");
+        for msg in &conv.messages {
+            assert!(!msg.content.contains("opaque-payload"));
+            assert!(!msg.extra.to_string().contains("opaque-payload"));
+            assert_eq!(msg.extra["cass"]["message_id"], "reply-1");
+        }
+    }
+}
