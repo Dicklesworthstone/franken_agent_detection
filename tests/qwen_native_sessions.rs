@@ -845,8 +845,8 @@ fn workspace_agent_record(id: &str, parent: Option<&str>, subtype: &str, payload
     value
 }
 
-// QwenLM/qwen-code 8f944a0, chatRecordingService.recordAgentMessage /
-// recordAgentMention and acp-bridge's createAgentRecordTranscriptUpdate.
+// QwenLM/qwen-code 8f944a0, recordExternalAgentRecordStrict and
+// createAgentRecordTranscriptUpdate.
 #[test]
 fn workspace_agent_replay_recovers_authored_roles_mentions_and_run_identity() {
     let author = json!({ "agentId": "worker-1", "name": "Reviewer" });
@@ -932,4 +932,76 @@ fn workspace_agent_terminal_outcomes_do_not_resurrect_hidden_envelopes() {
         ["Worker exited", "Agent run cancelled.", "Agent run offline.", "No action needed.", "Ordinary reply"],
     );
     assert_eq!(conversation.messages[3].extra["cass"]["squad_outcome"], "no_action");
+}
+
+#[test]
+fn native_user_media_survives_in_order_without_copying_binary_payloads() {
+    let inline = json!({ "inlineData": { "mimeType": "image/png", "data": "BINARY-PAYLOAD" } });
+    let first = record("image", None, "user", std::slice::from_ref(&inline));
+    let second = record("mixed", Some("image"), "user", &[
+        json!({ "text": "Compare" }), inline, json!({ "text": "with yesterday" }),
+    ]);
+    let mut upload = text_record("upload", Some("mixed"), "user", "transport envelope");
+    upload["systemPayload"] = json!({
+        "hookContext": "",
+        "displayText": "Review the draft\n\n@attachment:///Report%20%231",
+        "attachmentReferences": [
+            { "type": "resource", "attachmentId": "Report #1", "size": 8, "mimeType": "text/plain", "body": "BINARY-PAYLOAD" },
+            { "type": "image", "attachmentId": "screenshot", "size": 3, "mimeType": "image/jpeg" },
+            { "type": "image", "attachmentId": "bad", "size": "unknown", "mimeType": "image/jpeg" }
+        ],
+        "resourceLinks": [
+            { "type": "resource_link", "uri": "file:///remote/notes", "name": "notes.txt" },
+            { "type": "resource_link", "uri": "DATA:text/plain;base64,BINARY-PAYLOAD", "name": "inline.txt" }
+        ]
+    });
+    let mut interrupted = text_record("interrupt", Some("upload"), "user", "hidden injected prompt");
+    interrupted["subtype"] = "mid_turn_user_message".into();
+    interrupted["systemPayload"] = json!({
+        "displayText": "",
+        "attachmentReferences": [
+            { "type": "image", "attachmentId": "midway", "size": 100, "mimeType": "image/webp" }
+        ]
+    });
+    let fixture = Fixture::new(&[first, second, upload, interrupted]);
+    let conversations = fixture.scan();
+    let conversation = &conversations[0];
+    assert_eq!(message_ids(conversation), ["image", "mixed", "upload", "interrupt"]);
+    let messages = &conversation.messages;
+    assert_eq!(messages[0].content, "[image: image/png]");
+    assert_eq!(messages[1].content, "Compare\n[image: image/png]\nwith yesterday");
+    assert_eq!(messages[2].content,
+        "Review the draft\n[attachment: Report #1 (text/plain)]\n[image: image/jpeg]\n[resource: notes.txt]\n[resource: inline.txt]");
+    assert_eq!(messages[3].content, "[image: image/webp]");
+    let refs = messages[2].extra["cass"]["attachments"].as_array().unwrap();
+    assert_eq!(refs.len(), 4);
+    assert_eq!(refs[0]["attachmentId"], "Report #1");
+    assert_eq!(refs[0]["size"], 8);
+    assert!(refs[0].get("body").is_none());
+    assert_eq!(refs[2]["uri"], "file:///remote/notes");
+    assert!(refs[3].get("uri").is_none());
+    let normalized = serde_json::to_string(conversation).unwrap();
+    assert!(!normalized.contains("BINARY-PAYLOAD"));
+    assert!(!normalized.contains("transport envelope"));
+    assert!(!normalized.contains("hidden injected prompt"));
+    fixture.assert_unchanged();
+}
+
+#[test]
+fn native_media_only_accepts_supported_parts_and_generated_suffixes() {
+    let mut ordinary = text_record("ordinary", None, "user", "original prompt");
+    ordinary["systemPayload"] = json!({
+        "hookContext": "", "displayText": "Keep the literal @attachment:///file",
+        "attachmentReferences": [{ "type": "resource", "attachmentId": "file", "size": 3, "mimeType": "text/plain" }],
+    });
+    let unsupported = record("unsupported", Some("ordinary"), "user", &[
+        json!({ "inlineData": { "mimeType": "audio/wav", "data": "ignored" } }),
+        json!({ "inlineData": { "mimeType": "image/png" } }),
+    ]);
+    let reply = text_record("reply", Some("unsupported"), "assistant", "Done");
+    let fixture = Fixture::new(&[ordinary, unsupported, reply]);
+    let conversations = fixture.scan();
+    assert_eq!(message_ids(&conversations[0]), ["ordinary", "reply"]);
+    assert_eq!(conversations[0].messages[0].content,
+        "Keep the literal @attachment:///file\n[attachment: file (text/plain)]");
 }

@@ -14,6 +14,8 @@
 //! Legacy message types: `user`, `qwen` (assistant). Native JSONL uses
 //! `user`, `assistant`, `tool_result` and parent-linked `system` records.
 
+mod attachments;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -927,9 +929,15 @@ fn push_qwen_text(content: &mut String, text: &str) {
     }
 }
 
-fn qwen_user_display(record: &Value) -> (Option<&str>, &[Value]) {
+fn qwen_user_display(record: &Value, has_attachments: bool) -> (Option<&str>, &[Value]) {
     const OPEN: &str = "<qwen:user-prompt-submit-context>";
     const CLOSE: &str = "</qwen:user-prompt-submit-context>";
+    if record["subtype"] == "mid_turn_user_message"
+        && let Some(display) = record.pointer("/systemPayload/displayText").and_then(Value::as_str)
+        && (!display.is_empty() || has_attachments)
+    {
+        return (Some(display), &[]);
+    }
     let mut parts = record
         .pointer("/message/parts")
         .and_then(Value::as_array)
@@ -1048,8 +1056,14 @@ fn normalize_qwen_record(record: Value, compact: bool) -> Option<NormalizedMessa
     let mut content = String::new();
     let mut invocations = Vec::new();
     let mut author = None;
+    let mut attachments = Vec::new();
+    let references = if role == "user" {
+        attachments::references(&record)
+    } else {
+        Vec::new()
+    };
     let (display_text, parts) = if role == "user" {
-        qwen_user_display(&record)
+        qwen_user_display(&record, !references.is_empty())
     } else {
         (
             None,
@@ -1060,7 +1074,7 @@ fn normalize_qwen_record(record: Value, compact: bool) -> Option<NormalizedMessa
         )
     };
     if let Some(text) = display_text {
-        push_qwen_text(&mut content, text);
+        push_qwen_text(&mut content, attachments::visible_text(text, &references));
     }
     {
         for part in parts {
@@ -1072,6 +1086,13 @@ fn normalize_qwen_record(record: Value, compact: bool) -> Option<NormalizedMessa
                 } else {
                     push_qwen_text(&mut content, text);
                 }
+            }
+            if role == "user"
+                && (display_text.is_none() || !part["text"].is_string())
+                && let Some(mime) = attachments::inline_image(part)
+            {
+                push_qwen_text(&mut content, &format!("[image: {mime}]"));
+                attachments.push(serde_json::json!({ "type": "image", "mimeType": mime }));
             }
             if let Some(call) = part.get("functionCall")
                 && let Some(name) = call["name"].as_str().filter(|name| !name.trim().is_empty())
@@ -1101,12 +1122,20 @@ fn normalize_qwen_record(record: Value, compact: bool) -> Option<NormalizedMessa
             }
         }
     }
+    for reference in references {
+        push_qwen_text(&mut content, &reference.label);
+        attachments.push(reference.metadata);
+    }
     if content.trim().is_empty() && record.get("usageMetadata").is_none() {
         return None;
     }
     unwrap_skill_invocations(&mut invocations);
     let created_at = record.get("timestamp").and_then(parse_timestamp);
-    let extra = if compact {
+    let extra = if !attachments.is_empty() {
+        let mut extra = compact_qwen_record(&record, invocations.len());
+        extra["cass"]["attachments"] = attachments.into();
+        extra
+    } else if compact {
         compact_qwen_record(&record, invocations.len())
     } else {
         record
