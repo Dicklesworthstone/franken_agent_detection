@@ -2179,7 +2179,11 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
                     "Grok Bot",
                     "sand-client-persistence",
                 ])],
-                "hermes" => vec![tilde(&[".hermes", "state.db"]), tilde(&[".hermes"])],
+                "hermes" => vec![
+                    tilde(&[".hermes", "state.db"]),
+                    tilde(&[".hermes"]),
+                    tilde(&["AppData", "Local", "hermes", "state.db"]),
+                ],
                 "kimi" => vec![
                     tilde(&[".kimi-code", "sessions"]),
                     tilde(&[".kimi-code"]),
@@ -2783,6 +2787,7 @@ mod tests {
         let hermes = by_slug.get("hermes").expect("hermes paths");
         assert!(hermes.contains(&"~/.hermes/state.db".to_string()));
         assert!(hermes.contains(&"~/.hermes".to_string()));
+        assert!(hermes.contains(&"~/AppData/Local/hermes/state.db".to_string()));
 
         let grok = by_slug.get("grok").expect("grok paths");
         assert!(grok.contains(&"~/.grok/sessions".to_string()));

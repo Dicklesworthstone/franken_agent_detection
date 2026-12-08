@@ -159,6 +159,7 @@ fn supports_home_mirror(store: &[&str]) -> bool {
             ["Library", "Application Support", "com.openai.chat"]
                 | ["AppData", "Roaming", "com.openai.chat"]
                 | [".hermes"]
+                | ["AppData", "Local", "hermes"]
                 | [".codex", "sessions" | "archived_sessions"]
                 | [".windsurf", "transcripts"]
                 | [".qwen", "projects" | "tmp"]

@@ -219,6 +219,31 @@ fn remote_profile_stores_keep_source_scope_and_qualify_colliding_ids() {
             vec!["state.db"],
             vec!["profile/red/shared"],
         ),
+        (
+            r"C:\Users\tester",
+            vec!["tester/AppData/Local/hermes/profiles/red/state.db"],
+            vec!["profile/red/shared"],
+        ),
+        (
+            "~/AppData/Local/hermes/",
+            vec!["state.db", "profiles/red/state.db"],
+            vec!["profile/red/shared", "shared"],
+        ),
+        (
+            r"C:\Users\tester\AppData\Local\hermes\profiles\red\state.db-wal",
+            vec!["state.db"],
+            vec!["profile/red/shared"],
+        ),
+        (
+            r"C:\Users\tester\AppData\Roaming\hermes\profiles\red\state.db",
+            vec!["state.db"],
+            vec![],
+        ),
+        (
+            "~/.hermes/profiles/AppData",
+            vec!["AppData/state.db"],
+            vec!["profile/AppData/shared"],
+        ),
         ("~/.hermes/state.db", vec!["state.db"], vec!["shared"]),
         ("~/foreign/profiles/red/state.db", vec!["state.db"], vec![]),
     ]
@@ -233,6 +258,12 @@ fn remote_profile_stores_keep_source_scope_and_qualify_colliding_ids() {
         // Tempting store at the transport root is outside the configured copy.
         if !paths.contains(&container.join("state.db")) {
             drop(database(&container.join("state.db"), &["sibling"]));
+        }
+        if source == "~/.hermes/profiles/AppData" {
+            drop(database(
+                &container.join("AppData/Local/hermes/state.db"),
+                &["other-installation"],
+            ));
         }
         let remote = Origin::remote("build-host");
         let root = ScanRoot::remote(container.clone(), remote.clone(), None)
