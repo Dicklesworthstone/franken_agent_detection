@@ -1,3 +1,4 @@
+mod assistant_replies;
 mod completed_items;
 mod reader;
 mod response_items;
@@ -767,6 +768,7 @@ fn scan_codex_with_hooks(
             // Pair individual records, not all occurrences of prompt text.
             // Capture stream/turn identity before large-message extra compaction.
             let mut user_prompts = user_prompts::UserPrompts::default();
+            let mut assistant_replies = assistant_replies::Replies::default();
             let mut usage_window = UsageWindow::default();
             let mut model_context = ModelContext::default();
             let mut native_history = completed_items::NativeHistory::default();
@@ -804,6 +806,7 @@ fn scan_codex_with_hooks(
                     let entry_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let created = val.get("timestamp").and_then(parse_timestamp);
                     let identity = native_history.observe(&val);
+                    let reply_projection = assistant_replies::Projection::from_record(&val);
 
                     let next_message = messages.len();
                     match entry_type {
@@ -1089,6 +1092,12 @@ fn scan_codex_with_hooks(
                                             });
                                         }
                                     }
+                                    Some("agent_message") => {
+                                        if let Some(reply) = assistant_replies::legacy(&val, created) {
+                                            update_time_bounds(&mut started_at, &mut ended_at, created);
+                                            messages.push(reply);
+                                        }
+                                    }
                                     Some("agent_reasoning") => {
                                         let text = payload
                                             .get("text")
@@ -1188,14 +1197,17 @@ fn scan_codex_with_hooks(
                         }
                         _ => {}
                     }
-                    for (offset, message) in messages[next_message..].iter_mut().enumerate() {
+                    for message in &mut messages[next_message..] {
                         identity.annotate(message);
                         let model_in_scope = !matches!(
                             (identity.turn_id.as_deref(), native_history.scope().1),
                             (Some(item_turn), Some(active_turn)) if item_turn != active_turn
                         );
                         model_context.annotate(message, model_in_scope);
-                        native_history.observe_message(next_message + offset, message);
+                        }
+                    let observed = assistant_replies.reconcile(line_idx, reply_projection, next_message, &mut messages);
+                    for (offset, message) in messages[observed..].iter().enumerate() {
+                        native_history.observe_message(observed + offset, message);
                     }
                 }
                 snapshot = reader.into_snapshot();
