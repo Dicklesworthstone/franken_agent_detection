@@ -1302,14 +1302,16 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
             );
         }
         "hermes" => {
-            if let Some(home) = home_join(&[".hermes"]) {
-                out = hermes_roots::probe_databases(&home);
-                if out.is_empty() {
-                    out.push(home.join("state.db"));
+            for home in hermes_roots::default_homes() {
+                let mut stores = hermes_roots::probe_databases(&home);
+                if !stores.is_empty() {
+                    if !stores.contains(&home) {
+                        stores.push(home);
+                    }
+                    return stores;
                 }
-                if !out.contains(&home) {
-                    out.push(home);
-                }
+                out.push(home.join("state.db"));
+                out.push(home);
             }
         }
         "kimi" => {

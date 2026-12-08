@@ -15,12 +15,13 @@ use tempfile::TempDir;
 const CHILD_ROOT: &str = "FAD_ROOT_PROBE_TEST_ROOT";
 const CHILD_SLUG: &str = "FAD_ROOT_PROBE_TEST_SLUG";
 const CHILD_EXPECTED: &str = "FAD_ROOT_PROBE_TEST_EXPECTED";
-const VARIABLES: [&str; 17] = [
+const VARIABLES: [&str; 18] = [
     "GEMINI_HOME",
     "OPENCODE_STORAGE_ROOT",
     "OPENCODE_SQLITE_DB",
     "HERMES_HOME",
     "HERMES_SQLITE_DB",
+    "HERMES_DATA_DIR_SUFFIX",
     "CRUSH_SQLITE_DB",
     "GOOSE_PATH_ROOT",
     "GOOSE_SQLITE_DB",
@@ -74,7 +75,10 @@ fn run_cases(slug: &str, cases: &[ProbeCase<'_>]) {
         }
         for &(variable, value) in variables {
             if value.trim().is_empty()
-                || matches!(variable, "PI_CONFIG_DIR" | "OMP_PROFILE" | "PI_PROFILE")
+                || matches!(
+                    variable,
+                    "PI_CONFIG_DIR" | "OMP_PROFILE" | "PI_PROFILE" | "HERMES_DATA_DIR_SUFFIX"
+                )
             {
                 command.env(variable, value);
             } else {
@@ -285,6 +289,24 @@ fn hermes_selects_explicit_database_then_home_then_defaults() {
     run_cases(
         "hermes",
         &[
+            (
+                &[("HERMES_DATA_DIR_SUFFIX", "-work")],
+                &[],
+                &[
+                    "home/.hermes/state.db",
+                    "home/.hermes-work/profiles/dev/state.db",
+                ],
+                &[
+                    "home/.hermes-work",
+                    "home/.hermes-work/profiles/dev/state.db",
+                ],
+            ),
+            (
+                &[("HERMES_DATA_DIR_SUFFIX", "-missing")],
+                &[],
+                &["home/.hermes/state.db"],
+                &[],
+            ),
             (
                 &[("HERMES_SQLITE_DB", "selected")],
                 &[],

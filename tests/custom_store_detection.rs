@@ -21,12 +21,13 @@ use serde_json::json;
 use tempfile::TempDir;
 
 const CHILD_CASE: &str = "FAD_CUSTOM_STORE_CASE";
-const OVERRIDES: [&str; 10] = [
+const OVERRIDES: [&str; 11] = [
     "GEMINI_HOME",
     "OPENCODE_STORAGE_ROOT",
     "OPENCODE_SQLITE_DB",
     "HERMES_HOME",
     "HERMES_SQLITE_DB",
+    "HERMES_DATA_DIR_SUFFIX",
     "CRUSH_SQLITE_DB",
     "GOOSE_PATH_ROOT",
     "GOOSE_SQLITE_DB",
@@ -608,6 +609,30 @@ fn hermes_configured_database_precedes_home_and_falls_back_when_missing() {
             None,
         );
     }
+}
+
+#[cfg(feature = "hermes")]
+#[test]
+fn hermes_suffixed_installation_owns_its_named_profiles() {
+    let fixture = Fixture::new("hermes");
+    fixture.store("home/.hermes", "other-installation");
+    fixture.store("home/.hermes-team/profiles/dev", "work");
+    let selected = fixture.path("home/.hermes-team");
+    fixture.run(
+        &[("HERMES_DATA_DIR_SUFFIX", "-team".into())],
+        &["profile/dev/work"],
+        Some(&selected),
+    );
+    fixture.run(&[("HERMES_DATA_DIR_SUFFIX", "-absent".into())], &[], None);
+    let db = fixture.store("explicit", "configured");
+    fixture.run(
+        &[
+            ("HERMES_DATA_DIR_SUFFIX", "-team".into()),
+            ("HERMES_HOME", fixture.path("explicit").into()),
+        ],
+        &["configured"],
+        Some(&db),
+    );
 }
 
 #[cfg(feature = "hermes")]

@@ -5,7 +5,8 @@
 //! Signal, Matrix, etc.) that stores sessions in SQLite.
 //!
 //! Reads `$HERMES_HOME/state.db` and `$HERMES_HOME/profiles/<name>/state.db`.
-//! The default home is `~/.hermes`. `HERMES_SQLITE_DB` selects one database.
+//! Windows defaults to `%LOCALAPPDATA%/hermes`; other platforms use `~/.hermes`.
+//! `HERMES_DATA_DIR_SUFFIX` selects an alternate native home. `HERMES_SQLITE_DB` selects one database.
 //!
 //! Schema:
 //!   `sessions`:  id (TEXT PK), source, model, title, parent_session_id,
@@ -82,8 +83,10 @@ impl HermesConnector {
         {
             return Ok(selected);
         }
-        if let Some(home) = dirs::home_dir() {
-            return Ok(stores(&home.join(".hermes"))?.unwrap_or_default());
+        for home in crate::hermes_roots::default_homes() {
+            if let Some(selected) = stores(&home)? {
+                return Ok(selected);
+            }
         }
         Ok(Vec::new())
     }
