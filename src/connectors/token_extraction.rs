@@ -1091,7 +1091,7 @@ pub fn extract_tokens_for_agent(
         //
         // Pi durable (`pi_durable`) keeps the same pi-ai assistant message
         // under `extra.message`.
-        "pi_agent" | "omp" | "pi_durable" => {
+        "pi_agent" | "omp" | "pi_durable" | "mcode" => {
             let entry_type = extra.get("type").and_then(Value::as_str);
             let is_assistant =
                 extra.pointer("/message/role").and_then(Value::as_str) == Some("assistant");
@@ -1118,18 +1118,26 @@ pub fn extract_tokens_for_agent(
             let read = |key: &str| usage.and_then(|u| u.get(key)).and_then(Value::as_i64);
             let input_tokens = read("input");
             let output_tokens = read("output");
-            let tool_call_count = u32::try_from(
-                extra
-                    .pointer("/message/content")
-                    .and_then(Value::as_array)
-                    .map_or(0, |blocks| {
-                        blocks
-                            .iter()
-                            .filter(|b| b.get("type").and_then(Value::as_str) == Some("toolCall"))
-                            .count()
-                    }),
-            )
-            .unwrap_or(u32::MAX);
+            let tool_call_count = extra
+                .pointer("/cass/tool_call_count")
+                .and_then(Value::as_u64)
+                .map(|count| u32::try_from(count).unwrap_or(u32::MAX))
+                .unwrap_or_else(|| {
+                    u32::try_from(
+                        extra
+                            .pointer("/message/content")
+                            .and_then(Value::as_array)
+                            .map_or(0, |blocks| {
+                                blocks
+                                    .iter()
+                                    .filter(|b| {
+                                        b.get("type").and_then(Value::as_str) == Some("toolCall")
+                                    })
+                                    .count()
+                            }),
+                    )
+                    .unwrap_or(u32::MAX)
+                });
             let has_api_data = input_tokens.is_some() || output_tokens.is_some();
             ExtractedTokenUsage {
                 model_name,

@@ -25,13 +25,13 @@ include = [
 [dependencies]
 # --- Always-on (detection + connector shared) ---
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "7"
 
 # --- Optional: connector infrastructure ---
 anyhow = { version = "1", optional = true }
-serde_json = { version = "1", optional = true }
 walkdir = { version = "2", optional = true }
 tracing = { version = "0.1", optional = true }
 dotenvy = { version = "0.15", optional = true }
@@ -62,7 +62,6 @@ default = []
 # Base connector support: shared deps for built-in non-SQLite connectors
 connectors = [
     "dep:anyhow",
-    "dep:serde_json",
     "dep:walkdir",
     "dep:tracing",
     "dep:dotenvy",
@@ -75,6 +74,8 @@ chatgpt = ["connectors", "dep:aes-gcm", "dep:base64"]
 cursor = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
 # OpenCode: SQLite database access for v1.2+ opencode.db
 opencode = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
+# MiniMax Code v2 runtime catalog and its session visibility metadata.
+mcode = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
 # ZCode CLI/Desktop: schema-admitted session SQLite (cass #573).
 zcode = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
 # Goose: SQLite database access for Goose sessions.db
@@ -135,6 +136,7 @@ all-connectors = [
     "cursor",
     "devin",
     "opencode",
+    "mcode",
     "zcode",
     "goose",
     "grok-bot",
@@ -148,6 +150,7 @@ all-connectors = [
 ]
 
 [dev-dependencies]
+base64 = "0.23"
 tempfile = "3.27"
 serial_test = "4"
 

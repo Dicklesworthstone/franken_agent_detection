@@ -380,6 +380,7 @@ traversal immediately, including when a source error was already deferred.
 | `chatgpt` | ChatGPT desktop, including AES-GCM encrypted v2/v3 conversations |
 | `cursor`, `opencode`, `goose`, `hermes`, `crush`, `devin`, `shelley` | SQLite-backed stores for those agents |
 | `zcode` | Schema-aware ZCode CLI / Desktop SQLite transcripts |
+| `mcode` | MiniMax Code v2 runtime catalog metadata, visibility and token usage |
 | `openclaw-sqlite` | OpenClaw 2 per-agent SQLite transcripts (zstd events included) |
 | `codex-zstd` | Codex rollouts compressed to `rollout-*.jsonl.zst` (Codex's `local_thread_store_compression`) |
 | `copilot-vscdb` | Legacy VS Code Copilot chat sessions in `state.vscdb` |
@@ -417,6 +418,7 @@ coherent snapshot and nothing is recovered or checkpointed.
 | `grok` / `grok_bot` | Grok Build CLI / Grok Bot desktop | session logs / rolling replicas |
 | `hermes` | Hermes Agent | `state.db` |
 | `kimi`, `kiro`, `qwen`, `vibe`, `muse` | Kimi Code, Kiro CLI, Qwen Code, Mistral Vibe, Muse Code | their session logs |
+| `mcode` | MiniMax Code | Manifest-validated v2 JSONL transcripts; local catalog metadata with `mcode` |
 | `omp` | Oh My Pi | session JSONL, profiles and XDG layouts |
 | `openclaw` | OpenClaw | session JSONL; OpenClaw 2 SQLite |
 | `opencode` | OpenCode | JSON files and `opencode.db` |
@@ -432,6 +434,25 @@ Pi-family transcripts keep every branch of a session (abandoned branches stay
 searchable), and each message records whether it is on the active branch and
 in the active model context, with summaries, injected context and shell runs
 labeled by kind.
+
+MiniMax Code reads the v2 format documented for CLI and Desktop 0.8.3 in
+[CASS #591](https://github.com/Dicklesworthstone/coding_agent_session_search/issues/591).
+It resolves `MINIMAX_DATA_DIR`, then `MAVIS_DATA_DIR`, then `~/.minimax`.
+The base `connectors` feature reads standalone manifest/transcript pairs.
+Enable `mcode` to scan a live store with `v2/sqlite/runtime-state.sqlite`.
+The catalog supplies visibility, parentage, title, workspace and unambiguous
+per-turn usage. Live visibility comes from the producer's version 3 columnar
+session records. Hidden sessions and unrecognized catalog records are skipped;
+`CASS_SKIP_SUBAGENTS=1` also omits child sessions. Custom reminders, thinking
+signatures, wire dumps, snapshots and credentials are excluded from the
+normalized transcript.
+
+Discovery returns admitted `messages.jsonl` and sibling `manifest.json` files.
+Hosts must exclude the runtime database and its sidecars from raw mirroring,
+including renamed copies, using `is_mcode_container`. Catalog changes require
+rechecking visibility even when a transcript did not change. Hosts can resolve
+the catalog for watched paths with `McodeConnector::database_for_root`; live
+stores use conservative streaming without per-transcript resume receipts.
 
 ZCode reads the schema verified for CLI 0.17.1 / Desktop 3.18.2 in
 [CASS #573](https://github.com/Dicklesworthstone/coding_agent_session_search/issues/573).
