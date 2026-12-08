@@ -39,7 +39,9 @@ use super::{
     Connector, file_modified_since, flatten_content, franken_detection_for_connector,
     parse_timestamp,
 };
-use crate::types::{DetectionResult, NormalizedConversation, NormalizedMessage};
+use crate::types::{
+    DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
+};
 
 /// Parse a Kimi timestamp, which may be a floating-point epoch seconds value.
 /// Falls through to the standard `parse_timestamp` for other formats.
@@ -607,35 +609,132 @@ fn extract_content_part_text(payload: &Value) -> String {
     String::new()
 }
 
-/// Extract tool call description from a `ToolCall` payload.
-fn extract_tool_call_text(payload: &Value) -> String {
-    let tool_name = payload
-        .get("name")
-        .or_else(|| payload.get("toolName"))
-        .and_then(|v| v.as_str())
+fn legacy_tool_call(payload: &Value) -> (String, Vec<NormalizedInvocation>) {
+    let name = payload
+        .pointer("/function/name")
+        .and_then(Value::as_str)
+        .or_else(|| payload["name"].as_str())
+        .or_else(|| payload["toolName"].as_str())
         .unwrap_or("unknown");
-
-    let desc = payload
-        .get("input")
-        .and_then(|i| {
-            i.get("description")
-                .or_else(|| i.get("file_path"))
-                .or_else(|| i.get("command"))
-                .and_then(|v| v.as_str())
-        })
-        .or_else(|| {
-            payload
-                .get("arguments")
-                .and_then(|a| a.as_str())
-                .or_else(|| payload.get("parameters").and_then(|p| p.as_str()))
-        })
-        .unwrap_or("");
-
-    if desc.is_empty() {
-        format!("[Tool: {tool_name}]")
+    let arguments = if let Some(args) = payload.pointer("/function/arguments") {
+        match args {
+            Value::Null => None,
+            Value::String(raw) => Some(serde_json::from_str(raw).unwrap_or_else(|_| args.clone())),
+            value => Some(value.clone()),
+        }
     } else {
-        format!("[Tool: {tool_name} - {desc}]")
+        payload
+            .get("input")
+            .or_else(|| payload.get("arguments"))
+            .or_else(|| payload.get("parameters"))
+            .cloned()
+    };
+    let description = arguments.as_ref().and_then(|args| {
+        ["description", "file_path", "path", "command"]
+            .iter()
+            .find_map(|key| args.get(*key).and_then(Value::as_str))
+            .or_else(|| args.as_str())
+    });
+    let content = match description {
+        Some(text) if !text.is_empty() => format!("[Tool: {name} - {text}]"),
+        _ => format!("[Tool: {name}]"),
+    };
+    let mut calls = Vec::new();
+    if !payload.is_null() {
+        calls.push(NormalizedInvocation {
+            kind: "tool".to_owned(),
+            name: name.to_owned(),
+            raw_name: None,
+            call_id: payload["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+            arguments,
+        });
+        unwrap_skill_invocations(&mut calls);
     }
+    (content, calls)
+}
+
+/// The Python CLI recorder writes merged content and tool calls. Requests,
+/// approvals and orphaned argument fragments are not independent actions.
+fn legacy_wire_message(mut record: Value, created_at: Option<i64>) -> Option<NormalizedMessage> {
+    let envelope = record.get("message")?;
+    let kind = envelope.get("type")?.as_str()?;
+    let payload = &envelope["payload"];
+    let mut author = None;
+    let mut invocations = Vec::new();
+    let mut projected_payload = None;
+    let (role, content) = match kind {
+        "TurnBegin" | "SteerInput" if payload.get("user_input").is_some() => {
+            // Media input can carry a full inline data URL. Preserve its text
+            // without retaining a duplicate of every attachment in extra.
+            projected_payload = Some(serde_json::json!({}));
+            ("user", flatten_content(&payload["user_input"]))
+        }
+        "TurnBegin" => {
+            let role = if matches!(payload["role"].as_str(), Some("human" | "user")) {
+                "user"
+            } else {
+                "assistant"
+            };
+            (role, extract_content_part_text(payload))
+        }
+        "ContentPart" if payload["type"] == "think" => {
+            let text = payload["think"]
+                .as_str()
+                .or_else(|| payload["text"].as_str())?;
+            author = Some("reasoning".to_owned());
+            projected_payload = Some(serde_json::json!({"type":"think"}));
+            ("assistant", text.to_owned())
+        }
+        "ContentPart" => ("assistant", extract_content_part_text(payload)),
+        "ToolCall" => {
+            let (content, calls) = legacy_tool_call(payload);
+            invocations = calls;
+            ("assistant", content)
+        }
+        "ToolResult" => {
+            let result = payload.get("return_value")?;
+            let mut text = flatten_content(&result["output"]);
+            let message = result["message"].as_str().unwrap_or_default();
+            if !message.trim().is_empty() && message.trim() != text.trim() {
+                if !text.trim().is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(message);
+            }
+            // Display blocks and extras can duplicate output or embed media.
+            projected_payload = Some(serde_json::json!({
+                "tool_call_id": payload["tool_call_id"],
+                "return_value": {"is_error": result["is_error"]},
+            }));
+            ("tool", text)
+        }
+        _ => return None,
+    };
+    if content.trim().is_empty() {
+        return None;
+    }
+    if let Some(payload) = projected_payload {
+        record["message"]["payload"] = payload;
+    }
+    if !invocations.is_empty() {
+        let cass = &mut record["cass"];
+        if cass.is_null() || cass.is_object() {
+            cass["tool_call_count"] = Value::from(invocations.len());
+        }
+    }
+    Some(NormalizedMessage {
+        idx: 0,
+        role: role.to_owned(),
+        author,
+        created_at,
+        content,
+        extra: record,
+        invocations,
+        snippets: Vec::new(),
+    })
 }
 
 /// Parse a Kimi wire.jsonl session file into a `NormalizedConversation`.
@@ -648,7 +747,6 @@ fn parse_kimi_session(
     parse_kimi_session_reader(path, std::io::BufReader::new(file), state)
 }
 
-#[allow(clippy::too_many_lines)]
 fn parse_kimi_session_reader(
     path: &Path,
     reader: impl BufRead,
@@ -657,7 +755,6 @@ fn parse_kimi_session_reader(
     let mut messages = Vec::new();
     let mut started_at: Option<i64> = None;
     let mut ended_at: Option<i64> = None;
-    let mut current_role = String::from("assistant");
 
     for line_res in JsonlLines::new(reader) {
         let line = line_res.with_context(|| format!("read kimi wire file {}", path.display()))?;
@@ -675,117 +772,8 @@ fn parse_kimi_session_reader(
         let created = val.get("timestamp").and_then(parse_kimi_timestamp);
         update_time_bounds(&mut started_at, &mut ended_at, created);
 
-        let msg = val.get("message");
-        let msg_type = msg.and_then(|m| m.get("type")).and_then(|v| v.as_str());
-
-        // Also check top-level type for metadata lines
-        let top_type = val.get("type").and_then(|v| v.as_str());
-
-        match (msg_type, top_type) {
-            (Some("TurnBegin"), _) => {
-                // TurnBegin signals a new turn; extract the role from the payload
-                let payload = msg.and_then(|m| m.get("payload"));
-                let turn_role = payload.and_then(|p| p.get("role")).and_then(|v| v.as_str());
-
-                let is_user = matches!(turn_role, Some("human" | "user"));
-
-                if is_user {
-                    current_role = "user".to_string();
-                } else {
-                    current_role = "assistant".to_string();
-                }
-
-                // TurnBegin may carry initial content
-                if let Some(payload) = payload {
-                    let content = extract_content_part_text(payload);
-                    if !content.trim().is_empty() {
-                        messages.push(NormalizedMessage {
-                            idx: 0,
-                            role: current_role.clone(),
-                            author: None,
-                            created_at: created,
-                            content,
-                            extra: val.clone(),
-                            invocations: Vec::new(),
-                            snippets: Vec::new(),
-                        });
-                    }
-                }
-
-                // After a user TurnBegin, subsequent ContentParts are assistant responses
-                if is_user {
-                    current_role = "assistant".to_string();
-                }
-            }
-            (Some("ContentPart"), _) => {
-                let payload = msg.and_then(|m| m.get("payload"));
-                let content = payload.map(extract_content_part_text).unwrap_or_default();
-
-                if !content.trim().is_empty() {
-                    messages.push(NormalizedMessage {
-                        idx: 0,
-                        role: current_role.clone(),
-                        author: None,
-                        created_at: created,
-                        content,
-                        extra: val,
-                        invocations: Vec::new(),
-                        snippets: Vec::new(),
-                    });
-                }
-            }
-            (Some("ToolCall"), _) => {
-                let payload = msg.and_then(|m| m.get("payload"));
-                let content =
-                    payload.map_or_else(|| "[Tool: unknown]".to_string(), extract_tool_call_text);
-
-                let mut invocations = payload.map_or_else(Vec::new, |p| {
-                    let tool_name = p
-                        .get("name")
-                        .or_else(|| p.get("toolName"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown");
-                    vec![crate::types::NormalizedInvocation {
-                        kind: "tool".to_string(),
-                        name: tool_name.to_string(),
-                        raw_name: None,
-                        call_id: None,
-                        arguments: p
-                            .get("input")
-                            .or_else(|| p.get("arguments"))
-                            .or_else(|| p.get("parameters"))
-                            .cloned(),
-                    }]
-                });
-                unwrap_skill_invocations(&mut invocations);
-                let mut extra = val;
-                if !invocations.is_empty() {
-                    if let Some(obj) = extra.as_object_mut() {
-                        let cass = obj
-                            .entry("cass")
-                            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-                        if let Some(cass_obj) = cass.as_object_mut() {
-                            cass_obj.insert(
-                                "tool_call_count".to_string(),
-                                Value::from(invocations.len()),
-                            );
-                        }
-                    }
-                }
-
-                messages.push(NormalizedMessage {
-                    idx: 0,
-                    role: "assistant".to_string(),
-                    author: None,
-                    created_at: created,
-                    content,
-                    extra,
-                    invocations,
-                    snippets: Vec::new(),
-                });
-            }
-            // Skip metadata, StepBegin, and other non-content types
-            _ => {}
+        if let Some(message) = legacy_wire_message(val, created) {
+            messages.push(message);
         }
     }
 
@@ -902,7 +890,7 @@ fn parse_kimi_code_state(state: Option<&Value>) -> KimiCodeState {
 }
 
 /// Render a modern `tool.call` loop event in the same `[Tool: ...]` style as
-/// the legacy `extract_tool_call_text`.
+/// the Python wire reader.
 fn extract_kimi_code_tool_call_text(event: &Value) -> String {
     let tool_name = event
         .get("name")
