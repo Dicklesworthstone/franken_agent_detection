@@ -108,7 +108,13 @@ impl EventProjection {
             return;
         }
 
-        let (role, mut content) = if event_type == "tool.execution_complete" {
+        let recorded_response = event_type == "human_response.recorded";
+        let (role, mut content) = if recorded_response {
+            let Some(response) = CopilotCliConnector::recorded_response(&event) else {
+                return;
+            };
+            response
+        } else if event_type == "tool.execution_complete" {
             (
                 "tool".to_string(),
                 CopilotCliConnector::extract_tool_result(&event),
@@ -119,7 +125,7 @@ impl EventProjection {
         if role.is_empty() {
             return;
         }
-        let mut invocations = if role == "tool" {
+        let mut invocations = if role == "tool" || recorded_response {
             Vec::new()
         } else {
             CopilotCliConnector::extract_invocations(&event)
@@ -161,7 +167,7 @@ impl EventProjection {
             return;
         }
 
-        let call_id = (role == "tool")
+        let call_id = (role == "tool" || recorded_response)
             .then(|| {
                 CopilotCliConnector::find_nested_str(
                     &event,
@@ -186,7 +192,7 @@ impl EventProjection {
             _ => "copilot-cli".to_string(),
         };
         let mut extra = event;
-        if had_calls || role == "tool" {
+        if had_calls || role == "tool" || recorded_response {
             Self::set_cass_field(
                 &mut extra,
                 "tool_call_count",
@@ -965,6 +971,62 @@ impl CopilotCliConnector {
         }
 
         (role, content)
+    }
+
+    /// Chronicle records answered questions and plan reviews separately from
+    /// user.message. Only a trusted direct-interaction actor represents a user.
+    /// The offered choices, question and proposed plan remain context in extra.
+    fn recorded_response(event: &Value) -> Option<(String, String)> {
+        let data = event.get("data")?;
+        data.get("requestId")?
+            .as_str()
+            .filter(|id| !id.trim().is_empty())?;
+        let role = match data.get("actor")?.as_str()? {
+            "human_response" => "user",
+            "host_automation" | "unknown" => "system",
+            _ => return None,
+        };
+        let response = data.get("response")?;
+        let content = match response.get("responseKind")?.as_str()? {
+            "user_input" if response.get("dismissed").and_then(Value::as_bool) == Some(true) => {
+                "[Question dismissed]".to_owned()
+            }
+            "user_input" => response.get("answer")?.as_str()?.to_owned(),
+            "ask_user" => match response.get("action") {
+                Some(action) if action.as_str() == Some("decline") => "[Question declined]".to_owned(),
+                Some(action) if action.as_str() == Some("cancel") => "[Question dismissed]".to_owned(),
+                Some(_) => return None,
+                None => response
+                    .get("content")?
+                    .as_object()?
+                    .iter()
+                    .map(|(field, value)| {
+                        if let Some(text) = value.as_str() {
+                            format!("{field}: {text}")
+                        } else {
+                            format!("{field}: {value}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            },
+            "exit_plan_mode" => {
+                let mut decision = if response.get("approved")?.as_bool()? {
+                    "[Plan approved]".to_owned()
+                } else {
+                    "[Plan not approved]".to_owned()
+                };
+                if let Some(feedback) = response.get("feedback").and_then(Value::as_str)
+                    && !feedback.trim().is_empty()
+                {
+                    decision.push('\n');
+                    decision.push_str(feedback);
+                }
+                decision
+            }
+            _ => return None,
+        };
+        Some((role.to_owned(), content))
     }
 
     /// Preserve the display result and failure explanation from a native
