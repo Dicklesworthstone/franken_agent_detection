@@ -27,6 +27,7 @@ use crate::types::{
 
 mod exports;
 mod subagents;
+mod tool_responses;
 
 /// Final JSONL history in insertion order, with one retained value per native ID.
 /// Replacing a streamed message drops its previous payload immediately. The
@@ -798,12 +799,23 @@ fn append_gemini_tool_result(
     content: &mut String,
     result: &Value,
     tool_name: &str,
+    tool_id: Option<&str>,
     has_result: &mut bool,
 ) {
     if let Some(parts) = result.as_array() {
         for part in parts {
-            append_gemini_tool_result(content, part, tool_name, has_result);
+            append_gemini_tool_result(content, part, tool_name, tool_id, has_result);
         }
+        return;
+    }
+    // The masking sync may attach a whole batch of responses to every
+    // scheduled call in the batch. Respect the identity on each result.
+    if let Some(response) = result.get("functionResponse")
+        && (gemini_call_name(response).is_some_and(|name| name != tool_name)
+            || tool_id
+                .zip(gemini_call_id(response))
+                .is_some_and(|(call, result)| call != result))
+    {
         return;
     }
     // Failed/cancelled calls use response.error; cancellation can retain
@@ -877,7 +889,7 @@ fn append_gemini_call(
     });
     if let Some(result) = result {
         let mut has_result = false;
-        append_gemini_tool_result(content, result, name, &mut has_result);
+        append_gemini_tool_result(content, result, name, gemini_call_id(call), &mut has_result);
     }
 }
 
@@ -917,32 +929,34 @@ pub(super) fn tool_call_count(raw: &Value) -> usize {
     }
 }
 
+fn gemini_part_text(value: &Value) -> String {
+    if value.is_object() {
+        super::utils::extract_content_part(value).unwrap_or_default()
+    } else {
+        flatten_content(value)
+    }
+}
+
 /// One native Gemini message can carry only thoughts or tools. Keep its
 /// readable parts and structured calls in one normalized message, so its
 /// identity and any native usage metadata are not copied to extra rows.
 fn normalize_gemini_message_content(
     raw: &Value,
     role: &str,
+    following: &[Value],
 ) -> (String, Vec<NormalizedInvocation>) {
     // Gemini writes displayContent when the visible prompt differs from what
     // the model receives (e.g. @file expansion). Use the same authored text
     // as its session browser, without flattening a potentially huge expansion.
-    let part_text = |value: &Value| {
-        if value.is_object() {
-            super::utils::extract_content_part(value).unwrap_or_default()
-        } else {
-            flatten_content(value)
-        }
-    };
     if role == "user"
-        && let Some(display) = raw.get("displayContent").map(part_text)
+        && let Some(display) = raw.get("displayContent").map(gemini_part_text)
         && !display.trim().is_empty()
     {
         return (display, Vec::new());
     }
     if role != "assistant" {
         return (
-            raw.get("content").map(part_text).unwrap_or_default(),
+            raw.get("content").map(gemini_part_text).unwrap_or_default(),
             Vec::new(),
         );
     }
@@ -978,11 +992,24 @@ fn normalize_gemini_message_content(
         .get("toolCalls")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
+    let recorded_responses = if recorded_calls
+        .iter()
+        .any(|call| call.get("result").is_some_and(|v| !v.is_null()))
+    {
+        tool_responses::recorded_in_round(following)
+    } else {
+        HashSet::new()
+    };
+    let needs_result = |call: &Value| {
+        !gemini_call_name(call)
+            .is_some_and(|name| recorded_responses.contains(&(gemini_call_id(call), name)))
+    };
     if has_native_calls || has_native_thoughts {
         // Modern Gemini keeps the model's ordered parts in content. The
         // scheduler can enrich the same call in toolCalls with its result.
         let results: HashMap<_, _> = recorded_calls
             .iter()
+            .filter(|call| needs_result(call))
             .filter_map(|call| {
                 Some((
                     (gemini_call_id(call)?, gemini_call_name(call)?),
@@ -1004,7 +1031,7 @@ fn normalize_gemini_message_content(
             }
         }
     } else {
-        let plain = raw.get("content").map(part_text).unwrap_or_default();
+        let plain = raw.get("content").map(gemini_part_text).unwrap_or_default();
         if content.is_empty() {
             content = plain;
         } else {
@@ -1013,7 +1040,12 @@ fn normalize_gemini_message_content(
     }
     if !has_native_calls {
         for call in recorded_calls {
-            append_gemini_call(&mut content, &mut invocations, call, call.get("result"));
+            append_gemini_call(
+                &mut content,
+                &mut invocations,
+                call,
+                call.get("result").filter(|_| needs_result(call)),
+            );
         }
     }
     unwrap_skill_invocations(&mut invocations);
@@ -1162,7 +1194,9 @@ fn scan_gemini_with_hooks(
             let mut started_at = start_time;
             let mut ended_at = last_updated;
 
-            for item in messages_arr {
+            let mut history = messages_arr.into_iter();
+            let mut seen_responses = HashSet::new();
+            while let Some(item) = history.next() {
                 // Legacy Gemini used `model`; current Gemini CLI uses `gemini`.
                 let msg_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("model");
                 let role = GeminiConnector::normalize_message_role(msg_type);
@@ -1187,24 +1221,45 @@ fn scan_gemini_with_hooks(
                     (None, None) => None,
                 };
 
-                let (content_str, invocations) = normalize_gemini_message_content(&item, role);
+                if role == "assistant" {
+                    seen_responses.clear();
+                }
+                let (role, content_str, invocations, linked_calls) = if let Some((content, ids)) =
+                    tool_responses::project(&item, &mut seen_responses)
+                {
+                    ("tool".to_owned(), content, Vec::new(), Some(ids))
+                } else {
+                    let (content, invocations) =
+                        normalize_gemini_message_content(&item, role, history.as_slice());
+                    (role.to_owned(), content, invocations, None)
+                };
 
                 // Empty text with no readable thoughts or named tools is not a message.
                 if content_str.trim().is_empty() {
                     continue;
                 }
 
+                let mut extra = if compact_message_extra {
+                    GeminiConnector::compact_message_extra(&item)
+                } else {
+                    item
+                };
+                if let Some(ids) = linked_calls {
+                    if !extra.get("cass").is_some_and(Value::is_object) {
+                        extra["cass"] = serde_json::json!({});
+                    }
+                    extra["cass"]["tool_call_count"] = Value::from(0);
+                    if !ids.is_empty() {
+                        extra["cass"]["referenced_tool_call_ids"] = serde_json::json!(ids);
+                    }
+                }
                 messages.push(NormalizedMessage {
                     idx: 0, // will be re-assigned after filtering
-                    role: role.to_string(),
+                    role,
                     author: None,
                     created_at: created,
                     content: content_str,
-                    extra: if compact_message_extra {
-                        GeminiConnector::compact_message_extra(&item)
-                    } else {
-                        item
-                    },
+                    extra,
                     invocations,
                     snippets: Vec::new(),
                 });

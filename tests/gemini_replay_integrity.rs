@@ -904,3 +904,75 @@ fn modern_model_parts_preserve_native_calls_and_thoughts_in_order() {
         assert_eq!(usage.tool_call_count, 2);
     }
 }
+
+#[test]
+fn recorded_function_responses_keep_tool_authorship_and_round_identity() {
+    // Gemini's updateMessagesFromHistory writes these as user-role API turns.
+    // convertSessionToClientHistory prefers a recorded result to the same
+    // scheduler result within one model round (gemini-cli 47337ee168e8).
+    let response = |id: &str, output: &str| {
+        json!({
+            "functionResponse":{"id":id,"name":"read_file","response":{"output":output}}
+        })
+    };
+    let mut model = message("model-a", "gemini", "");
+    model["toolCalls"] = json!([
+        {"id":"a","name":"read_file","args":{"path":"a"},"result":"stale scheduler copy"},
+        {"id":"b","name":"read_file","args":{"path":"b"},"result":[
+            response("a", "wrong A copy"), response("b", "B fallback")
+        ]}
+    ]);
+    let mut reply = message("result-a", "user", "");
+    reply["content"] = json!([
+        {"text":"Recorded attachment description"},
+        response("a","current A"),
+        {"inlineData":{"mimeType":"image/png","data":"MUST_REMAIN_OPAQUE"}}
+    ]);
+    let mut replay = reply.clone();
+    replay["id"] = json!("result-a-replay");
+    let mut second = message("later", "gemini", "");
+    second["content"] = json!({"functionCall":{"id":"a","name":"read_file","args":{"path":"new"}}});
+    let mut orphan = message("later-result", "user", "");
+    orphan["content"] = response("a", "later A");
+    let mut user = message("next-prompt", "user", "");
+    user["displayContent"] = json!("What's next?");
+    user["content"] = response("other", "internal prompt context");
+    let messages = [model, reply, replay, second, orphan, user];
+    let mut records = vec![header()];
+    records.extend_from_slice(&messages);
+    for fixture in [Fixture::legacy(&messages), Fixture::new(&records)] {
+        let conversation = fixture.scan_all_routes();
+        assert_eq!(
+            ids(&conversation),
+            [
+                "model-a",
+                "result-a",
+                "later",
+                "later-result",
+                "next-prompt"
+            ]
+        );
+        let msgs = &conversation.messages;
+        assert_eq!(
+            msgs[0].content,
+            "[Tool: read_file]\n[Tool: read_file]\n[Tool result: read_file] B fallback"
+        );
+        assert_eq!(msgs[0].invocations.len(), 2);
+        assert_eq!(msgs[1].role, "tool");
+        assert_eq!(
+            msgs[1].content,
+            "Recorded attachment description\n[Tool result: read_file] current A"
+        );
+        assert!(msgs[1].invocations.is_empty());
+        assert_eq!(
+            msgs[1].extra["cass"]["referenced_tool_call_ids"],
+            json!(["a"])
+        );
+        assert_eq!(msgs[1].extra["cass"]["tool_call_count"], 0);
+        assert_eq!(msgs[3].role, "tool");
+        assert_eq!(msgs[3].content, "[Tool result: read_file] later A");
+        assert_eq!(msgs[4].role, "user");
+        assert_eq!(msgs[4].content, "What's next?");
+        assert_eq!(conversation.title.as_deref(), Some("What's next?"));
+    }
+}
