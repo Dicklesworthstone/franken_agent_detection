@@ -829,3 +829,107 @@ fn native_metadata_compacts_at_32_mib_without_losing_content_identity_or_usage()
         );
     }
 }
+
+fn workspace_agent_record(id: &str, parent: Option<&str>, subtype: &str, payload: Value) -> Value {
+    let mut value = record(
+        id,
+        parent,
+        "user",
+        &[
+            json!({ "text": "private model-facing routing envelope" }),
+            json!({ "functionCall": { "name": "routing_only", "id": "hidden" } }),
+        ],
+    );
+    value["subtype"] = subtype.into();
+    value["systemPayload"] = payload;
+    value
+}
+
+// QwenLM/qwen-code 8f944a0, chatRecordingService.recordAgentMessage /
+// recordAgentMention and acp-bridge's createAgentRecordTranscriptUpdate.
+#[test]
+fn workspace_agent_replay_recovers_authored_roles_mentions_and_run_identity() {
+    let author = json!({ "agentId": "worker-1", "name": "Reviewer" });
+    let mention = workspace_agent_record(
+        "mention", None, "agent_mention",
+        json!({ "displayText": "@Writer Check the patch", "author": author,
+                "mentionedAgentIds": ["writer", 42], "mentionedSquadIds": ["review"] }),
+    );
+    let mut reply = workspace_agent_record(
+        "reply", Some("request"), "agent_message",
+        json!({ "displayText": "The patch passes.", "author": author, "runId": "job-1",
+                "status": "completed", "totalTokens": 1234 }),
+    );
+    reply["usageMetadata"] = json!({ "totalTokenCount": 1234 });
+    let fixture = Fixture::new(&[
+        mention,
+        text_record("request", Some("mention"), "user", "Verify the final patch"),
+        reply,
+        workspace_agent_record(
+            "human-mention", Some("reply"), "agent_mention",
+            json!({ "displayText": "@Reviewer Thanks", "mentionedAgentIds": ["worker-1"] }),
+        ),
+    ]);
+    let conversations = fixture.scan();
+    let conversation = &conversations[0];
+    assert_eq!(conversation.title.as_deref(), Some("Verify the final patch"));
+    assert_eq!(message_ids(conversation), ["mention", "request", "reply", "human-mention"]);
+    let mention = &conversation.messages[0];
+    assert_eq!(mention.role, "user");
+    assert_eq!(mention.author.as_deref(), Some("Reviewer"));
+    assert_eq!(mention.content, "@Writer Check the patch");
+    assert_eq!(mention.extra["cass"]["mentioned_agent_ids"], json!(["writer"]));
+    assert_eq!(mention.extra["cass"]["mentioned_squad_ids"], json!(["review"]));
+    let reply = &conversation.messages[2];
+    assert_eq!(reply.role, "assistant");
+    assert_eq!(reply.author.as_deref(), Some("Reviewer"));
+    assert_eq!(reply.content, "The patch passes.");
+    let meta = &reply.extra["cass"];
+    assert_eq!(meta["workspace_agent_id"], "worker-1");
+    assert_eq!(meta["workspace_agent_run_id"], "job-1");
+    assert_eq!(meta["workspace_agent_status"], "completed");
+    assert_eq!(meta["workspace_agent_run_tokens"], 1234);
+    let usage = extract_tokens_for_agent("qwen", &reply.extra, &reply.content, &reply.role);
+    assert_ne!(usage.data_source, TokenDataSource::Api);
+    let human = &conversation.messages[3];
+    assert_eq!(human.role, "user");
+    assert!(human.author.is_none());
+    assert_eq!(human.content, "@Reviewer Thanks");
+    for message in [mention, reply, human] {
+        assert!(message.created_at.is_some());
+        assert!(message.invocations.is_empty());
+        assert!(!message.extra.to_string().contains("routing"));
+    }
+    fixture.assert_unchanged();
+}
+
+#[test]
+fn workspace_agent_terminal_outcomes_do_not_resurrect_hidden_envelopes() {
+    let cases = [
+        ("failed", json!({ "displayText": "", "status": "failed", "error": "Worker exited" })),
+        ("cancelled", json!({ "displayText": "", "status": "cancelled" })),
+        ("offline", json!({ "displayText": "", "status": "offline" })),
+        ("quiet", json!({ "displayText": "", "status": "completed", "squadOutcome": "no_action" })),
+        ("empty", json!({ "displayText": "", "status": "completed" })),
+        ("invalid-text", json!({ "displayText": 42, "status": "failed", "error": "Hidden" })),
+        ("invalid-status", json!({ "displayText": "", "status": "running" })),
+    ];
+    let mut records = Vec::new();
+    let mut parent = None;
+    for (id, payload) in cases {
+        records.push(workspace_agent_record(id, parent, "agent_message", payload));
+        parent = Some(id);
+    }
+    records.push(workspace_agent_record("empty-mention", parent, "agent_mention", json!({ "displayText": "" })));
+    records.push(text_record("last", Some("empty-mention"), "assistant", "Ordinary reply"));
+    let fixture = Fixture::new(&records);
+    let conversations = fixture.scan();
+    let conversation = &conversations[0];
+    assert!(conversation.title.is_none());
+    assert_eq!(message_ids(conversation), ["failed", "cancelled", "offline", "quiet", "last"]);
+    assert_eq!(
+        conversation.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+        ["Worker exited", "Agent run cancelled.", "Agent run offline.", "No action needed.", "Ordinary reply"],
+    );
+    assert_eq!(conversation.messages[3].extra["cass"]["squad_outcome"], "no_action");
+}

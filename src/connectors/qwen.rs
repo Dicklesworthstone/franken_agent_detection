@@ -759,7 +759,9 @@ fn parse_qwen_jsonl(
     let title = title.or_else(|| {
         messages
             .iter()
-            .find(|message| message.role == "user")
+            .find(|message| {
+                message.role == "user" && message.extra["cass"]["subtype"] != "agent_mention"
+            })
             .map(|message| {
                 message
                     .content
@@ -956,7 +958,87 @@ fn qwen_user_display(record: &Value) -> (Option<&str>, &[Value]) {
     (display_text, parts)
 }
 
+// Qwen writes both workspace-agent subtypes as user records. Their parts hold
+// the model-facing routing envelope; native replay renders the authored
+// transcript from systemPayload (acp-bridge/src/transcript-replay.ts).
+fn qwen_workspace_agent_message(record: &Value, subtype: &str) -> Option<NormalizedMessage> {
+    let payload = record.get("systemPayload")?.as_object()?;
+    let display = payload.get("displayText")?.as_str()?;
+    let reply = subtype == "agent_message";
+    let status = payload.get("status").and_then(Value::as_str).filter(|s| {
+        matches!(*s, "completed" | "failed" | "cancelled" | "offline")
+    });
+    let no_action = payload.get("squadOutcome").and_then(Value::as_str) == Some("no_action");
+    let content = if !display.is_empty() {
+        display.to_owned()
+    } else if !reply {
+        return None;
+    } else if let Some(failure) = status.filter(|s| *s != "completed") {
+        payload
+            .get("error")
+            .and_then(Value::as_str)
+            .filter(|error| !error.is_empty())
+            .map_or_else(|| format!("Agent run {failure}."), str::to_owned)
+    } else if no_action {
+        "No action needed.".into()
+    } else {
+        return None;
+    };
+
+    // Run totals describe the delegated run, not a second model completion.
+    // Retain record identity and typed replay metadata without the envelope.
+    let mut extra = compact_qwen_record(record, 0);
+    let cass = extra["cass"].as_object_mut()?;
+    cass.remove("usage");
+    cass.remove("model");
+    let author = payload.get("author").and_then(|author| {
+        let id = author.get("agentId")?.as_str()?;
+        let name = author.get("name")?.as_str()?;
+        cass.insert("workspace_agent_id".into(), id.into());
+        Some(name.to_owned())
+    });
+    if reply {
+        if let Some(id) = payload.get("runId").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+            cass.insert("workspace_agent_run_id".into(), id.into());
+        }
+        if let Some(status) = status {
+            cass.insert("workspace_agent_status".into(), status.into());
+        }
+        if no_action {
+            cass.insert("squad_outcome".into(), "no_action".into());
+        }
+        if let Some(total) = payload.get("totalTokens").and_then(Value::as_u64) {
+            cass.insert("workspace_agent_run_tokens".into(), total.into());
+        }
+    } else {
+        for (key, normalized) in [
+            ("mentionedAgentIds", "mentioned_agent_ids"),
+            ("mentionedSquadIds", "mentioned_squad_ids"),
+        ] {
+            if let Some(ids) = payload.get(key).and_then(Value::as_array) {
+                let ids: Vec<_> = ids.iter().filter_map(Value::as_str).collect();
+                cass.insert(normalized.into(), ids.into());
+            }
+        }
+    }
+    Some(NormalizedMessage {
+        idx: 0,
+        role: if reply { "assistant" } else { "user" }.into(),
+        author,
+        content,
+        created_at: record.get("timestamp").and_then(parse_timestamp),
+        extra,
+        invocations: Vec::new(),
+        snippets: Vec::new(),
+    })
+}
+
 fn normalize_qwen_record(record: Value, compact: bool) -> Option<NormalizedMessage> {
+    if record["type"] == "user"
+        && let Some(subtype @ ("agent_message" | "agent_mention")) = record["subtype"].as_str()
+    {
+        return qwen_workspace_agent_message(&record, subtype);
+    }
     let role = match record["type"].as_str()? {
         "user" => "user",
         "assistant" => "assistant",
