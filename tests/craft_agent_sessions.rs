@@ -147,3 +147,57 @@ fn attachment_only_turns_and_portable_tool_arguments_survive() {
     let expected = format!("{}/plans/next.md", path.parent().unwrap().display());
     assert_eq!(args["paths"][0], expected);
 }
+
+#[test]
+fn interior_damage_recovers_both_sides_without_a_resume_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let header = SESSION.lines().next().unwrap();
+    let before = json!({"id":"1", "type":"user","content":"first prompt"});
+    let after = json!({"id":"2", "type":"assistant","content":"last answer"});
+    let hidden = json!({"id":"3", "type":"auth-request","content":"PRIVATE"});
+    let file = write_session(tmp.path(), "damaged", "");
+    let mut bytes = format!("{header}\n{before}\n{{broken\n").into_bytes();
+    bytes.extend_from_slice(b"\xff\n");
+    bytes.extend_from_slice(format!("{hidden}\n{after}\n").as_bytes());
+    fs::write(&file, bytes).unwrap();
+    let healthy = write_session(tmp.path(), "healthy", SESSION);
+    let ctx = ScanContext::with_roots(
+        tmp.path().into(),
+        vec![ScanRoot::local(tmp.path().into())],
+        None,
+    );
+    let connector = CraftAgentConnector::new();
+    let scanned = connector.scan(&ctx).unwrap();
+    assert_eq!(scanned.len(), 2);
+    let recovered = scanned.iter().find(|c| c.source_path == file).unwrap();
+    assert_eq!(
+        recovered
+            .messages
+            .iter()
+            .map(|m| (m.idx, m.content.as_str()))
+            .collect::<Vec<_>>(),
+        [(0, "first prompt"), (1, "last answer")]
+    );
+    assert_eq!(recovered.metadata["cass"]["skipped_message_rows"], 2);
+
+    let mut completed = Vec::new();
+    let mut emitted = Vec::new();
+    connector
+        .scan_with_source_boundaries(
+            &ctx,
+            &mut SourceScanHooks {
+                should_scan_source: None,
+                on_source_complete: Some(&mut |done| {
+                    completed.push(done.source.source_path.clone());
+                    Ok(())
+                }),
+            },
+            &mut |c| {
+                emitted.push(c.source_path);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(completed, vec![healthy.clone()]);
+    assert_eq!(emitted, vec![file, healthy]);
+}

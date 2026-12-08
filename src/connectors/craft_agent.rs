@@ -4,14 +4,13 @@ mod mirror;
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::BufReader;
+use std::io::{BufRead, BufReader, Split};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::jsonl::JsonlLines;
 use super::source_read::{BudgetReader, SourceFailures, SourceSnapshot};
 use super::utils::{
     MAX_SCAN_FILE_BYTES, excluded_scan_paths_from_env, path_is_excluded, read_capped,
@@ -218,18 +217,16 @@ fn candidates(root: &Path, excluded: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-type SessionLines = JsonlLines<BufReader<BudgetReader<File>>>;
+type SessionLines = Split<BufReader<BudgetReader<File>>>;
 
 fn open_session(path: &Path) -> Result<(Header, SessionLines)> {
-    let mut lines = JsonlLines::new(BufReader::new(BudgetReader::new(
-        File::open(path)?,
-        MAX_SCAN_FILE_BYTES,
-    )));
+    let mut lines =
+        BufReader::new(BudgetReader::new(File::open(path)?, MAX_SCAN_FILE_BYTES)).split(b'\n');
     let first = lines
         .by_ref()
-        .find(|line| line.as_ref().map_or(true, |s| !s.trim().is_empty()))
+        .find(|line| line.as_ref().map_or(true, |s| !s.trim_ascii().is_empty()))
         .context("missing Craft session header")??;
-    let header: Header = serde_json::from_str(&first)?;
+    let header: Header = serde_json::from_slice(&first)?;
     ensure!(
         !header.id.is_empty() && !header.workspace_root_path.trim().is_empty(),
         "invalid Craft identity"
@@ -398,10 +395,10 @@ fn read_conversation(
     path: &Path,
     skip_subagents: bool,
     remote_session_dir: Option<&str>,
-) -> Result<Option<NormalizedConversation>> {
+) -> Result<(Option<NormalizedConversation>, usize)> {
     let (header, lines) = open_session(path)?;
     if header.hidden == Some(true) || (skip_subagents && header.parent_session_id.is_some()) {
-        return Ok(None);
+        return Ok((None, 0));
     }
     let session_dir = if root.origin.is_remote() {
         remote_session_dir.map_or_else(
@@ -415,18 +412,34 @@ fn read_conversation(
             .into_owned()
     };
     let mut messages = Vec::new();
+    let mut skipped_rows = 0;
+    let mut tail_error = None;
     for line in lines {
         let line = line?;
-        if line.trim().is_empty() {
+        if line.trim_ascii().is_empty() {
             continue;
         }
-        let row: Row = serde_json::from_str(&line)?;
-        if let Some(m) = message(row, messages.len(), &header, &session_dir) {
-            messages.push(m);
+        // Craft restores messages independently. A later well-formed record
+        // proves the bad row is interior, whereas an unreadable tail may be an
+        // active write. Keep the existing all-or-retry behavior for that tail.
+        match serde_json::from_slice::<Row>(&line) {
+            Ok(row) => {
+                tail_error = None;
+                if let Some(m) = message(row, messages.len(), &header, &session_dir) {
+                    messages.push(m);
+                }
+            }
+            Err(error) => {
+                skipped_rows += 1;
+                tail_error = Some(error);
+            }
         }
     }
+    if let Some(error) = tail_error {
+        return Err(error.into());
+    }
     if messages.is_empty() {
-        return Ok(None);
+        return Ok((None, skipped_rows));
     }
     let title = header.name.filter(|s| !s.trim().is_empty()).or_else(|| {
         messages
@@ -460,8 +473,11 @@ fn read_conversation(
     if root.origin.is_remote() {
         conversation.metadata["cass"] = json!({"session_path_original": session_dir});
     }
+    if skipped_rows > 0 {
+        conversation.metadata["cass"]["skipped_message_rows"] = json!(skipped_rows);
+    }
     root.apply_workspace_rewrite(&mut conversation);
-    Ok(Some(conversation))
+    Ok((Some(conversation), skipped_rows))
 }
 
 impl CraftAgentConnector {
@@ -545,7 +561,7 @@ impl Connector for CraftAgentConnector {
                     continue;
                 }
             };
-            let item = match read_conversation(
+            let (item, skipped_rows) = match read_conversation(
                 &root,
                 &source.source_path,
                 skip_subagents,
@@ -573,6 +589,10 @@ impl Connector for CraftAgentConnector {
             }
             if let Err(error) = snapshot.check(&source.source_path) {
                 failures.record(&source.source_path, error);
+                continue;
+            }
+            if skipped_rows > 0 {
+                tracing::warn!(path = %source.source_path.display(), skipped_rows, "recovered Craft history with unreadable message rows");
                 continue;
             }
             hooks.complete(&SourceCompletion {
