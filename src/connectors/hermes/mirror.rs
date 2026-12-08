@@ -8,8 +8,22 @@ use crate::connectors::scan::ScanRoot;
 use crate::connectors::sqlite_source::sidecar_path;
 use crate::connectors::utils::path_is_excluded;
 use crate::hermes_roots::{home_databases, profile_databases};
+use crate::types::Platform;
 
-const HOMES: &[&[&str]] = &[&["AppData", "Local", "hermes"], &[".hermes"]];
+const WINDOWS: &[&str] = &["AppData", "Local", "hermes"];
+const DOT_HOME: &[&str] = &[".hermes"];
+
+/// The first provider directory in the source owns its subtree, even if a
+/// profile or backup below it happens to contain another store's name.
+fn owned_source(root: &ScanRoot) -> Option<(&'static [&'static str], Vec<&str>)> {
+    [DOT_HOME, WINDOWS]
+        .into_iter()
+        .filter_map(|layout| {
+            root.mirrored_source_suffix(layout)
+                .map(|suffix| (layout, suffix))
+        })
+        .max_by_key(|(layout, suffix)| layout.len() + suffix.len())
+}
 
 pub(super) fn databases(root: &ScanRoot, excluded: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
     let excluded = |path: &Path| path_is_excluded(path, excluded);
@@ -19,16 +33,23 @@ pub(super) fn databases(root: &ScanRoot, excluded: &[PathBuf]) -> io::Result<Vec
     let mut paths = Vec::new();
     // An explicitly selected profile may itself be named AppData. Match the
     // owning store before considering a shorter ancestor from another layout.
-    let owned = HOMES
-        .iter()
-        .copied()
-        .find(|layout| root.mirrored_source_suffix(layout).is_some());
-    for &layout in HOMES {
-        if owned.is_some_and(|explicit| explicit != layout) {
-            continue;
-        }
-        let suffix = root.mirrored_source_suffix(layout);
-        match suffix.as_deref() {
+    let owned = owned_source(root);
+    let windows = root.platform == Some(Platform::Windows)
+        || root.mirrored_source_path.as_deref().is_some_and(|path| {
+            matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+        });
+    let layouts = if windows {
+        [WINDOWS, DOT_HOME]
+    } else {
+        [DOT_HOME, WINDOWS]
+    };
+    for layout in layouts {
+        let suffix = match &owned {
+            Some((explicit, suffix)) if *explicit == layout => Some(suffix.as_slice()),
+            Some(_) => continue,
+            None => None,
+        };
+        match suffix {
             None | Some([]) => {
                 if let Some(home) = root.mirrored_store(layout)
                     && !excluded(&home)
@@ -107,11 +128,7 @@ pub(super) fn profile_name<'a>(root: &'a ScanRoot, db: &'a Path) -> Option<&'a s
     if !root.path.is_dir() || db.file_name()? != "state.db" {
         return None;
     }
-    match HOMES
-        .iter()
-        .find_map(|layout| root.mirrored_source_suffix(layout))?
-        .as_slice()
-    {
+    match owned_source(root)?.1.as_slice() {
         ["profiles"] => db.parent()?.file_name()?.to_str(),
         ["profiles", name] | ["profiles", name, "state.db" | "state.db-wal"] => Some(name),
         _ => None,

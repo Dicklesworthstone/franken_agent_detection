@@ -246,6 +246,11 @@ fn remote_profile_stores_keep_source_scope_and_qualify_colliding_ids() {
         ),
         ("~/.hermes/state.db", vec!["state.db"], vec!["shared"]),
         ("~/foreign/profiles/red/state.db", vec!["state.db"], vec![]),
+        (
+            "~/.hermes/backups/AppData/Local/hermes/state.db",
+            vec!["state.db"],
+            vec![],
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -286,6 +291,32 @@ fn remote_profile_stores_keep_source_scope_and_qualify_colliding_ids() {
             .collect();
         ids.sort_unstable();
         assert_eq!(ids, expected, "{source}");
+    }
+}
+
+#[test]
+fn whole_home_mirrors_select_the_remote_platform_when_both_installations_exist() {
+    use franken_agent_detection::{Origin, Platform};
+
+    let temp = tempfile::tempdir().unwrap();
+    let container = temp.path();
+    let home = container.join("tester");
+    drop(database(&home.join(".hermes/state.db"), &["dot-home"]));
+    drop(database(
+        &home.join("AppData/Local/hermes/state.db"),
+        &["windows-native"],
+    ));
+    for (source, platform, expected) in [
+        ("/home/tester", None, "dot-home"),
+        (r"C:\Users\tester", None, "windows-native"),
+        ("/home/tester", Some(Platform::Windows), "windows-native"),
+    ] {
+        let root = ScanRoot::remote(container.to_owned(), Origin::remote("tester"), platform)
+            .with_mirrored_source_path(source);
+        let ctx = ScanContext::with_roots(container.to_owned(), vec![root], None);
+        let conversations = HermesConnector::new().scan(&ctx).unwrap();
+        assert_eq!(conversations.len(), 1, "{source}");
+        assert_eq!(conversations[0].external_id.as_deref(), Some(expected));
     }
 }
 
