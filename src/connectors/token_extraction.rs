@@ -1536,11 +1536,8 @@ pub fn extract_tokens_for_agent(
         "amp" => extract_amp_tokens(extra, role),
         "opencode" => extract_opencode_tokens(extra, role),
         "goose" => extract_goose_tokens(extra, role),
-        // The modern Kimi parser attaches recognized usage.record input and
-        // output counts to the preceding assistant message. Read only that
-        // attachment: raw bookkeeping events and cumulative/session totals
-        // are not independently countable messages. Cache fields remain
-        // metadata because Kimi's additive/subset semantics are unknown.
+        // Both Kimi runtimes attach one step report to its owning assistant.
+        // Older records expose ambiguous cache fields using different names.
         "kimi" => {
             let usage = extra.pointer("/cass/token_usage");
             let model_name = extra
@@ -1567,7 +1564,7 @@ pub fn extract_tokens_for_agent(
                         .map(|name| normalize_model(name).provider)
                 });
             let read = |key: &str| usage.and_then(|u| u.get(key)).and_then(Value::as_i64);
-            let input_tokens = read("input_tokens");
+            let input_tokens = read("input_other").or_else(|| read("input_tokens"));
             let output_tokens = read("output_tokens");
             let tool_call_count = extra
                 .pointer("/cass/tool_call_count")
@@ -1585,6 +1582,8 @@ pub fn extract_tokens_for_agent(
                 provider,
                 input_tokens,
                 output_tokens,
+                cache_read_tokens: read("input_cache_read"),
+                cache_creation_tokens: read("input_cache_creation"),
                 has_tool_calls: tool_call_count > 0,
                 tool_call_count,
                 data_source: if input_tokens.is_some() || output_tokens.is_some() {

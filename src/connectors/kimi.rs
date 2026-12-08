@@ -20,6 +20,10 @@
 //! `usage.record`, ...) and an RFC3339 `time` field. `state.json` carries
 //! `title`, `workDir`, `createdAt`, and `updatedAt`.
 
+mod usage;
+
+use usage::StepUsage;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::BufRead;
@@ -756,6 +760,7 @@ fn parse_kimi_session_reader(
     let mut started_at: Option<i64> = None;
     let mut ended_at: Option<i64> = None;
 
+    let mut step = StepUsage::default();
     for line_res in JsonlLines::new(reader) {
         let line = line_res.with_context(|| format!("read kimi wire file {}", path.display()))?;
 
@@ -772,11 +777,27 @@ fn parse_kimi_session_reader(
         let created = val.get("timestamp").and_then(parse_kimi_timestamp);
         update_time_bounds(&mut started_at, &mut ended_at, created);
 
+        match val.pointer("/message/type").and_then(Value::as_str) {
+            Some(
+                "StepBegin" | "StepRetry" | "StepInterrupted" | "TurnBegin" | "SteerInput"
+                | "TurnEnd",
+            ) => {
+                step.finish(&mut messages);
+            }
+            Some("StatusUpdate") => {
+                if let Some(usage) = val.pointer("/message/payload/token_usage") {
+                    step.record(usage, None);
+                }
+                continue;
+            }
+            _ => {}
+        }
         if let Some(message) = legacy_wire_message(val, created) {
             messages.push(message);
         }
     }
 
+    step.finish(&mut messages);
     crate::types::reindex_messages(&mut messages);
 
     if messages.is_empty() {
@@ -1038,6 +1059,7 @@ fn parse_kimi_code_session_reader(
     let mut pending_prompt: Option<PendingPrompt> = None;
     // toolCallId -> index of the message carrying that tool.call invocation.
     let mut call_index_by_id: HashMap<String, usize> = HashMap::new();
+    let mut step = StepUsage::default();
     let mut active_model: Option<String> = None;
 
     for line_res in JsonlLines::new(reader) {
@@ -1057,7 +1079,9 @@ fn parse_kimi_code_session_reader(
         let top_type = val.get("type").and_then(Value::as_str).unwrap_or_default();
 
         match top_type {
+            "turn.ended" => step.finish(&mut messages),
             "turn.prompt" => {
+                step.finish(&mut messages);
                 // Two prompts in a row: the first was never echoed, emit it.
                 flush_pending_prompt(&mut messages, &mut pending_prompt);
                 let text = val.get("input").map(flatten_content).unwrap_or_default();
@@ -1076,6 +1100,10 @@ fn parse_kimi_code_session_reader(
                     .and_then(|m| m.get("content"))
                     .map(flatten_content)
                     .unwrap_or_default();
+
+                if matches!(role.as_str(), "user" | "human") {
+                    step.finish(&mut messages);
+                }
 
                 // The echo of the held-back turn.prompt: emit exactly once.
                 // "user" and "human" are both user-role spellings in the
@@ -1123,6 +1151,12 @@ fn parse_kimi_code_session_reader(
                 }
 
                 match event_type {
+                    "step.begin" => step.finish(&mut messages),
+                    "step.end" => {
+                        if let Some(usage) = event.get("usage") {
+                            step.record(usage, active_model.as_deref());
+                        }
+                    }
                     "content.part" => {
                         let part = event.get("part");
                         let part_type = part
@@ -1267,12 +1301,13 @@ fn parse_kimi_code_session_reader(
                 }
             }
             "usage.record" => {
-                // Documented event type (module header) with no published
-                // field shape; accept both a flat token record and one
-                // nested under "usage", tolerating the common cache
-                // spellings. Unknown shapes are ignored rather than
-                // guessed. Bookkeeping only: the pending turn.prompt must
-                // survive it (cass#351).
+                if val
+                    .get("usageScope")
+                    .and_then(Value::as_str)
+                    .is_some_and(|scope| scope != "turn")
+                {
+                    continue;
+                }
                 let block = val.get("usage").unwrap_or(&val);
                 let record_model = val
                     .get("model")
@@ -1283,6 +1318,11 @@ fn parse_kimi_code_session_reader(
                 if let Some(ref model) = record_model {
                     active_model = Some(model.clone());
                 }
+                if step.record(block, active_model.as_deref()) {
+                    continue;
+                }
+                // Compatibility with older snake_case records whose cache
+                // counts have no declared additive/subset semantics.
                 let field = |key: &str| {
                     block.get(key).and_then(Value::as_i64).or_else(|| {
                         block
@@ -1317,7 +1357,8 @@ fn parse_kimi_code_session_reader(
                 }
                 usage.insert("data_source".to_string(), Value::String("api".to_string()));
 
-                let target = messages
+                let target = step
+                    .messages(&mut messages)
                     .iter_mut()
                     .rev()
                     .find(|m| m.role == "assistant" && m.invocations.is_empty());
@@ -1348,6 +1389,7 @@ fn parse_kimi_code_session_reader(
 
     flush_pending_prompt(&mut messages, &mut pending_prompt);
 
+    step.finish(&mut messages);
     crate::types::reindex_messages(&mut messages);
 
     if messages.is_empty() {
