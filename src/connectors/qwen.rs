@@ -15,6 +15,7 @@
 //! `user`, `assistant`, `tool_result` and parent-linked `system` records.
 
 mod attachments;
+mod mirror;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -54,6 +55,7 @@ const QWEN_USAGE_KEYS: [&str; 6] = [
 struct QwenSourceRoot {
     root: ScanRoot,
     include_legacy: bool,
+    mirror_layout: Option<PathBuf>,
 }
 
 pub struct QwenConnector;
@@ -83,20 +85,15 @@ impl QwenConnector {
     }
 
     fn append_qwen_roots(roots: &mut Vec<QwenSourceRoot>, scan_root: &ScanRoot) {
-        if let Some(mirrored) = scan_root
-            .mirrored_store(&[".qwen", "projects"])
-            .or_else(|| scan_root.mirrored_store(&[".qwen", "tmp"]))
-        {
-            roots.push(QwenSourceRoot {
-                root: scan_root.with_path(mirrored),
-                include_legacy: true,
-            });
+        if scan_root.origin.is_remote() && scan_root.mirrored_source_path.is_some() {
+            QwenSourceRoot::append_mirrors(roots, scan_root);
             return;
         }
         let base = &scan_root.path;
         if Self::looks_like_qwen_storage(base) {
             roots.push(QwenSourceRoot {
                 root: scan_root.clone(),
+                mirror_layout: None,
                 include_legacy: true,
             });
             return;
@@ -106,6 +103,7 @@ impl QwenConnector {
         if candidate.is_dir() {
             roots.push(QwenSourceRoot {
                 root: scan_root.with_path(candidate),
+                mirror_layout: None,
                 include_legacy: true,
             });
         }
@@ -115,6 +113,7 @@ impl QwenConnector {
             // and record schema. Gemini's session-*.json is not Qwen evidence.
             roots.push(QwenSourceRoot {
                 root: scan_root.clone(),
+                mirror_layout: None,
                 include_legacy: false,
             });
         }
@@ -249,8 +248,9 @@ impl QwenConnector {
     }
 
     /// Discovery stays pre-parse so malformed source artifacts can be mirrored.
-    fn session_files(root: &Path, include_legacy: bool) -> Vec<PathBuf> {
-        if Self::is_metadata_event(root, include_legacy) {
+    fn session_files(source: &QwenSourceRoot) -> Vec<PathBuf> {
+        let root = &source.root.path;
+        if source.mirror_layout.is_none() && Self::is_metadata_event(root, source.include_legacy) {
             return Self::metadata_event_sessions(root);
         }
         let mut out = Vec::new();
@@ -263,10 +263,14 @@ impl QwenConnector {
                 continue;
             }
 
-            if Self::is_native_session_file(entry.path())
-                || Self::is_subagent_session_file(entry.path())
-                || (include_legacy && Self::is_legacy_session_file(entry.path()))
-            {
+            let admitted = if source.mirror_layout.is_some() {
+                mirror::is_transcript(&source.layout_for(entry.path()))
+            } else {
+                Self::is_native_session_file(entry.path())
+                    || Self::is_subagent_session_file(entry.path())
+                    || (source.include_legacy && Self::is_legacy_session_file(entry.path()))
+            };
+            if admitted {
                 out.push(entry.path().to_path_buf());
             }
         }
@@ -291,6 +295,7 @@ impl QwenConnector {
                 if root.is_dir() {
                     roots.push(QwenSourceRoot {
                         root: ScanRoot::local(root),
+                        mirror_layout: None,
                         include_legacy: true,
                     });
                 }
@@ -307,18 +312,18 @@ impl QwenConnector {
                 source.root.path.clone(),
             )
         });
-        roots.dedup_by(|a, b| a.root.path == b.root.path);
+        roots.dedup_by(|a, b| a.root.path == b.root.path && a.mirror_layout == b.mirror_layout);
         roots
     }
 
     fn visit_sources(
         ctx: &ScanContext,
         mut visit: impl FnMut(
-            &ScanRoot,
+            &QwenSourceRoot,
             DiscoveredSourceFile,
             Option<DiscoveredSourceFile>,
             Option<PathBuf>,
-        ) -> Result<()>,
+        ) -> Result<bool>,
     ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut seen_files = HashSet::new();
@@ -326,7 +331,8 @@ impl QwenConnector {
         let metadata_events: HashSet<_> = roots
             .iter()
             .filter(|source| {
-                Self::is_metadata_event(&source.root.path, source.include_legacy)
+                source.mirror_layout.is_none()
+                    && Self::is_metadata_event(&source.root.path, source.include_legacy)
                     && !path_is_excluded(&source.root.path, &excluded_paths)
                     && match fs::symlink_metadata(&source.root.path) {
                         Ok(metadata) => metadata.is_file(),
@@ -336,18 +342,25 @@ impl QwenConnector {
             .map(|source| source.root.path.clone())
             .collect();
         for source_root in roots {
-            let root = source_root.root;
+            let root = &source_root.root;
             if path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
-            for path in Self::session_files(&root.path, source_root.include_legacy) {
-                if path_is_excluded(&path, &excluded_paths)
-                    || !seen_files.insert(qwen_source_key(&path))
-                {
+            for path in Self::session_files(&source_root) {
+                if path_is_excluded(&path, &excluded_paths) {
                     continue;
                 }
-                let candidate = metadata_path(&path)
-                    .filter(|metadata| !path_is_excluded(metadata, &excluded_paths));
+                let key = qwen_source_key(&path);
+                if seen_files.contains(&key) {
+                    continue;
+                }
+                let candidate = metadata_path(&path, &source_root.layout_for(&path))
+                    .filter(|metadata| !path_is_excluded(metadata, &excluded_paths))
+                    .filter(|metadata| {
+                        source_root.mirror_layout.is_none()
+                            || (metadata.starts_with(&root.path)
+                                && !fs::symlink_metadata(metadata).is_ok_and(|m| m.is_symlink()))
+                    });
                 let metadata_event = candidate
                     .as_ref()
                     .is_some_and(|file| metadata_events.contains(file));
@@ -356,7 +369,7 @@ impl QwenConnector {
                         Some(
                             DiscoveredSourceFile::new(
                                 "qwen",
-                                &root,
+                                root,
                                 metadata,
                                 DiscoveredSourceRole::MetadataSidecar,
                                 false,
@@ -377,13 +390,18 @@ impl QwenConnector {
                 }
                 let transcript = DiscoveredSourceFile::new(
                     "qwen",
-                    &root,
+                    root,
                     path,
                     DiscoveredSourceRole::PrimarySessionLog,
                     true,
                 )
                 .with_fs_metadata();
-                visit(&root, transcript, sidecar, absent_sidecar)?;
+                // An older exact copy may be ineligible while a broader selection
+                // also owns fresh metadata. Conflicting copied subagent parent
+                // names are resolved by the transcript's native identity check.
+                if visit(&source_root, transcript, sidecar, absent_sidecar)? {
+                    seen_files.insert(key);
+                }
             }
         }
         Ok(())
@@ -425,7 +443,7 @@ impl Connector for QwenConnector {
                 Ok(pair) => pair,
                 Err(error) => {
                     failures.record(path, error);
-                    return Ok(());
+                    return Ok(true);
                 }
             };
             let sidecar = sidecar.as_ref().map(|file| file.source_path.as_path());
@@ -444,29 +462,34 @@ impl Connector for QwenConnector {
                 }
                 Ok(())
             };
-            let parsed = match check().and_then(|()| parse_qwen_session(path, sidecar)) {
+            let parsed = match check()
+                .and_then(|()| parse_qwen_session(path, &root.layout_for(path), sidecar))
+            {
                 Err(error) if error.downcast_ref::<std::io::Error>().is_some() => {
                     failures.record(path, error);
-                    return Ok(());
+                    return Ok(true);
                 }
                 parsed => parsed,
             };
             if let Err(error) = check() {
                 failures.record(path, error);
-                return Ok(());
+                return Ok(true);
             }
             match parsed {
                 Ok(Some(mut conversation)) => {
-                    root.apply_workspace_rewrite(&mut conversation);
+                    root.root.apply_workspace_rewrite(&mut conversation);
                     on_conversation(conversation)?;
                     if let Err(error) = check() {
                         failures.record(path, error);
                     }
                 }
-                Ok(None) => {}
-                Err(error) => tracing::debug!(path = %path.display(), %error, "qwen parse error"),
+                Ok(None) => return Ok(root.mirror_layout.is_none()),
+                Err(error) => {
+                    tracing::debug!(path = %path.display(), %error, "qwen parse error");
+                    return Ok(root.mirror_layout.is_none());
+                }
             }
-            Ok(())
+            Ok(true)
         })?;
         failures.finish("qwen")
     }
@@ -481,14 +504,14 @@ impl Connector for QwenConnector {
             {
                 files.push(sidecar);
             }
-            Ok(())
+            Ok(true)
         })?;
         Ok(files)
     }
 }
 
-fn metadata_path(path: &Path) -> Option<PathBuf> {
-    if QwenConnector::is_subagent_session_file(path) {
+fn metadata_path(path: &Path, layout: &Path) -> Option<PathBuf> {
+    if QwenConnector::is_subagent_session_file(layout) {
         return Some(path.with_extension("meta.json"));
     }
     if path.extension()?.eq_ignore_ascii_case("json") {
@@ -720,6 +743,7 @@ fn parse_qwen_jsonl(
     path: &Path,
     compact: bool,
     sidecar: Option<&Path>,
+    subagent_layout: Option<&Path>,
 ) -> Result<Option<NormalizedConversation>> {
     let QwenHistory {
         records,
@@ -730,10 +754,7 @@ fn parse_qwen_jsonl(
         ended_at,
         native_signature,
         agent_id,
-    } = read_qwen_jsonl(
-        reader,
-        QwenConnector::is_subagent_session_file(path).then_some(path),
-    )?;
+    } = read_qwen_jsonl(reader, subagent_layout)?;
     if !native_signature {
         return Ok(None);
     }
@@ -1207,6 +1228,7 @@ fn compact_qwen_record(record: &Value, tool_call_count: usize) -> Value {
 /// Parse a Qwen session file into a `NormalizedConversation`.
 fn parse_qwen_session(
     path: &Path,
+    layout: &Path,
     sidecar: Option<&Path>,
 ) -> Result<Option<NormalizedConversation>> {
     if path
@@ -1215,7 +1237,13 @@ fn parse_qwen_session(
     {
         let file = fs::File::open(path)?;
         let compact = file.metadata()?.len() >= LARGE_SESSION_EXTRA_COMPACT_THRESHOLD_BYTES;
-        return parse_qwen_jsonl(BufReader::new(file), path, compact, sidecar);
+        return parse_qwen_jsonl(
+            BufReader::new(file),
+            path,
+            compact,
+            sidecar,
+            QwenConnector::is_subagent_session_file(layout).then_some(layout),
+        );
     }
     // Whole-session JSON loads into a full DOM; enforce the project's
     // 100MB scan cap (chatgpt policy).
@@ -1418,6 +1446,7 @@ mod tests {
                 },
                 Path::new("/fixture/chats/session.jsonl"),
                 false,
+                None,
                 None,
             );
             let error = result.unwrap_err();
