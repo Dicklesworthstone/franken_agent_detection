@@ -951,7 +951,8 @@ scan reports the source failure.
 | `chatgpt` | AES-256-GCM decryption for ChatGPT desktop v2/v3. Plaintext desktop history and explicit JSON exports work with `connectors`. |
 | `antigravity-sqlite` | Optional Antigravity summary titles, workspaces, and parent identities |
 | `cursor` | Cursor Composer/legacy SQLite history; native Agent JSONL is available with `connectors` |
-| `opencode`, `goose`, `hermes`, `crush`, `devin`, `shelley` | SQLite-backed stores for those agents |
+| `opencode` | OpenCode SQLite stores. Legacy session, message and part JSON directories are readable with `connectors`. |
+| `goose`, `hermes`, `crush`, `devin`, `shelley` | SQLite-backed stores for those agents |
 | `zcode` | Schema-aware ZCode CLI / Desktop SQLite transcripts |
 | `mcode` | MiniMax Code | Manifest-validated v2 transcripts, with local runtime catalog metadata under the `mcode` feature |
 | `maka` | Apache Maka desktop workspace SQLite transcripts |

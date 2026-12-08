@@ -75,7 +75,7 @@ pub use connectors::maka::{MakaConnector, is_maka_container};
 pub use connectors::mcode::McodeConnector;
 #[cfg(feature = "mcode")]
 pub use connectors::mcode::is_mcode_container;
-#[cfg(feature = "opencode")]
+#[cfg(feature = "connectors")]
 pub use connectors::opencode::OpenCodeConnector;
 #[cfg(feature = "connectors")]
 pub use connectors::pi_durable::BonsaiConnector;
@@ -2953,7 +2953,6 @@ mod tests {
                 ("goose", cfg!(feature = "goose")),
                 ("grok_bot", cfg!(feature = "grok-bot")),
                 ("hermes", cfg!(feature = "hermes")),
-                ("opencode", cfg!(feature = "opencode")),
                 ("zcode", cfg!(feature = "zcode")),
                 ("maka", cfg!(feature = "maka")),
                 ("t3code", cfg!(feature = "t3code")),

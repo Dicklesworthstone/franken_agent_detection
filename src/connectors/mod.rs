@@ -43,7 +43,6 @@ pub mod mcode;
 pub mod muse;
 pub mod omp;
 pub mod openclaw;
-#[cfg(feature = "opencode")]
 pub mod opencode;
 pub mod openhands;
 pub mod path_trie;
@@ -290,7 +289,7 @@ pub fn franken_detection_for_connector(connector_slug: &str) -> Option<Detection
 /// Get all available connector factories.
 ///
 /// Returns a vec of (slug, constructor) pairs for every connector compiled into
-/// this build. Feature-gated connectors (such as opencode and goose) are conditionally
+/// this build. Feature-gated connectors (such as alma and goose) are conditionally
 /// included based on the enabled Cargo features.
 #[must_use]
 #[allow(clippy::type_complexity)]
@@ -335,6 +334,7 @@ pub fn get_connector_factories() -> Vec<(&'static str, fn() -> Box<dyn Connector
         ("kiro", || Box::new(kiro::KiroConnector::new())),
         ("mcode", || Box::new(mcode::McodeConnector::new())),
         ("muse", || Box::new(muse::MuseConnector::new())),
+        ("opencode", || Box::new(opencode::OpenCodeConnector::new())),
         ("openclaw", || Box::new(openclaw::OpenClawConnector::new())),
         ("openhands", || {
             Box::new(openhands::OpenHandsConnector::new())
@@ -355,8 +355,6 @@ pub fn get_connector_factories() -> Vec<(&'static str, fn() -> Box<dyn Connector
     v.push(("grok_bot", || Box::new(grok_bot::GrokBotConnector::new())));
     #[cfg(feature = "codebuff")]
     v.push(("codebuff", || Box::new(codebuff::CodebuffConnector::new())));
-    #[cfg(feature = "opencode")]
-    v.push(("opencode", || Box::new(opencode::OpenCodeConnector::new())));
     #[cfg(feature = "maka")]
     v.push(("maka", || Box::new(maka::MakaConnector::new())));
     #[cfg(feature = "t3code")]

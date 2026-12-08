@@ -34,26 +34,34 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+#[cfg(feature = "opencode")]
 use frankensqlite::compat::{OpenFlags, ParamValue, RowExt};
+#[cfg(feature = "opencode")]
 use frankensqlite::{Row, SqliteValue, params};
 
-use super::sqlite_source::{SqliteSource, database_for_wal, sidecar_path};
+use super::sqlite_source::database_for_wal;
+#[cfg(feature = "opencode")]
+use super::sqlite_source::{SqliteSource, sidecar_path};
+#[cfg(feature = "opencode")]
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
 use super::utils::read_capped;
 
 /// Max ids bound into a single `... IN (?, ?, …)` chunk. Kept well under
 /// SQLite's default 999-parameter ceiling. (#372: incremental opencode scans
 /// load only the changed sessions' messages/parts instead of the whole DB.)
+#[cfg(feature = "opencode")]
 const OPENCODE_SQL_IN_CHUNK: usize = 800;
 
 /// Emit a scan liveness tick every N decoded rows during a large sqlite scan so
 /// the host stall watchdog sees progress before the first conversation is
 /// yielded (cass#373 Variant A). Frequent enough that a multi-minute full scan
 /// never leaves a >120s silent gap; cheap enough to be noise otherwise.
+#[cfg(feature = "opencode")]
 const OPENCODE_SCAN_TICK_EVERY: usize = 2000;
 
 /// Call `tick` (if present) once every `OPENCODE_SCAN_TICK_EVERY` rows.
 #[inline]
+#[cfg(feature = "opencode")]
 fn opencode_scan_tick(tick: Option<&(dyn Fn() + Send + Sync)>, row_index: usize) {
     if row_index % OPENCODE_SCAN_TICK_EVERY == 0
         && let Some(tick) = tick
@@ -77,6 +85,7 @@ use crate::types::{
 
 pub struct OpenCodeConnector;
 
+#[cfg(feature = "opencode")]
 struct SqliteReadOptions<'a> {
     emit: bool,
     // Direct extraction tests retain their activity-time query semantics.
@@ -157,6 +166,7 @@ impl OpenCodeConnector {
     /// in priority order. Exposed so that scan paths can fall back through
     /// them even when the caller provided an explicit (non-matching)
     /// `data_dir`.
+    #[cfg(feature = "opencode")]
     fn sqlite_db_candidates() -> Vec<PathBuf> {
         Self::sqlite_db_candidates_from(
             env_path_nonempty("OPENCODE_SQLITE_DB"),
@@ -169,6 +179,7 @@ impl OpenCodeConnector {
     /// Pure, env-free variant of [`Self::sqlite_db_candidates`] for tests.
     /// Every environment-dependent input is passed in explicitly so the
     /// resulting list is fully deterministic.
+    #[cfg(feature = "opencode")]
     fn sqlite_db_candidates_from(
         explicit_override: Option<PathBuf>,
         home: Option<&Path>,
@@ -222,6 +233,7 @@ impl OpenCodeConnector {
                 .is_some_and(|p| p.file_name().is_some_and(|name| name == "AppData"))
     }
 
+    #[cfg(feature = "opencode")]
     fn append_explicit_db_candidates(out: &mut Vec<PathBuf>, base: &Path) {
         let file_name = base.file_name().and_then(|n| n.to_str());
         let is_config = file_name.is_some_and(|n| n == ".config");
@@ -296,6 +308,7 @@ impl OpenCodeConnector {
 
     /// An explicit mirror names one native store or database. Transport
     /// siblings and the local data directory are not additional candidates.
+    #[cfg(feature = "opencode")]
     fn mirrored_sqlite_roots(root: &ScanRoot) -> Vec<ScanRoot> {
         let mut roots = Vec::new();
         for store in [
@@ -350,6 +363,7 @@ impl OpenCodeConnector {
         (priority, exact, path.components().count())
     }
 
+    #[cfg(feature = "opencode")]
     fn sqlite_sources(ctx: &ScanContext, excluded_paths: &[PathBuf]) -> Vec<SqliteSource> {
         let mut candidates = Vec::<(ScanRoot, PathBuf, u8)>::new();
         let wal_events_only = Self::only_wal_events(ctx);
@@ -529,6 +543,7 @@ impl OpenCodeConnector {
         roots.into_iter().map(|(root, _)| root).collect()
     }
 
+    #[cfg(feature = "opencode")]
     fn source_modified_since(source: &SqliteSource, ctx: &ScanContext) -> bool {
         if source.modified_since(ctx) {
             return true;
@@ -563,6 +578,7 @@ impl OpenCodeConnector {
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut out = Vec::new();
+        #[cfg(feature = "opencode")]
         for source in Self::sqlite_sources(ctx, &excluded_paths) {
             if can_discover_database(&source.database.source_path) {
                 out.extend(source.files().cloned());
@@ -714,7 +730,10 @@ impl OpenCodeConnector {
             );
         }
     }
+}
 
+#[cfg(feature = "opencode")]
+impl OpenCodeConnector {
     /// Collect the internal activity-time query used by extraction fixtures.
     /// Production scans select complete snapshots using database/WAL freshness.
     #[cfg(test)]
@@ -1315,6 +1334,7 @@ impl OpenCodeConnector {
     }
 }
 
+#[cfg(feature = "opencode")]
 struct SqliteMessageRow {
     session_id: String,
     id: String,
@@ -1322,6 +1342,7 @@ struct SqliteMessageRow {
     time_created_raw: Option<SqliteValue>,
 }
 
+#[cfg(feature = "opencode")]
 struct PendingSqliteMessage {
     created_at: Option<i64>,
     message_id: String,
@@ -1329,6 +1350,7 @@ struct PendingSqliteMessage {
 }
 
 /// One OpenCode 2.x `session_message` row (cass GH #504).
+#[cfg(feature = "opencode")]
 struct SqliteV2MessageRow {
     session_id: String,
     id: String,
@@ -1341,6 +1363,7 @@ struct SqliteV2MessageRow {
 /// Session row from SQLite.
 /// Timestamps are read as raw SQLite values because Drizzle ORM
 /// may store them as TEXT (ISO 8601) or INTEGER (epoch seconds/ms).
+#[cfg(feature = "opencode")]
 struct SqliteSession {
     id: String,
     title: Option<String>,
@@ -1352,6 +1375,7 @@ struct SqliteSession {
 
 /// Deserialized message.data JSON from SQLite.
 #[derive(Debug, Deserialize)]
+#[cfg(feature = "opencode")]
 struct SqliteMessageData {
     #[serde(default)]
     role: Option<String>,
@@ -1369,6 +1393,7 @@ struct SqliteMessageData {
 
 /// Deserialized part.data JSON from SQLite.
 #[derive(Debug, Default, Deserialize)]
+#[cfg(feature = "opencode")]
 struct SqlitePartData {
     #[serde(default)]
     id: Option<String>,
@@ -1499,68 +1524,78 @@ impl Connector for OpenCodeConnector {
         let excluded_paths = excluded_scan_paths_from_env()?;
         // Migrated copies share IDs within one source. Separate remote
         // origins can legitimately contain the same ID and must both survive.
-        let mut native_ids = HashMap::<String, HashSet<String>>::new();
         let mut seen_ids = HashSet::<(String, String)>::new();
-        let mut failed_native_directories = HashSet::<(String, PathBuf)>::new();
-        let mut sqlite_result = Ok(());
+        #[cfg(feature = "opencode")]
+        let (native_ids, failed_native_directories, sqlite_result) = {
+            let mut native_ids = HashMap::<String, HashSet<String>>::new();
+            let mut failed_native_directories = HashSet::<(String, PathBuf)>::new();
+            let mut sqlite_result = Ok(());
 
-        for source in Self::sqlite_sources(ctx, &excluded_paths) {
-            let db = &source.database.source_path;
-            let source_id = &source.root.origin.source_id;
-            let mut owned_ids = HashSet::new();
-            let mut callback_failed = false;
-            ctx.tick();
-            let result = Self::stream_from_sqlite(
-                db,
-                &SqliteReadOptions {
-                    emit: Self::source_modified_since(&source, ctx),
-                    since_ts: None,
-                    progress_tick: ctx.progress_tick.as_deref(),
-                    excluded_paths: &excluded_paths,
-                    previously_owned_ids: native_ids.get(source_id),
-                },
-                &mut owned_ids,
-                &mut |mut conversation| {
-                    if conversation
-                        .external_id
-                        .as_ref()
-                        .is_some_and(|id| !seen_ids.insert((source_id.clone(), id.clone())))
-                    {
-                        return Ok(());
-                    }
-                    conversation.metadata["origin"] = serde_json::to_value(&source.root.origin)?;
-                    source.root.apply_workspace_rewrite(&mut conversation);
-                    let emitted = on_conversation(conversation);
-                    callback_failed = emitted.is_err();
-                    emitted
-                },
-            );
-            native_ids
-                .entry(source_id.clone())
-                .or_default()
-                .extend(owned_ids);
-            if callback_failed {
-                return result;
-            }
-            if let Err(error) = result {
-                if let Some(directory) = db.parent() {
-                    failed_native_directories.insert((
-                        source_id.clone(),
-                        fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf()),
-                    ));
-                }
-                tracing::warn!(
-                    db = %db.display(),
-                    error = %format_args!("{error:#}"),
-                    "opencode sqlite: failed to read store; conversations from it may be missing"
+            for source in Self::sqlite_sources(ctx, &excluded_paths) {
+                let db = &source.database.source_path;
+                let source_id = &source.root.origin.source_id;
+                let mut owned_ids = HashSet::new();
+                let mut callback_failed = false;
+                ctx.tick();
+                let result = Self::stream_from_sqlite(
+                    db,
+                    &SqliteReadOptions {
+                        emit: Self::source_modified_since(&source, ctx),
+                        since_ts: None,
+                        progress_tick: ctx.progress_tick.as_deref(),
+                        excluded_paths: &excluded_paths,
+                        previously_owned_ids: native_ids.get(source_id),
+                    },
+                    &mut owned_ids,
+                    &mut |mut conversation| {
+                        if conversation
+                            .external_id
+                            .as_ref()
+                            .is_some_and(|id| !seen_ids.insert((source_id.clone(), id.clone())))
+                        {
+                            return Ok(());
+                        }
+                        conversation.metadata["origin"] =
+                            serde_json::to_value(&source.root.origin)?;
+                        source.root.apply_workspace_rewrite(&mut conversation);
+                        let emitted = on_conversation(conversation);
+                        callback_failed = emitted.is_err();
+                        emitted
+                    },
                 );
-                if sqlite_result.is_ok() {
-                    sqlite_result =
-                        Err(error
+                native_ids
+                    .entry(source_id.clone())
+                    .or_default()
+                    .extend(owned_ids);
+                if callback_failed {
+                    return result;
+                }
+                if let Err(error) = result {
+                    if let Some(directory) = db.parent() {
+                        failed_native_directories.insert((
+                            source_id.clone(),
+                            fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf()),
+                        ));
+                    }
+                    tracing::warn!(
+                        db = %db.display(),
+                        error = %format_args!("{error:#}"),
+                        "opencode sqlite: failed to read store; conversations from it may be missing"
+                    );
+                    if sqlite_result.is_ok() {
+                        sqlite_result = Err(error
                             .context(format!("failed to read OpenCode store {}", db.display(),)));
+                    }
                 }
             }
-        }
+            (native_ids, failed_native_directories, sqlite_result)
+        };
+        #[cfg(not(feature = "opencode"))]
+        let (native_ids, failed_native_directories, sqlite_result) = (
+            HashMap::<String, HashSet<String>>::new(),
+            HashSet::<(String, PathBuf)>::new(),
+            Ok(()),
+        );
 
         if Self::only_wal_events(ctx) {
             return sqlite_result;
@@ -1731,6 +1766,7 @@ fn normalize_opencode_timestamp(ts: Option<i64>) -> Option<i64> {
     })
 }
 
+#[cfg(feature = "opencode")]
 struct OpenCodeSchema {
     session_tables: Vec<&'static str>,
     v1_messages: bool,
@@ -1738,6 +1774,7 @@ struct OpenCodeSchema {
     v2_parts: bool,
 }
 
+#[cfg(feature = "opencode")]
 impl OpenCodeSchema {
     /// A readable foreign or unsupported schema is skipped. Failure to inspect
     /// the schema or read admitted rows means the scan is incomplete.
@@ -1801,6 +1838,7 @@ impl OpenCodeSchema {
     }
 }
 
+#[cfg(feature = "opencode")]
 fn can_discover_database(path: &Path) -> bool {
     let Ok(conn) = open_with_flags(
         path.to_string_lossy().as_ref(),
@@ -1816,6 +1854,7 @@ fn can_discover_database(path: &Path) -> bool {
 /// `id` (OpenCode's `SessionMessageData`). `None` for rows that carry no
 /// transcript text: `idle`, the `agent-`/`model-`/`location-switched` selection
 /// events, and compactions that did not complete.
+#[cfg(feature = "opencode")]
 fn v2_message_content(
     message_type: &str,
     data: &serde_json::Value,
@@ -1877,6 +1916,7 @@ fn v2_message_content(
 /// parts: text as-is, reasoning as `[Reasoning]`, and a tool call's text
 /// results as `[Tool Output]` and failures as `[Tool Error]`. A failed tool
 /// may have both output and an error; file results carry no text.
+#[cfg(feature = "opencode")]
 fn assemble_v2_assistant_content(data: &serde_json::Value) -> String {
     let mut pieces: Vec<String> = Vec::new();
     let items = data
@@ -1924,6 +1964,7 @@ fn assemble_v2_assistant_content(data: &serde_json::Value) -> String {
     pieces.join("\n\n")
 }
 
+#[cfg(feature = "opencode")]
 fn v2_message_invocations(
     message_type: &str,
     data: &serde_json::Value,
@@ -2099,6 +2140,7 @@ fn build_v1_message_extra(
     serde_json::Value::Object(extra)
 }
 
+#[cfg(feature = "opencode")]
 fn build_v2_message_extra(
     row: &SqliteV2MessageRow,
     data: &serde_json::Value,
@@ -2166,6 +2208,7 @@ fn build_v2_message_extra(
     serde_json::Value::Object(extra)
 }
 
+#[cfg(feature = "opencode")]
 fn optional_sqlite_value(row: &Row, index: usize) -> Option<SqliteValue> {
     row.get(index).and_then(|value| {
         if matches!(value, SqliteValue::Null) {
@@ -2183,6 +2226,7 @@ fn optional_sqlite_value(row: &Row, index: usize) -> Option<SqliteValue> {
 ///  - INTEGER: epoch seconds (e.g. `1700000000`) or epoch milliseconds (e.g. `1700000000000`)
 ///
 /// Returns `None` for NULL or unparseable values.
+#[cfg(feature = "opencode")]
 fn normalize_sqlite_ts_value(val: &SqliteValue) -> Option<i64> {
     match val {
         SqliteValue::Integer(i) => normalize_opencode_timestamp(Some(*i)),
@@ -2559,7 +2603,7 @@ fn extract_invocations_from_parts(parts: &[PartInfo]) -> Vec<NormalizedInvocatio
     invocations
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "opencode"))]
 mod tests {
     use super::*;
     use serde_json::json;

@@ -313,7 +313,6 @@ mod conformance {
             let _ = crate::GrokBotConnector::new();
             #[cfg(feature = "hermes")]
             let _ = crate::HermesConnector::new();
-            #[cfg(feature = "opencode")]
             let _ = crate::OpenCodeConnector::new();
             #[cfg(feature = "shelley")]
             let _ = crate::ShelleyConnector::new();
