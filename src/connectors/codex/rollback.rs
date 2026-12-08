@@ -89,7 +89,14 @@ impl Rollbacks {
                 }
             }
             let is_copy = copies.next_if_eq(&index).is_some();
-            owners.push((replay.owner(message, is_copy), generation));
+            // Native thread rollback operates on agent turns. Voice segments
+            // live on a separate realtime timeline and never open a turn.
+            let owner = if super::realtime::is_speech(message) {
+                None
+            } else {
+                replay.owner(message, is_copy)
+            };
+            owners.push((owner, generation));
         }
         for (_, control) in controls {
             replay.control(control);
@@ -97,6 +104,8 @@ impl Rollbacks {
         for (message, (owner, generation)) in messages.iter_mut().zip(owners) {
             if let Some(owner) = owner {
                 message.extra["cass"]["rolled_back"] = Value::from(replay.turns[owner].removed);
+            } else if super::realtime::is_speech(message) {
+                message.extra["cass"]["rolled_back"] = Value::Bool(false);
             }
             message.extra["cass"]["rollback_generation"] = Value::from(generation);
         }

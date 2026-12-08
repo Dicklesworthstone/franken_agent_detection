@@ -1,6 +1,7 @@
 mod assistant_replies;
 mod completed_items;
 mod reader;
+mod realtime;
 mod response_items;
 mod rollback;
 mod sources;
@@ -86,7 +87,10 @@ impl UsageWindow {
         };
         for (offset, message) in messages[self.start..].iter().enumerate() {
             let index = self.start + offset;
-            if duplicate_projections.contains(&index) || !matches_scope(message) {
+            if duplicate_projections.contains(&index)
+                || realtime::is_speech(message)
+                || !matches_scope(message)
+            {
                 continue;
             }
             if message.role != "assistant" || response_items::is_agent_message(message) {
@@ -812,6 +816,17 @@ fn scan_codex_with_hooks(
                         native_history.close_rollback_scope();
                         usage_window.reset(messages.len());
                         model_context.model = None;
+                    }
+                    // Realtime speech has its own session and observation time. Interleaving
+                    // speech with agent work does not place it in that model turn.
+                    if entry_type == "realtime_item" {
+                        if let Some(speech) =
+                            realtime::speech(&val["payload"], created, native_history.scope().0)
+                        {
+                            update_time_bounds(&mut started_at, &mut ended_at, speech.created_at);
+                            messages.push(speech);
+                        }
+                        continue;
                     }
                     let identity = native_history.observe(&val);
                     let reply_projection = assistant_replies::Projection::from_record(&val);
