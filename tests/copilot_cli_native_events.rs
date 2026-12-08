@@ -1115,57 +1115,115 @@ fn durable_answers_and_plan_reviews_keep_actor_order_and_request_identity() {
             }),
         )
     };
-    let answer = response("freeform", "human_response", json!({
-        "responseKind":"user_input","question":"Which target?", "choices":["other"],
-        "answer":"Use staging", "wasFreeform":true
-    }));
+    let answer = response(
+        "freeform",
+        "human_response",
+        json!({
+            "responseKind":"user_input","question":"Which target?", "choices":["other"],
+            "answer":"Use staging", "wasFreeform":true
+        }),
+    );
     let mut transient = answer.clone();
     transient["ephemeral"] = json!(true);
     transient["id"] = json!("transient");
     let events = [
-        transient, answer.clone(), answer,
-        response("form", "human_response", json!({
-            "responseKind":"ask_user","message":"Choose settings", "requestedSchema":{"type":"object"},
-            "content":{"replicas":2,"target":"staging"}
-        })),
-        response("review", "human_response", json!({
-            "responseKind":"exit_plan_mode", "approved":false, "feedback":"Keep the existing index",
-            "actions":["interactive"],"recommendedAction":"interactive", "planContent":"Unaccepted plan", "summary":"Rewrite the index"
-        })),
-        response("automated", "host_automation", json!({
-            "responseKind":"exit_plan_mode","approved":true, "actions":["interactive"], "recommendedAction":"interactive",
-            "selectedAction":"interactive","summary":"CI plan","planContent":"Full proposed text"
-        })),
-        response("dismissed", "unknown", json!({
-            "responseKind":"user_input","question":"Proceed?","answer":"", "wasFreeform":false, "dismissed":true
-        })),
-        response("declined", "human_response", json!({
-            "responseKind":"ask_user","action":"decline", "message":"Which region?", "requestedSchema":{}, "content":{}
-        })),
-        response("future", "human_response", json!({"responseKind":"future","content":"Unknown payload"})),
-        response("future-actor", "future_actor", json!({"responseKind":"user_input","answer":"Unknown provenance"})),
+        transient,
+        answer.clone(),
+        answer,
+        response(
+            "form",
+            "human_response",
+            json!({
+                "responseKind":"ask_user","message":"Choose settings", "requestedSchema":{"type":"object"},
+                "content":{"replicas":2,"target":"staging"}
+            }),
+        ),
+        response(
+            "review",
+            "human_response",
+            json!({
+                "responseKind":"exit_plan_mode", "approved":false, "feedback":"Keep the existing index",
+                "actions":["interactive"],"recommendedAction":"interactive", "planContent":"Unaccepted plan", "summary":"Rewrite the index"
+            }),
+        ),
+        response(
+            "automated",
+            "host_automation",
+            json!({
+                "responseKind":"exit_plan_mode","approved":true, "actions":["interactive","exit_only"], "recommendedAction":"interactive",
+                "selectedAction":"exit_only","summary":"CI plan","planContent":"Full proposed text"
+            }),
+        ),
+        response(
+            "dismissed",
+            "unknown",
+            json!({
+                "responseKind":"user_input","question":"Proceed?","answer":"", "wasFreeform":false, "dismissed":true
+            }),
+        ),
+        response(
+            "declined",
+            "human_response",
+            json!({
+                "responseKind":"ask_user","action":"decline", "message":"Which region?", "requestedSchema":{}, "content":{}
+            }),
+        ),
+        response(
+            "empty-form",
+            "human_response",
+            json!({
+                "responseKind":"ask_user", "message":"Submit optional fields", "content":{}
+            }),
+        ),
+        response(
+            "no-selection",
+            "human_response",
+            json!({
+                "responseKind":"exit_plan_mode", "approved":true, "recommendedAction":"autopilot"
+            }),
+        ),
+        response(
+            "future",
+            "human_response",
+            json!({"responseKind":"future","content":"Unknown payload"}),
+        ),
+        response(
+            "future-actor",
+            "future_actor",
+            json!({"responseKind":"user_input","answer":"Unknown provenance"}),
+        ),
     ];
     let source = write_events(temp.path(), "responses", &events);
     let conversation = one(&source);
     let msgs = &conversation.messages;
     assert_eq!(
-        msgs.iter().map(|m| (m.role.as_str(), m.content.as_str())).collect::<Vec<_>>(),
+        msgs.iter()
+            .map(|m| (m.role.as_str(), m.content.as_str()))
+            .collect::<Vec<_>>(),
         [
             ("user", "Use staging"),
             ("user", "replicas: 2\ntarget: staging"),
             ("user", "[Plan not approved]\nKeep the existing index"),
-            ("system", "[Plan approved]"),
+            ("system", "[Plan approved: exit_only]"),
             ("system", "[Question dismissed]"),
-            ("user", "[Question declined]")
+            ("user", "[Question declined]"),
+            ("user", "[Form submitted]"),
+            ("user", "[Plan approved]")
         ]
     );
     assert_eq!(msgs[0].extra["data"]["requestId"], "request-freeform");
-    assert_eq!(msgs[1].extra["data"]["response"]["message"], "Choose settings");
+    assert_eq!(
+        msgs[1].extra["data"]["response"]["message"],
+        "Choose settings"
+    );
     assert_eq!(msgs[3].extra["data"]["actor"], "host_automation");
     for (idx, msg) in msgs.iter().enumerate() {
         assert_eq!(usize::try_from(msg.idx).unwrap(), idx);
         assert!(msg.invocations.is_empty());
-        assert_eq!(msg.extra["cass"]["referenced_tool_call_ids"], json!(["ask-1"]));
+        assert_eq!(
+            msg.extra["cass"]["referenced_tool_call_ids"],
+            json!(["ask-1"])
+        );
         assert_eq!(msg.extra["cass"]["tool_call_count"], 0);
     }
 }

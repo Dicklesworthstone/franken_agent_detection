@@ -276,6 +276,14 @@ notifications do not count again. Native deltas and ephemeral telemetry are
 excluded from the searchable timeline, while legacy top-level event aliases
 and explicit tool/system roles remain supported.
 
+Durable `human_response.recorded` events preserve free-form answers, form
+submissions and plan reviews. Direct human responses become user messages.
+Automated and unattributed responses become system messages. For plan reviews,
+the message includes the recorded decision, applied action when available, and
+review feedback. The original question, actor and request ID remain in
+`extra.data`, and `extra.cass.referenced_tool_call_ids` links the response to
+the tool that requested it.
+
 Readable `assistant.message.data.reasoningText` remains searchable, including
 reasoning-only turns and replies containing tool requests. A native
 `assistant.reasoning` event keeps its position and identity; identical fallback

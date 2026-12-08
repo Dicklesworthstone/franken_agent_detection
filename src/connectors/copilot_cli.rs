@@ -993,26 +993,41 @@ impl CopilotCliConnector {
             }
             "user_input" => response.get("answer")?.as_str()?.to_owned(),
             "ask_user" => match response.get("action") {
-                Some(action) if action.as_str() == Some("decline") => "[Question declined]".to_owned(),
-                Some(action) if action.as_str() == Some("cancel") => "[Question dismissed]".to_owned(),
+                Some(action) if action.as_str() == Some("decline") => {
+                    "[Question declined]".to_owned()
+                }
+                Some(action) if action.as_str() == Some("cancel") => {
+                    "[Question dismissed]".to_owned()
+                }
                 Some(_) => return None,
-                None => response
-                    .get("content")?
-                    .as_object()?
-                    .iter()
-                    .map(|(field, value)| {
-                        if let Some(text) = value.as_str() {
-                            format!("{field}: {text}")
-                        } else {
-                            format!("{field}: {value}")
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                None => {
+                    let fields = response.get("content")?.as_object()?;
+                    if fields.is_empty() {
+                        "[Form submitted]".to_owned()
+                    } else {
+                        fields
+                            .iter()
+                            .map(|(field, value)| {
+                                value.as_str().map_or_else(
+                                    || format!("{field}: {value}"),
+                                    |text| format!("{field}: {text}"),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }
+                }
             },
             "exit_plan_mode" => {
                 let mut decision = if response.get("approved")?.as_bool()? {
-                    "[Plan approved]".to_owned()
+                    response
+                        .get("selectedAction")
+                        .and_then(Value::as_str)
+                        .filter(|action| !action.trim().is_empty())
+                        .map_or_else(
+                            || "[Plan approved]".to_owned(),
+                            |action| format!("[Plan approved: {action}]"),
+                        )
                 } else {
                     "[Plan not approved]".to_owned()
                 };
