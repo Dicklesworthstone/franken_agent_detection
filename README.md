@@ -848,6 +848,13 @@ fn main() -> anyhow::Result<()> {
 }
 ```
 
+With `chatgpt` or `chatgpt-zip` enabled, you can also select the downloaded ZIP
+itself as an exact local or mirrored file. The importer recognizes a root export
+viewer and conversation JSON files, validates every shard before delivery, and
+records one completion for the entire archive. Each conversation records its
+member filename in `metadata.export_member`. Attachments and account files stay
+unopened. Each decompressed conversation shard has its own 100 MiB limit.
+
 Mapping-based ChatGPT histories preserve regenerated replies. Each searchable
 message carries its mapping identity in `extra.cass.node_id` and its parent in
 `extra.cass.parent_node_id` when supplied. A valid `current_node` chain sets
@@ -961,7 +968,8 @@ scan reports the source failure.
 | Feature | Enables |
 |---|---|
 | `connectors` | Connector framework and every connector that needs no extra dependencies |
-| `chatgpt` | AES-256-GCM decryption for ChatGPT desktop v2/v3. Plaintext desktop history and explicit JSON exports work with `connectors`. |
+| `chatgpt-zip` | Read selected ChatGPT account ZIP downloads locally or from a mirror. |
+| `chatgpt` | Includes `chatgpt-zip` and AES-256-GCM decryption for ChatGPT desktop v2/v3. Plaintext desktop history and explicit JSON exports work with `connectors`. |
 | `antigravity-sqlite` | Optional Antigravity summary titles, workspaces, and parent identities |
 | `cursor` | Cursor Composer/legacy SQLite history; native Agent JSONL is available with `connectors` |
 | `opencode` | OpenCode SQLite stores. Legacy session, message and part JSON directories are readable with `connectors`. |

@@ -49,6 +49,9 @@
     clippy::unreadable_literal
 )]
 
+#[cfg(feature = "chatgpt-zip")]
+mod export_zip;
+
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
@@ -97,8 +100,12 @@ pub struct ChatGptConnector {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SourceFormat {
-    Native { encrypted: bool },
+    Native {
+        encrypted: bool,
+    },
     Export,
+    #[cfg(feature = "chatgpt-zip")]
+    Archive,
 }
 
 enum Selection {
@@ -425,6 +432,11 @@ impl ChatGptConnector {
             roots.push(base.to_path_buf());
             return;
         }
+        #[cfg(feature = "chatgpt-zip")]
+        if export_zip::is_candidate(base) {
+            roots.push(base.to_path_buf());
+            return;
+        }
         if Self::looks_like_base(base) || Self::has_export_viewer(base) {
             roots.push(base.to_path_buf());
         }
@@ -460,6 +472,10 @@ impl ChatGptConnector {
     }
 
     fn local_selection(path: &Path) -> Selection {
+        #[cfg(feature = "chatgpt-zip")]
+        if export_zip::is_candidate(path) {
+            return Selection::File(SourceFormat::Archive);
+        }
         if let Some(encrypted) = Self::native_file_encryption(path) {
             Selection::File(SourceFormat::Native { encrypted })
         } else if Self::is_export_path(path) {
@@ -481,6 +497,14 @@ impl ChatGptConnector {
         let Some(leaf) = parts.next() else {
             return Vec::new();
         };
+        #[cfg(feature = "chatgpt-zip")]
+        if export_zip::is_candidate(Path::new(leaf)) {
+            return root
+                .mirrored_file()
+                .map(|path| (root.with_path(path), Selection::File(SourceFormat::Archive)))
+                .into_iter()
+                .collect();
+        }
         if matches!(
             Path::new(leaf).extension().and_then(|ext| ext.to_str()),
             Some("json" | "data")
@@ -539,6 +563,13 @@ impl ChatGptConnector {
     fn source_roots(ctx: &ScanContext) -> Vec<(ScanRoot, Selection)> {
         let mut roots = Vec::new();
         if ctx.use_default_detection() {
+            #[cfg(feature = "chatgpt-zip")]
+            if export_zip::is_candidate(&ctx.data_dir) {
+                return vec![(
+                    ScanRoot::local(ctx.data_dir.clone()),
+                    Selection::File(SourceFormat::Archive),
+                )];
+            }
             let base = if Self::native_file_encryption(&ctx.data_dir).is_some()
                 || Self::is_export_path(&ctx.data_dir)
                 || Self::has_export_viewer(&ctx.data_dir)
@@ -607,6 +638,10 @@ impl ChatGptConnector {
                 || !seen_files.insert(Self::source_identity(&path))
                 || !file_modified_since(&path, ctx.since_ts)
             {
+                return Ok(());
+            }
+            #[cfg(feature = "chatgpt-zip")]
+            if format == SourceFormat::Archive && !export_zip::admitted(&path) {
                 return Ok(());
             }
             on_source(root, path, format)
@@ -1196,11 +1231,20 @@ impl ChatGptConnector {
             );
         };
 
+        let mut reserved_ids = HashSet::new();
+        Self::validate_export(&bytes, &mut reserved_ids)
+            .with_context(|| format!("parse ChatGPT export {}", path.display()))?;
+        Ok(ValidatedExport {
+            bytes,
+            reserved_ids,
+        })
+    }
+
+    fn validate_export(bytes: &[u8], reserved_ids: &mut HashSet<String>) -> Result<()> {
         // Validate and reserve provider IDs before delivery: a later explicit
         // ID must not collide with an earlier generated fallback. Each Value
         // is discarded before reading the next, never collected as a corpus.
-        let mut reserved_ids = HashSet::new();
-        Self::visit_export_values(&bytes, &mut |value, index| {
+        Self::visit_export_values(bytes, &mut |value, index| {
             if !value.get("mapping").is_some_and(Value::is_object)
                 && !value.get("messages").is_some_and(Value::is_array)
             {
@@ -1213,27 +1257,23 @@ impl ChatGptConnector {
             }
             Ok(())
         })
-        .with_context(|| format!("parse ChatGPT export {}", path.display()))?;
-
-        Ok(ValidatedExport {
-            bytes,
-            reserved_ids,
-        })
     }
 
     fn emit_export(
         path: &Path,
-        export: ValidatedExport,
+        bytes: &[u8],
+        reserved_ids: &mut HashSet<String>,
+        member: Option<&str>,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<usize> {
-        let ValidatedExport {
-            bytes,
-            mut reserved_ids,
-        } = export;
         let identity = Self::source_identity(path);
-        let source_key = BASE64_URL_SAFE_NO_PAD.encode(identity.as_os_str().as_encoded_bytes());
+        let mut source_key = BASE64_URL_SAFE_NO_PAD.encode(identity.as_os_str().as_encoded_bytes());
+        if let Some(member) = member {
+            source_key.push('/');
+            source_key.push_str(member);
+        }
         let mut emitted = 0;
-        Self::visit_export_values(&bytes, &mut |value, index| {
+        Self::visit_export_values(bytes, &mut |value, index| {
             let Some(mut conversation) = Self::project_conversation(&value, path, false) else {
                 return Ok(());
             };
@@ -1252,6 +1292,9 @@ impl ChatGptConnector {
             ));
             conversation.metadata["source"] = Value::String("chatgpt_export".to_string());
             conversation.metadata["export_index"] = serde_json::json!(index);
+            if let Some(member) = member {
+                conversation.metadata["export_member"] = Value::from(member);
+            }
             on_conversation(conversation)?;
             emitted += 1;
             Ok(())
@@ -1441,34 +1484,52 @@ impl Connector for ChatGptConnector {
                 }
             };
 
-            let emitted = if format == SourceFormat::Export {
-                let export = match Self::read_export(&path) {
-                    Ok(export) => export,
-                    Err(error) => {
-                        defer(&path, error);
-                        return Ok(());
-                    }
-                };
-                Self::emit_export(&path, export, &mut |mut conversation| {
-                    root.apply_workspace_rewrite(&mut conversation);
-                    on_conversation(conversation)
-                })?
-            } else {
-                match self.parse_conversation_file(&path, ctx.since_ts, is_encrypted) {
-                    Ok(Some(mut conversation)) => {
-                        root.apply_workspace_rewrite(&mut conversation);
-                        on_conversation(conversation)?;
-                        1
-                    }
-                    Ok(None) => return Ok(()),
-                    Err(error) => {
-                        if error.is::<std::io::Error>() {
+            let mut deliver = |mut conversation: NormalizedConversation| {
+                root.apply_workspace_rewrite(&mut conversation);
+                on_conversation(conversation)
+            };
+            let emitted = match format {
+                SourceFormat::Export => {
+                    let mut export = match Self::read_export(&path) {
+                        Ok(export) => export,
+                        Err(error) => {
                             defer(&path, error);
-                        } else {
-                            tracing::warn!(path = %path.display(), %error,
-                                "ChatGPT native conversation could not be decoded");
+                            return Ok(());
                         }
+                    };
+                    Self::emit_export(
+                        &path,
+                        &export.bytes,
+                        &mut export.reserved_ids,
+                        None,
+                        &mut deliver,
+                    )?
+                }
+                #[cfg(feature = "chatgpt-zip")]
+                SourceFormat::Archive => {
+                    let Some(emitted) =
+                        export_zip::scan(&path, &snapshot, &mut deliver, &mut defer)?
+                    else {
                         return Ok(());
+                    };
+                    emitted
+                }
+                SourceFormat::Native { .. } => {
+                    match self.parse_conversation_file(&path, ctx.since_ts, is_encrypted) {
+                        Ok(Some(conversation)) => {
+                            deliver(conversation)?;
+                            1
+                        }
+                        Ok(None) => return Ok(()),
+                        Err(error) => {
+                            if error.is::<std::io::Error>() {
+                                defer(&path, error);
+                            } else {
+                                tracing::warn!(path = %path.display(), %error,
+                                "ChatGPT native conversation could not be decoded");
+                            }
+                            return Ok(());
+                        }
                     }
                 }
             };
