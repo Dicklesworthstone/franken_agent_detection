@@ -453,3 +453,61 @@ fn selected_remote_exclusions_apply_before_header_reads() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn exact_transcript_owns_provenance_in_overlapping_mirror_selections() {
+    let temp = tempfile::tempdir().unwrap();
+    let container = temp.path().join("transport");
+    let file = container.join("team/sessions/demo/session.jsonl");
+    put(&file);
+    let broad = ScanRoot::remote(container, Origin::remote("broad-host"), None)
+        .with_mirrored_source_path("/other/team")
+        .with_rewrite("~/code", "/wrong");
+    let exact = remote(
+        file.parent().unwrap().into(),
+        Some("/work/team/sessions/demo/session.jsonl"),
+    );
+    for roots in [[broad.clone(), exact.clone()], [exact.clone(), broad]] {
+        let context = ScanContext::with_roots(temp.path().join("state"), roots.into(), None);
+        let connector = CraftAgentConnector::new();
+        let discovered = connector.discover_source_files(&context).unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].scan_root, file);
+        assert_eq!(discovered[0].origin, exact.origin);
+        assert_eq!(discovered[0].platform, exact.platform);
+        let mut completed = Vec::new();
+        let mut conversations = Vec::new();
+        connector
+            .scan_with_source_boundaries(
+                &context,
+                &mut SourceScanHooks {
+                    should_scan_source: None,
+                    on_source_complete: Some(&mut |done| {
+                        completed.push(done.source.clone());
+                        Ok(())
+                    }),
+                },
+                &mut |conversation| {
+                    conversations.push(conversation);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(completed, discovered);
+        assert_eq!(conversations.len(), 1);
+        let c = &conversations[0];
+        assert_eq!(c.metadata["origin"]["source_id"], "craft-laptop");
+        assert_eq!(
+            c.workspace.as_deref(),
+            Some(Path::new("/mounted/code/project"))
+        );
+        assert_eq!(
+            c.metadata["cass"]["session_path_original"],
+            "/work/team/sessions/demo"
+        );
+        assert_eq!(
+            c.messages[0].content,
+            "Inspect /work/team/sessions/demo/plans/next.md"
+        );
+    }
+}

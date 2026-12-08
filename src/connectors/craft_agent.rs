@@ -2,7 +2,7 @@
 //! packages/shared/src/sessions/{types,jsonl}.ts and packages/core/src/types/message.ts).
 mod mirror;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Split};
 use std::path::{Path, PathBuf};
@@ -261,6 +261,18 @@ struct Source {
     remote_session_dir: Option<String>,
 }
 
+impl Source {
+    // A registration can point outside the configuration tree altogether.
+    // The exact transcript, session or workspace that actually contains this
+    // file owns its provenance and rewrites ahead of that broad selection.
+    fn distance_from_root(&self) -> usize {
+        self.file
+            .source_path
+            .strip_prefix(&self.root.path)
+            .map_or(usize::MAX, |relative| relative.components().count())
+    }
+}
+
 fn sources(ctx: &ScanContext) -> Result<Vec<Source>> {
     let excluded = excluded_scan_paths_from_env()?;
     let roots = if ctx.use_default_detection() {
@@ -271,8 +283,8 @@ fn sources(ctx: &ScanContext) -> Result<Vec<Source>> {
     } else {
         ctx.scan_roots.clone()
     };
-    let mut sources = Vec::new();
-    let mut seen = HashSet::new();
+    let mut sources = Vec::<Source>::new();
+    let mut by_path = HashMap::<PathBuf, usize>::new();
     for root in roots {
         let remote = if root.origin.is_remote() {
             let Some(selection) = mirror::Selection::resolve(&root, &excluded) else {
@@ -295,9 +307,7 @@ fn sources(ctx: &ScanContext) -> Result<Vec<Source>> {
             {
                 continue;
             }
-            if !seen.insert(fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
-                continue;
-            }
+            let identity = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             let remote_session_dir = remote
                 .as_ref()
                 .and_then(|selection| selection.session_directory(&path));
@@ -309,11 +319,19 @@ fn sources(ctx: &ScanContext) -> Result<Vec<Source>> {
                 true,
             )
             .with_fs_metadata();
-            sources.push(Source {
+            let source = Source {
                 root: selected_root.clone(),
                 file,
                 remote_session_dir,
-            });
+            };
+            if let Some(&index) = by_path.get(&identity) {
+                if source.distance_from_root() < sources[index].distance_from_root() {
+                    sources[index] = source;
+                }
+            } else {
+                by_path.insert(identity, sources.len());
+                sources.push(source);
+            }
         }
     }
     Ok(sources)
