@@ -1265,3 +1265,70 @@ fn copied_encrypted_file_uses_the_original_profile_version() {
     assert_eq!(messages[0].external_id.as_deref(), Some("protected"));
     assert_eq!(messages[0].metadata["encrypted"], true);
 }
+
+#[test]
+fn interactive_replies_index_the_provider_markdown_and_preserve_tool_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = |id, role, recipient, part, fallback: Value| {
+        json!({"message":{
+            "id":id, "author":{"role":role}, "create_time":1.25, "recipient":recipient,
+            "content":{"content_type":"text","parts":[part]},
+            "metadata":{"model_dil_v2":{"fallbackMarkdown":fallback, "code":"widget runtime metadata"}}
+        }})
+    };
+    let mut conversation = json!({"id":"interactive-history","current_node":"reply","mapping":{
+        "prompt":node("p", "user", "all", "Choose a plan", json!("irrelevant UI metadata")),
+        "reply":node("r", "assistant", "all", "<box><selector /></box>", json!("**Weekend plan**\n\n- Walk to the lake")),
+        "no-parts":node("n", "assistant", "all", "", json!("Previously invisible reply")),
+        "empty-fallback":node("e","assistant","all","Plain answer",json!("  ")),
+        "malformed-fallback":node("m","assistant","all","Another answer",json!({"text":"internal"})),
+        "tool-call":node("c","assistant","weather",r#"{"city":"Rome"}"#,json!("Check the forecast")),
+        "tool-result":node("t","tool","all","Weather data",json!("replacement tool result")),
+        "media":node("v","assistant","all","Voice transcript",json!("irrelevant media metadata"))
+    }});
+    conversation["mapping"]["media"]["message"]["content"]["content_type"] =
+        json!("multimodal_text");
+    conversation["mapping"]["no-parts"]["message"]
+        .as_object_mut()
+        .unwrap()
+        .remove("recipient");
+    conversation["mapping"]["reply"]["parent"] = json!("prompt");
+    let archive = write_export(dir.path(), std::slice::from_ref(&conversation));
+    let profile = dir.path().join("conversations-profile");
+    fs::create_dir(&profile).unwrap();
+    let native = profile.join("history.json");
+    fs::write(&native, conversation.to_string()).unwrap();
+    for path in [&archive, &native] {
+        let results = connector().scan(&context(path)).unwrap();
+        let messages = &results[0].messages;
+        assert_eq!(messages.len(), 8);
+        for message in messages {
+            match message.extra["chatgpt_message_id"].as_str().unwrap() {
+                "r" => {
+                    assert_eq!(message.content, "**Weekend plan**\n\n- Walk to the lake");
+                    assert_eq!(
+                        message.extra["content"]["parts"][0],
+                        "<box><selector /></box>"
+                    );
+                    assert_eq!(message.extra["cass"]["parent_node_id"], "prompt");
+                    assert_eq!(message.extra["cass"]["on_active_branch"], true);
+                    assert_eq!(message.created_at, Some(1250));
+                }
+                "n" => assert_eq!(message.content, "Previously invisible reply"),
+                "p" => assert_eq!(message.content, "Choose a plan"),
+                "e" => assert_eq!(message.content, "Plain answer"),
+                "m" => assert_eq!(message.content, "Another answer"),
+                "t" => assert_eq!(message.content, "Weather data"),
+                "v" => assert_eq!(message.content, "Voice transcript"),
+                "c" => {
+                    assert_eq!(message.content, r#"{"city":"Rome"}"#);
+                    assert_eq!(
+                        message.invocations[0].arguments,
+                        Some(json!({"city":"Rome"}))
+                    );
+                }
+                id => panic!("unexpected message {id}"),
+            }
+        }
+    }
+}

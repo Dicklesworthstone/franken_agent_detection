@@ -798,6 +798,23 @@ impl ChatGptConnector {
         part.get(field)?.as_str()
     }
 
+    /// Interactive text replies can carry widget markup in `parts` while the
+    /// provider stores the readable answer separately. Tool recipients still
+    /// need their original content for invocation argument extraction.
+    fn interactive_reply_markdown(msg: &Value) -> Option<&str> {
+        if msg.pointer("/author/role")?.as_str()? != "assistant"
+            || msg.pointer("/content/content_type")?.as_str()? != "text"
+            || msg
+                .get("recipient")
+                .is_some_and(|r| !r.is_null() && r != "all")
+        {
+            return None;
+        }
+        msg.pointer("/metadata/model_dil_v2/fallbackMarkdown")?
+            .as_str()
+            .filter(|markdown| !markdown.trim().is_empty())
+    }
+
     fn message_text(content: &Value, role: &str) -> String {
         if let Some(text) = content.as_str() {
             return text.to_owned();
@@ -890,7 +907,8 @@ impl ChatGptConnector {
                     continue;
                 }
 
-                let raw_content_str = Self::message_text(&msg["content"], role);
+                let raw_content_str = Self::interactive_reply_markdown(msg)
+                    .map_or_else(|| Self::message_text(&msg["content"], role), str::to_owned);
 
                 let invocations = Self::extract_message_invocations(msg, role, &raw_content_str);
                 let content_str = if raw_content_str.trim().is_empty() {
