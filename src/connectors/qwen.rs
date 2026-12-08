@@ -933,7 +933,9 @@ fn qwen_user_display(record: &Value, has_attachments: bool) -> (Option<&str>, &[
     const OPEN: &str = "<qwen:user-prompt-submit-context>";
     const CLOSE: &str = "</qwen:user-prompt-submit-context>";
     if record["subtype"] == "mid_turn_user_message"
-        && let Some(display) = record.pointer("/systemPayload/displayText").and_then(Value::as_str)
+        && let Some(display) = record
+            .pointer("/systemPayload/displayText")
+            .and_then(Value::as_str)
         && (!display.is_empty() || has_attachments)
     {
         return (Some(display), &[]);
@@ -973,9 +975,10 @@ fn qwen_workspace_agent_message(record: &Value, subtype: &str) -> Option<Normali
     let payload = record.get("systemPayload")?.as_object()?;
     let display = payload.get("displayText")?.as_str()?;
     let reply = subtype == "agent_message";
-    let status = payload.get("status").and_then(Value::as_str).filter(|s| {
-        matches!(*s, "completed" | "failed" | "cancelled" | "offline")
-    });
+    let status = payload
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "completed" | "failed" | "cancelled" | "offline"));
     let no_action = payload.get("squadOutcome").and_then(Value::as_str) == Some("no_action");
     let content = if !display.is_empty() {
         display.to_owned()
@@ -1006,7 +1009,11 @@ fn qwen_workspace_agent_message(record: &Value, subtype: &str) -> Option<Normali
         Some(name.to_owned())
     });
     if reply {
-        if let Some(id) = payload.get("runId").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+        if let Some(id) = payload
+            .get("runId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
             cass.insert("workspace_agent_run_id".into(), id.into());
         }
         if let Some(status) = status {

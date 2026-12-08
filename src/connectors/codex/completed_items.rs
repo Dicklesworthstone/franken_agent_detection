@@ -697,7 +697,10 @@ fn keys(message: &NormalizedMessage) -> Vec<Key> {
                 return None;
             }
             Some(Key {
-                generation: extra.get("rollback_generation").and_then(Value::as_u64).unwrap_or(0),
+                generation: extra
+                    .get("rollback_generation")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
                 thread: label(extra, "thread_id").map(str::to_owned),
                 turn: label(extra, "turn_id").map(str::to_owned),
                 role: message.role.clone(),

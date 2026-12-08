@@ -11,7 +11,9 @@ pub(super) struct Reference {
 pub(super) fn inline_image(part: &Value) -> Option<&str> {
     let data = part.get("inlineData")?;
     data.get("data")?.as_str().filter(|data| !data.is_empty())?;
-    data.get("mimeType")?.as_str().filter(|mime| mime.starts_with("image/"))
+    data.get("mimeType")?
+        .as_str()
+        .filter(|mime| mime.starts_with("image/"))
 }
 
 fn attachment(reference: &Value) -> Option<Reference> {
@@ -38,19 +40,32 @@ fn resource_link(link: &Value) -> Option<Reference> {
     let name = link.get("name")?.as_str()?;
     let mut metadata = json!({ "type": "resource_link", "name": name });
     // Data URLs contain the attachment bytes themselves.
-    if !uri.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")) {
+    if !uri
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
         metadata["uri"] = uri.into();
     }
     if let Some(mime) = link.get("mimeType").and_then(Value::as_str) {
         metadata["mimeType"] = mime.into();
     }
-    Some(Reference { label: format!("[resource: {name}]"), metadata })
+    Some(Reference {
+        label: format!("[resource: {name}]"),
+        metadata,
+    })
 }
 
 pub(super) fn references(record: &Value) -> Vec<Reference> {
     let payload = &record["systemPayload"];
-    let array = |key: &str| payload.get(key).and_then(Value::as_array).into_iter().flatten();
-    array("attachmentReferences").filter_map(attachment)
+    let array = |key: &str| {
+        payload
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    array("attachmentReferences")
+        .filter_map(attachment)
         .chain(array("resourceLinks").filter_map(resource_link))
         .collect()
 }
@@ -78,7 +93,13 @@ pub(super) fn visible_text<'a>(text: &'a str, references: &[Reference]) -> &'a s
             }
         }
     }
-    if suffix.is_empty() { return text; }
-    if text == suffix { return ""; }
-    text.strip_suffix(&suffix).and_then(|prefix| prefix.strip_suffix("\n\n")).unwrap_or(text)
+    if suffix.is_empty() {
+        return text;
+    }
+    if text == suffix {
+        return "";
+    }
+    text.strip_suffix(&suffix)
+        .and_then(|prefix| prefix.strip_suffix("\n\n"))
+        .unwrap_or(text)
 }

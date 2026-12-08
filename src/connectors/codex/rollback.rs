@@ -7,8 +7,8 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use crate::types::NormalizedMessage;
 use super::is_injected_context_message;
+use crate::types::NormalizedMessage;
 
 enum Control {
     Start(String),
@@ -30,10 +30,17 @@ pub(super) struct Rollbacks {
 impl Rollbacks {
     pub(super) fn observe(&mut self, record: &Value, index: usize) -> bool {
         let payload = &record["payload"];
-        let id = || payload["turn_id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
+        let id = || {
+            payload["turn_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        };
         let (control, rollback) = match (record["type"].as_str(), payload["type"].as_str()) {
             (Some("session_meta"), _) => {
-                let Some(id) = payload["id"].as_str() else { return false };
+                let Some(id) = payload["id"].as_str() else {
+                    return false;
+                };
                 (Control::Session(id.to_owned()), false)
             }
             (Some("compacted"), _) => (Control::Compacted, false),
@@ -47,7 +54,10 @@ impl Rollbacks {
             }
             (Some("event_msg"), Some("turn_aborted")) => (Control::Abort(id()), false),
             (Some("event_msg"), Some("thread_rolled_back")) => {
-                let Some(count) = payload["num_turns"].as_u64().and_then(|n| u32::try_from(n).ok()) else {
+                let Some(count) = payload["num_turns"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                else {
                     return false;
                 };
                 self.rollbacks += 1;
@@ -59,7 +69,11 @@ impl Rollbacks {
         rollback
     }
 
-    pub(super) fn annotate(self, messages: &mut [NormalizedMessage], prompt_copies: &[usize]) -> Option<Value> {
+    pub(super) fn annotate(
+        self,
+        messages: &mut [NormalizedMessage],
+        prompt_copies: &[usize],
+    ) -> Option<Value> {
         if self.rollbacks == 0 {
             return None;
         }
@@ -86,8 +100,10 @@ impl Rollbacks {
             }
             message.extra["cass"]["rollback_generation"] = Value::from(generation);
         }
-        Some(json!({"events": self.rollbacks, "removed_turns": replay.removed,
-            "remaining_turns": replay.live.len()}))
+        Some(
+            json!({"events": self.rollbacks, "removed_turns": replay.removed,
+            "remaining_turns": replay.live.len()}),
+        )
     }
 }
 
@@ -111,7 +127,12 @@ struct Turn {
 impl DisplayHistory {
     fn start(&mut self, id: Option<&str>, explicit: bool) -> usize {
         let n = self.turns.len();
-        self.turns.push(Turn { id: id.map(str::to_owned), removed: false, explicit, has_rows: false });
+        self.turns.push(Turn {
+            id: id.map(str::to_owned),
+            removed: false,
+            explicit,
+            has_rows: false,
+        });
         if let Some(id) = id {
             self.named.insert(id.to_owned(), n);
         }
@@ -128,14 +149,20 @@ impl DisplayHistory {
             Control::Complete(id) => {
                 // An unmatched completion closes the current turn. A delayed
                 // completion for an already finished turn leaves it open.
-                if self.named.get(&id).is_none_or(|target| Some(*target) == self.current) {
+                if self
+                    .named
+                    .get(&id)
+                    .is_none_or(|target| Some(*target) == self.current)
+                {
                     self.current = None;
                 }
             }
             Control::Abort(id) => {
                 if self.current.is_some_and(|i| {
-                    id.is_none() || self.turns[i].id == id
-                        || (!self.turns[i].explicit && id.as_ref().is_none_or(|id| !self.named.contains_key(id)))
+                    id.is_none()
+                        || self.turns[i].id == id
+                        || (!self.turns[i].explicit
+                            && id.as_ref().is_none_or(|id| !self.named.contains_key(id)))
                 }) {
                     self.current = None;
                 }
@@ -151,7 +178,11 @@ impl DisplayHistory {
             Control::Session(id) => {
                 // A fork can contain the parent's events as a prefix. Keep
                 // those turns on the stack but scope item attribution by thread.
-                if self.session.replace(id.clone()).is_some_and(|old| old != id) {
+                if self
+                    .session
+                    .replace(id.clone())
+                    .is_some_and(|old| old != id)
+                {
                     self.named.clear();
                 }
             }
@@ -172,12 +203,20 @@ impl DisplayHistory {
         if prompt_copy {
             return self.current;
         }
-        let id = message.extra.pointer("/cass/turn_id").and_then(Value::as_str);
+        let id = message
+            .extra
+            .pointer("/cass/turn_id")
+            .and_then(Value::as_str);
         let prompt = message.role == "user" && !is_injected_context_message(&message.content);
         let named = id.and_then(|id| self.named.get(id)).copied();
         // Accounting-only rows may arrive long after the turn. They never
         // create an additional displayed turn.
-        if message.extra.pointer("/cass/usage_only").and_then(Value::as_bool) == Some(true) {
+        if message
+            .extra
+            .pointer("/cass/usage_only")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
             return named;
         }
         let owner = if let Some(turn) = named

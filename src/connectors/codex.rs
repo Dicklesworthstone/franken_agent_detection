@@ -1101,8 +1101,14 @@ fn scan_codex_with_hooks(
                                         }
                                     }
                                     Some("agent_message") => {
-                                        if let Some(reply) = assistant_replies::legacy(&val, created) {
-                                            update_time_bounds(&mut started_at, &mut ended_at, created);
+                                        if let Some(reply) =
+                                            assistant_replies::legacy(&val, created)
+                                        {
+                                            update_time_bounds(
+                                                &mut started_at,
+                                                &mut ended_at,
+                                                created,
+                                            );
                                             messages.push(reply);
                                         }
                                     }
@@ -1212,8 +1218,13 @@ fn scan_codex_with_hooks(
                             (Some(item_turn), Some(active_turn)) if item_turn != active_turn
                         );
                         model_context.annotate(message, model_in_scope);
-                        }
-                    let observed = assistant_replies.reconcile(line_idx, reply_projection, next_message, &mut messages);
+                    }
+                    let observed = assistant_replies.reconcile(
+                        line_idx,
+                        reply_projection,
+                        next_message,
+                        &mut messages,
+                    );
                     for (offset, message) in messages[observed..].iter().enumerate() {
                         native_history.observe_message(observed + offset, message);
                     }
@@ -1316,7 +1327,10 @@ fn scan_codex_with_hooks(
             let visible = || {
                 messages.iter().filter(|m| {
                     rollback_metadata.is_none()
-                        || m.extra.pointer("/cass/rolled_back").and_then(Value::as_bool) == Some(false)
+                        || m.extra
+                            .pointer("/cass/rolled_back")
+                            .and_then(Value::as_bool)
+                            == Some(false)
                 })
             };
             let title = visible()

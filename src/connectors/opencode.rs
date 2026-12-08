@@ -1704,7 +1704,7 @@ impl OpenCodeConnector {
                 let messages = if session_msg_dir.exists()
                     && !path_is_excluded(&session_msg_dir, &excluded_paths)
                 {
-                    load_messages_with_exclusions(&session_msg_dir, &part_dir, &excluded_paths)?
+                    load_messages_with_exclusions(&session.id, &session_msg_dir, &part_dir, &excluded_paths)?
                 } else {
                     Vec::new()
                 };
@@ -2394,11 +2394,19 @@ fn parse_session_file(path: &Path) -> Result<SessionInfo> {
     let content = content.trim_start_matches('\u{feff}');
     let session: SessionInfo = serde_json::from_str(content)
         .with_context(|| format!("parse session JSON {}", path.display()))?;
+    anyhow::ensure!(valid_storage_id(&session.id), "invalid OpenCode storage session ID");
     Ok(session)
+}
+
+// Native identifiers are directory names in the legacy layout. Both path
+// separators must be rejected when reading copies from another platform.
+fn valid_storage_id(id: &str) -> bool {
+    !matches!(id, "" | "." | "..") && !id.contains(['/', '\\', ':', '\0'])
 }
 
 /// Load all messages for a session
 fn load_messages_with_exclusions(
+    session_id: &str,
     session_msg_dir: &Path,
     part_dir: &Path,
     excluded_paths: &[PathBuf],
@@ -2442,6 +2450,12 @@ fn load_messages_with_exclusions(
             Err(_) => continue,
         };
 
+        if !valid_storage_id(&msg_info.id)
+            || msg_info.session_id.as_deref().is_some_and(|owner| owner != session_id)
+        {
+            continue;
+        }
+
         // Load parts for this specific message
         let mut parts = Vec::new();
         let msg_part_dir = part_dir.join(&msg_info.id);
@@ -2463,6 +2477,7 @@ fn load_messages_with_exclusions(
                         .flatten()
                         .map(|c| c.trim_start_matches('\u{feff}').to_string())
                     && let Ok(part) = serde_json::from_str::<PartInfo>(&content)
+                    && part.message_id.as_deref().is_none_or(|owner| owner == msg_info.id)
                 {
                     parts.push(part);
                 }

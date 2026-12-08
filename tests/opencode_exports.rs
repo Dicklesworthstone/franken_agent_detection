@@ -177,3 +177,21 @@ fn an_unchanged_local_store_owns_its_session_over_a_new_export_copy() {
     let ctx = ScanContext::with_roots(dir.path().to_owned(), vec![ScanRoot::local(storage), ScanRoot::local(export)], Some(5_000));
     assert!(OpenCodeConnector::new().scan(&ctx).unwrap().is_empty());
 }
+
+#[test]
+fn legacy_parts_and_messages_keep_their_native_parent() {
+    use franken_agent_detection::{Connector, OpenCodeConnector};
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("storage");
+    write(&root.join("session/global/ses_one.json"), json!({"id":"ses_one","projectID":"global"}));
+    write(&root.join("message/ses_one/msg_one.json"), json!({"id":"msg_one","role":"user","sessionID":"ses_one"}));
+    write(&root.join("part/msg_one/prt_one.json"), json!({"id":"prt_one","type":"text","text":"Retained"}));
+    write(&root.join("part/msg_one/prt_other.json"), json!({"id":"prt_other","messageID":"msg_unrelated","type":"text","text":"Other message"}));
+    write(&root.join("message/ses_one/msg_two.json"), json!({"id":"msg_two","role":"user","sessionID":"ses_other"}));
+    write(&root.join("part/msg_two/prt_two.json"), json!({"id":"prt_two","messageID":"msg_two","type":"text","text":"Other session"}));
+    let ctx = ScanContext::with_roots(dir.path().to_owned(), vec![ScanRoot::local(root)], None);
+    let conversations = OpenCodeConnector::new().scan(&ctx).unwrap();
+    let session = conversations.iter().find(|c| c.external_id.as_deref() == Some("ses_one")).unwrap();
+    assert_eq!(session.messages.len(), 1);
+    assert_eq!(session.messages[0].content, "Retained");
+}
