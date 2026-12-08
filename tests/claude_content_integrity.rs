@@ -395,3 +395,56 @@ fn screenshot_prompts_and_structured_tool_results_keep_their_owners_without_payl
         }
     }
 }
+
+#[test]
+fn injected_context_stays_searchable_without_impersonating_a_user_prompt() {
+    let turns = [
+        json!({"type":"user","isCompactSummary":true,"message":{"role":"user","content":"Prior work summary"}}),
+        json!({"type":"user","isMeta":true,"message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"call-1","content":"Tool output"},
+            {"type":"text","text":"Injected context"}
+        ]}}),
+        json!({"type":"user","isMeta":false,"message":{"role":"user","content":"My actual question"}}),
+    ];
+    for jsonl in [true, false] {
+        for compact in [false, true] {
+            let (_temp, ctx) = fixture(&turns, jsonl, compact);
+            let conversation = one_conversation(&ctx);
+            assert_eq!(conversation.title.as_deref(), Some("My actual question"));
+            let turns: Vec<_> = conversation
+                .messages
+                .iter()
+                .map(|message| (message.role.as_str(), message.content.as_str()))
+                .collect();
+            assert_eq!(
+                turns,
+                [
+                    ("system", "Prior work summary"),
+                    ("tool", "Tool output"),
+                    ("system", "Injected context"),
+                    ("user", "My actual question"),
+                ]
+            );
+            assert_eq!(conversation.messages[1].extra["tool_use_id"], "call-1");
+        }
+    }
+}
+
+#[test]
+fn native_renames_take_precedence_over_generated_session_titles() {
+    let mut records = vec![
+        json!({"type":"user","message":{"role":"user","content":"First prompt"}}),
+        json!({"type":"ai-title","aiTitle":"Generated name"}),
+    ];
+    let title = |records: &[Value]| {
+        let (_temp, ctx) = fixture(records, true, false);
+        one_conversation(&ctx).title.unwrap()
+    };
+    assert_eq!(title(&records), "Generated name");
+    records.push(json!({"type":"custom-title","customTitle":"First rename"}));
+    records.push(json!({"type":"custom-title","customTitle":"My final name"}));
+    records.push(json!({"type":"ai-title","aiTitle":"Later generated name"}));
+    assert_eq!(title(&records), "My final name");
+    records.push(json!({"type":"custom-title","customTitle":""}));
+    assert_eq!(title(&records), "Later generated name");
+}

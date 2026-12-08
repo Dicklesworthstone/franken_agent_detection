@@ -626,6 +626,20 @@ fn image_count(parts: &[Value]) -> usize {
         .count()
 }
 
+/// Claude sends its own injected context and compaction summaries in user-role
+/// envelopes. Keep the readable text without attributing it to the operator.
+fn indexed_role<'a>(raw: &Value, wire_role: &'a str) -> &'a str {
+    if wire_role == "user"
+        && ["isMeta", "isCompactSummary"]
+            .iter()
+            .any(|key| raw.get(key).and_then(Value::as_bool) == Some(true))
+    {
+        "system"
+    } else {
+        wire_role
+    }
+}
+
 fn image_label(count: usize) -> String {
     if count == 1 {
         "[Image]".to_owned()
@@ -895,6 +909,7 @@ fn scan_claude_with_readers<R: BufRead>(
             let mut cli_session_id: Option<String> = None;
             let mut git_branch: Option<String> = None;
             let mut json_title: Option<String> = None;
+            let mut custom_title: Option<String> = None;
             let mut permission_mode: Option<String> = None;
             let mut source_kind = "claude_code";
 
@@ -959,17 +974,19 @@ fn scan_claude_with_readers<R: BufRead>(
                     }
 
                     let entry_type = val.get("type").and_then(|v| v.as_str());
-                    // Claude's own generated title beats first-line
-                    // truncation; the entry is otherwise skipped as a
-                    // non-conversation sidecar type.
+                    if entry_type == Some("custom-title") {
+                        if let Some(title) = val.get("customTitle").and_then(Value::as_str) {
+                            custom_title = Some(title.trim().to_owned()).filter(|s| !s.is_empty());
+                        }
+                        continue;
+                    }
                     if entry_type == Some("ai-title") {
-                        if let Some(title) = val
-                            .get("title")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|t| !t.is_empty())
+                        if let Some(title) = ClaudeCodeConnector::non_empty_json_string(
+                            &val, "aiTitle",
+                        )
+                        .or_else(|| ClaudeCodeConnector::non_empty_json_string(&val, "title"))
                         {
-                            json_title = Some(title.to_string());
+                            json_title = Some(title);
                         }
                         continue;
                     }
@@ -1032,7 +1049,7 @@ fn scan_claude_with_readers<R: BufRead>(
 
                     messages.push(NormalizedMessage {
                         idx: 0,
-                        role: role.to_string(),
+                        role: indexed_role(&val, role).to_owned(),
                         author,
                         created_at: created,
                         content: content_str,
@@ -1072,7 +1089,9 @@ fn scan_claude_with_readers<R: BufRead>(
                     }
                 };
 
-                json_title = ClaudeCodeConnector::non_empty_json_string(&val, "title");
+                custom_title = ClaudeCodeConnector::non_empty_json_string(&val, "customTitle");
+                json_title = ClaudeCodeConnector::non_empty_json_string(&val, "aiTitle")
+                    .or_else(|| ClaudeCodeConnector::non_empty_json_string(&val, "title"));
                 if workspace.is_none() {
                     workspace =
                         ClaudeCodeConnector::non_empty_json_string(&val, "cwd").map(PathBuf::from);
@@ -1142,7 +1161,7 @@ fn scan_claude_with_readers<R: BufRead>(
 
                         messages.push(NormalizedMessage {
                             idx: 0,
-                            role: role.to_string(),
+                            role: indexed_role(item, role).to_owned(),
                             author: message
                                 .get("model")
                                 .or_else(|| item.get("model"))
@@ -1185,7 +1204,7 @@ fn scan_claude_with_readers<R: BufRead>(
             }
             tracing::debug!(path = %path.display(), messages = messages.len(), "claude_code extracted messages");
 
-            let title = json_title.or_else(|| {
+            let title = custom_title.or(json_title).or_else(|| {
                 messages
                     .iter()
                     .find(|m| m.role == "user")

@@ -717,7 +717,8 @@ supported.
 
 Claude Code streaming scans continue to deliver healthy sources after a source
 open/read failure, then return an error with the failure count and the first
-original I/O error. Failed sources emit no conversation or completion event.
+original I/O error. A transcript that changes during reading is discarded.
+A change during delivery withholds the completion receipt and requests a retry.
 The collecting `scan()` API remains all-or-error, so its caller receives no
 partial vector. Conversation-callback and completion-callback errors stop
 traversal immediately, including when a source error was already deferred.
@@ -736,7 +737,10 @@ order, including replies containing only thinking. Opaque signatures, redacted
 thinking and image payloads stay out of searchable text. JSON snapshots also
 retain tool results with their call IDs, error flags and timestamps. Flat and
 wrapped replies preserve model, token usage and reply identity across the
-existing metadata compaction threshold.
+existing metadata compaction threshold. Claude's injected context and compaction
+summaries remain searchable as system messages. User-renamed sessions retain
+their custom titles, followed in precedence by the generated title and the
+first user prompt.
 
 Factory accepts exact session JSONL files and neighboring `*.settings.json`
 watch events, including settings deletion. Explicit roots stay scoped, and
