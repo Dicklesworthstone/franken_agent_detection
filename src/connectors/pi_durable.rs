@@ -938,6 +938,14 @@ fn latest_confirmed_base(
             best = Some((point, value.clone()));
         }
     }
+    // A torn multi-byte append cannot invalidate an earlier confirmed base.
+    // With no usable base, preserve the read failure so the host retries the
+    // unreadable document instead of reporting successful partial ingestion.
+    if best.is_none()
+        && let Err(error) = std::str::from_utf8(&content)
+    {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error).into());
+    }
     Ok(best.map(|(point, value)| ConfirmedBase {
         value,
         complete: doc.points.iter().max() == Some(&point),
