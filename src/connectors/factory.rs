@@ -113,7 +113,11 @@ impl FactoryConnector {
                     continue;
                 }
                 let mut candidates = Vec::new();
-                Self::append_factory_roots(&mut candidates, &scan_root.path);
+                if Self::is_result_file(&scan_root.path) {
+                    candidates.push(scan_root.path.clone());
+                } else {
+                    Self::append_factory_roots(&mut candidates, &scan_root.path);
+                }
                 roots.extend(candidates.into_iter().map(|path| scan_root.with_path(path)));
             }
         }
@@ -142,6 +146,14 @@ impl FactoryConnector {
         Some(path.with_file_name(format!("{stem}.jsonl")))
     }
 
+    // One-shot JSON exports have no conventional directory or filename.
+    // Only explicitly named files are eligible; their contents prove ownership.
+    fn is_result_file(path: &Path) -> bool {
+        path.extension().is_some_and(|ext| ext == "json")
+            && Self::settings_event_transcript(path).is_none()
+            && !path.is_dir()
+    }
+
     fn is_source_event(path: &Path) -> bool {
         !path.is_dir()
             && (path
@@ -155,21 +167,27 @@ impl FactoryConnector {
     /// before any later transcript is opened.
     fn session_files(root: &Path) -> impl Iterator<Item = PathBuf> {
         let target = Self::settings_event_transcript(root).unwrap_or_else(|| root.to_path_buf());
+        let exact_result = Self::is_result_file(root);
         WalkDir::new(target)
+            .max_depth(if exact_result { 0 } else { usize::MAX })
             .sort_by_file_name()
             .into_iter()
             .filter_map(Result::ok)
-            .filter(|entry| {
+            .filter(move |entry| {
                 entry.file_type().is_file()
-                    && entry
-                        .path()
-                        .extension()
-                        .is_some_and(|extension| extension == "jsonl")
+                    && (exact_result
+                        || entry
+                            .path()
+                            .extension()
+                            .is_some_and(|extension| extension == "jsonl"))
             })
             .map(walkdir::DirEntry::into_path)
     }
 
     fn selected_settings(path: &Path, excluded_paths: &[PathBuf]) -> Option<PathBuf> {
+        if Self::is_result_file(path) {
+            return None;
+        }
         let settings = path.with_extension("settings.json");
         (settings.is_file() && !path_is_excluded(&settings, excluded_paths)).then_some(settings)
     }
@@ -204,6 +222,9 @@ impl FactoryConnector {
                     continue;
                 }
                 if !seen_files.insert(dedupe_path_key(&path)) {
+                    continue;
+                }
+                if Self::is_result_file(&path) && exec::read_result(&path)?.is_none() {
                     continue;
                 }
                 out.push(
@@ -315,7 +336,8 @@ impl Connector for FactoryConnector {
                 })
                 .collect::<Result<Vec<_>>>();
                 let candidate = path.with_extension("settings.json");
-                let missing_settings = (settings.is_none()
+                let missing_settings = (!Self::is_result_file(&path)
+                    && settings.is_none()
                     && !path_is_excluded(&candidate, &excluded_paths))
                 .then_some(candidate);
                 ctx.tick();
@@ -342,6 +364,9 @@ impl Connector for FactoryConnector {
                 };
                 let parsed = check()
                     .and_then(|()| {
+                        if Self::is_result_file(&path) {
+                            return Ok(exec::read_result(&path)?.into_iter().collect());
+                        }
                         parse_factory_session(
                             &path,
                             settings.as_deref(),

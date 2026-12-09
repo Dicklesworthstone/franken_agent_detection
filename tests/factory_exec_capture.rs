@@ -116,3 +116,57 @@ fn headerless_captures_preserve_distinct_sessions_and_reject_unconfirmed_foreign
     );
     assert_eq!(count, 1);
 }
+
+#[test]
+fn exact_one_shot_exports_require_factory_accounting_and_keep_run_totals_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("ci-result.json");
+    let mut result = json!({"type":"result","subtype":"success","is_error":false,"duration_ms":5657,
+      "num_turns":1,"result":"A TypeScript monorepo.","session_id":"8af22e0a-d222-42c6-8c7e-7a059e391b0b",
+      "usage":{"input_tokens":4,"output_tokens":18,"cache_read_input_tokens":13528,
+        "cache_creation_input_tokens":17913,"factory_credits":36947,"ttft_ms":2609,"unknown":"private"}});
+    let ctx = ScanContext::with_roots(
+        PathBuf::new(),
+        vec![ScanRoot::remote(path.clone(), Origin::remote("ci"), None)],
+        None,
+    );
+    let connector = FactoryConnector::new();
+    fs::write(
+        &path,
+        format!("\u{feff}{}", serde_json::to_string_pretty(&result).unwrap()),
+    )
+    .unwrap();
+    fs::write(path.with_extension("settings.json"), r#"{"model":"wrong"}"#).unwrap();
+    let sources = connector.discover_source_files(&ctx).unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].source_path, path);
+    let rows = connector.scan(&ctx).unwrap();
+    assert_eq!(rows.len(), 1);
+    let run = &rows[0];
+    assert_eq!(run.external_id.as_deref(), result["session_id"].as_str());
+    assert_eq!(run.metadata["origin"]["source_id"], "ci");
+    assert_eq!(run.metadata["usage"]["factory_credits"], 36947);
+    assert_eq!(run.metadata["usage"]["output_tokens"], 18);
+    assert!(run.metadata["usage"].get("unknown").is_none());
+    assert_eq!(run.messages.len(), 1);
+    assert_eq!(run.messages[0].role, "assistant");
+    assert_eq!(run.messages[0].content, "A TypeScript monorepo.");
+    assert!(run.messages[0].extra.get("usage").is_none());
+    let directory = ScanContext::with_roots(
+        PathBuf::new(),
+        vec![ScanRoot::local(tmp.path().to_owned())],
+        None,
+    );
+    assert!(connector.scan(&directory).unwrap().is_empty());
+    result["is_error"] = true.into();
+    result["result"] = "Service unavailable".into();
+    fs::write(&path, result.to_string()).unwrap();
+    assert_eq!(connector.scan(&ctx).unwrap()[0].messages[0].role, "system");
+    result["usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("factory_credits");
+    fs::write(&path, result.to_string()).unwrap();
+    assert!(connector.discover_source_files(&ctx).unwrap().is_empty());
+    assert!(connector.scan(&ctx).unwrap().is_empty());
+}
