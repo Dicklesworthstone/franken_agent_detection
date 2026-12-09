@@ -633,6 +633,14 @@ aliases. Qualified agent-subtree mirrors cannot borrow state metadata from
 outside the copied scope. Metadata-file events skip nested symlinked transcripts
 and agent directories, matching ordinary directory scans.
 
+Kiro CLI 1.x saved conversations can be imported by selecting the exported JSON
+file directly. The importer recognizes the native paired history and the
+`kiro_default` profile with corroborating Kiro metadata. It recovers prompts,
+assistant replies, structured tool calls and results, and a pending user turn.
+Messages outside the active model context remain searchable. The saved display
+transcript, injected context and environment variables are omitted. An exported
+file from a custom profile can lack the information needed to identify Kiro.
+
 Kiro's supported v2 JSONL store follows `KIRO_HOME/sessions/cli`, including
 renamed profile copies, their session directories and exact transcript files.
 The native override was introduced in [Kiro 2.3](https://kiro.dev/changelog/cli/2-3/).

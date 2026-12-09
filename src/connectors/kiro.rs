@@ -37,6 +37,8 @@
 //! V3 retains archived dialogue in physical order, including history before
 //! compaction. Reasoning and bootstrap context are not indexed as user dialogue.
 
+mod exports;
+mod legacy;
 mod v3;
 
 use std::collections::HashSet;
@@ -127,6 +129,9 @@ impl KiroConnector {
     fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let mut roots: Vec<ScanRoot> = Vec::new();
         if ctx.use_default_detection() {
+            if exports::loose_path(&ctx.data_dir) {
+                return roots;
+            }
             if let Some(root) = Self::scoped_root(&ctx.data_dir) {
                 roots.push(ScanRoot::local(root));
             } else if v3::selected_scope(&ctx.data_dir) {
@@ -157,7 +162,9 @@ impl KiroConnector {
                 if root.origin.is_remote() && root.mirrored_source_path.is_some() {
                     continue;
                 }
-                if let Some(candidate) = Self::scoped_root(&root.path) {
+                if !exports::loose_path(&root.path)
+                    && let Some(candidate) = Self::scoped_root(&root.path)
+                {
                     roots.push(root.with_path(candidate));
                 }
             }
@@ -569,6 +576,7 @@ impl Connector for KiroConnector {
             }
         }
         v3::scan(ctx, &excluded_paths, &mut failures, on_conversation)?;
+        exports::scan(ctx, &excluded_paths, &mut failures, on_conversation)?;
         failures.finish("kiro")
     }
 
@@ -632,6 +640,7 @@ impl Connector for KiroConnector {
             }
         }
         v3::discover(ctx, &excluded_paths, &mut out);
+        exports::discover(ctx, &excluded_paths, &mut out)?;
         Ok(out)
     }
 }

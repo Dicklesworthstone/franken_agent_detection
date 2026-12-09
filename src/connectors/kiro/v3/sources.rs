@@ -182,6 +182,9 @@ fn mirror_scope(root: &ScanRoot) -> Option<Scope> {
 
 fn scopes(ctx: &ScanContext, excluded: &[PathBuf]) -> Vec<Scope> {
     let roots = if ctx.use_default_detection() {
+        if super::super::exports::loose_path(&ctx.data_dir) {
+            return Vec::new();
+        }
         if scoped_root(&ctx.data_dir).is_some()
             || KiroConnector::scoped_root(&ctx.data_dir).is_some()
         {
