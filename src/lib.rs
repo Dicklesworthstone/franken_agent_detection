@@ -1421,6 +1421,17 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
             maybe_push(&mut out, &[".prime", "agent"]);
         }
         "kiro" => {
+            #[cfg(feature = "kiro-sqlite")]
+            if let Some(root) = dirs::data_local_dir() {
+                out.push(
+                    root.join(if cfg!(windows) {
+                        "Kiro-Cli"
+                    } else {
+                        "kiro-cli"
+                    })
+                    .join("data.sqlite3"),
+                );
+            }
             maybe_push(&mut out, &[".kiro", "sessions", "cli"]);
             maybe_push(&mut out, &[".kiro"]);
         }

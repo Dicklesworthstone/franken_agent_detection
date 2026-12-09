@@ -39,6 +39,8 @@
 
 mod exports;
 mod legacy;
+#[cfg(feature = "kiro-sqlite")]
+mod sqlite;
 mod v3;
 
 use std::collections::HashSet;
@@ -126,10 +128,25 @@ impl KiroConnector {
         None
     }
 
+    fn selected_database_scope(path: &Path) -> bool {
+        #[cfg(feature = "kiro-sqlite")]
+        {
+            sqlite::selected(path)
+        }
+        #[cfg(not(feature = "kiro-sqlite"))]
+        {
+            let _ = path;
+            false
+        }
+    }
+
     fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let mut roots: Vec<ScanRoot> = Vec::new();
         if ctx.use_default_detection() {
-            if exports::loose_path(&ctx.data_dir) {
+            if exports::loose_path(&ctx.data_dir)
+                || Self::selected_database_scope(&ctx.data_dir)
+                    && Self::scoped_root(&ctx.data_dir).is_none()
+            {
                 return roots;
             }
             if let Some(root) = Self::scoped_root(&ctx.data_dir) {
@@ -447,6 +464,7 @@ impl KiroConnector {
         let metadata = serde_json::json!({
             "source": "kiro",
             "format": "cli",
+            "origin": root.origin,
             "session_id": session_id,
             "cwd": cwd,
             "model_id": model_id,
@@ -508,6 +526,15 @@ impl Connector for KiroConnector {
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
+        #[cfg(feature = "kiro-sqlite")]
+        let mut file_sessions = sqlite::FileSessions::default();
+        #[cfg(feature = "kiro-sqlite")]
+        let mut emit_file = |conversation: NormalizedConversation| {
+            file_sessions.record(&conversation);
+            on_conversation(conversation)
+        };
+        #[cfg(not(feature = "kiro-sqlite"))]
+        let mut emit_file = &mut *on_conversation;
         let excluded_paths = excluded_scan_paths_from_env()?;
         let roots = Self::source_roots(ctx);
         let metadata_events = Self::metadata_events(&roots, &excluded_paths);
@@ -568,15 +595,23 @@ impl Connector for KiroConnector {
                 }
                 if let Some(mut conversation) = parsed {
                     root.apply_workspace_rewrite(&mut conversation);
-                    on_conversation(conversation)?;
+                    emit_file(conversation)?;
                     if let Err(error) = snapshot.check(&file) {
                         failures.record(&file, error);
                     }
                 }
             }
         }
-        v3::scan(ctx, &excluded_paths, &mut failures, on_conversation)?;
-        exports::scan(ctx, &excluded_paths, &mut failures, on_conversation)?;
+        v3::scan(ctx, &excluded_paths, &mut failures, &mut emit_file)?;
+        exports::scan(ctx, &excluded_paths, &mut failures, &mut emit_file)?;
+        #[cfg(feature = "kiro-sqlite")]
+        sqlite::scan(
+            ctx,
+            &excluded_paths,
+            &mut file_sessions,
+            &mut failures,
+            on_conversation,
+        )?;
         failures.finish("kiro")
     }
 

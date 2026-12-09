@@ -6,7 +6,7 @@
 //! rows, including repeated envelope IDs. Summarization tombstones change the
 //! model's effective context, not the earlier dialogue retained in this archive.
 
-mod sources;
+pub(super) mod sources;
 
 use std::collections::HashMap;
 use std::fs;
@@ -334,6 +334,15 @@ fn parse(source: &sources::Source) -> Result<Option<NormalizedConversation>> {
     };
     source.root.apply_workspace_rewrite(&mut conversation);
     Ok(Some(conversation))
+}
+
+#[cfg(feature = "kiro-sqlite")]
+pub(super) fn readable(source: &sources::Source) -> Result<Option<NormalizedConversation>> {
+    let snapshot = Snapshot::capture(source)?;
+    snapshot.check(source)?;
+    let conversation = parse(source)?;
+    snapshot.check(source)?;
+    Ok(conversation)
 }
 
 pub(super) fn scan(

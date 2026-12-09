@@ -59,6 +59,7 @@ mod sqlite_source;
 #[cfg(any(
     feature = "alma",
     feature = "antigravity-sqlite",
+    feature = "kiro-sqlite",
     feature = "cursor",
     feature = "opencode",
     feature = "maka",

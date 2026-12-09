@@ -81,6 +81,8 @@ chatgpt-zip = ["connectors", "dep:zip"]
 # Antigravity: optional titles/workspaces/parents from conversation_summaries.db.
 # JSONL transcripts and annotation titles remain available with `connectors`.
 antigravity-sqlite = ["connectors", "dep:frankensqlite", "dep:asupersync"]
+# Classic Kiro CLI directory-scoped conversation storage.
+kiro-sqlite = ["connectors", "dep:frankensqlite", "dep:asupersync"]
 # Cursor: optional Composer/legacy state.vscdb access.
 # Native Agent JSONL transcripts remain available with `connectors`.
 cursor = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync", "dep:sha2"]
@@ -154,6 +156,7 @@ all-connectors = [
     "alma",
     "connectors",
     "antigravity-sqlite",
+    "kiro-sqlite",
     "codex-zstd",
     "dsh",
     "chatgpt",

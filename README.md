@@ -633,6 +633,13 @@ aliases. Qualified agent-subtree mirrors cannot borrow state metadata from
 outside the copied scope. Metadata-file events skip nested symlinked transcripts
 and agent directories, matching ordinary directory scans.
 
+With the `kiro-sqlite` feature, Kiro can read classic CLI conversations directly
+from a native `kiro-cli/data.sqlite3` store. It reads the directory-scoped
+`conversations` and `conversations_v2` tables in a read-only transaction.
+The stored directory identifies the workspace. An exact database or WAL event
+selects that store. Raw-database discovery omits this mixed-use database,
+which also holds account and shell state.
+
 Kiro CLI 1.x saved conversations can be imported by selecting the exported JSON
 file directly. The importer recognizes the native paired history and the
 `kiro_default` profile with corroborating Kiro metadata. It recovers prompts,
@@ -1175,6 +1182,7 @@ selected owner's metadata scope and exclusion policy.
 | `goose` | Goose | `sessions.db`, legacy JSONL and explicitly selected JSON exports |
 | `grok` / `grok_bot` | Grok Build CLI / Grok Bot desktop | session logs / rolling replicas |
 | `hermes` | Hermes Agent | `state.db` |
+| `kiro-sqlite` | Kiro CLI 1.x | Directory-scoped conversations in `kiro-cli/data.sqlite3` |
 | `kimi`, `kiro`, `qwen`, `vibe`, `muse` | Kimi Code, Kiro CLI, Qwen Code, Mistral Vibe, Muse Code | their session logs |
 | `omp` | Oh My Pi | session JSONL, profiles and XDG layouts |
 | `openclaw` | OpenClaw | active and archived session JSONL; OpenClaw 2 SQLite |

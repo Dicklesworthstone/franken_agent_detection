@@ -12,7 +12,7 @@ const STORE: &[&str] = &[".kiro", "sessions"];
 const TRANSCRIPT: &str = "messages.jsonl";
 const METADATA: &str = "session.json";
 
-pub(super) struct Source {
+pub(in super::super) struct Source {
     pub root: ScanRoot,
     pub path: PathBuf,
     pub session_id: String,
@@ -182,7 +182,10 @@ fn mirror_scope(root: &ScanRoot) -> Option<Scope> {
 
 fn scopes(ctx: &ScanContext, excluded: &[PathBuf]) -> Vec<Scope> {
     let roots = if ctx.use_default_detection() {
-        if super::super::exports::loose_path(&ctx.data_dir) {
+        if super::super::exports::loose_path(&ctx.data_dir)
+            || (KiroConnector::selected_database_scope(&ctx.data_dir)
+                && scoped_root(&ctx.data_dir).is_none())
+        {
             return Vec::new();
         }
         if scoped_root(&ctx.data_dir).is_some()
@@ -259,7 +262,7 @@ fn regular_file(boundary: &Path, path: &Path) -> bool {
     false
 }
 
-pub(super) fn collect(ctx: &ScanContext, excluded: &[PathBuf]) -> Vec<Source> {
+pub(in super::super) fn collect(ctx: &ScanContext, excluded: &[PathBuf]) -> Vec<Source> {
     let scopes: Vec<_> = scopes(ctx, excluded)
         .into_iter()
         .filter(|scope| {
