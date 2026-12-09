@@ -358,19 +358,20 @@ fn native_announcements_attribute_only_subsequent_replies_in_the_same_run() {
     )
     .unwrap();
     let ctx = ScanContext::with_roots(PathBuf::new(), vec![ScanRoot::local(file)], None);
-    let conversation = AiderConnector::new().scan(&ctx).unwrap().pop().unwrap();
-    let prompts: Vec<_> = conversation
-        .messages
+    let conversations = AiderConnector::new().scan(&ctx).unwrap();
+    assert_eq!(conversations.len(), 2);
+    let prompts: Vec<_> = conversations
         .iter()
+        .flat_map(|conversation| &conversation.messages)
         .filter(|m| m.role == "user")
         .collect();
     assert_eq!(prompts.len(), 4);
     assert_eq!(prompts[0].content, "First line\n\nLast line");
     assert_eq!(prompts[1].content, "Second prompt");
     assert!(prompts[2].invocations.is_empty());
-    let replies: Vec<_> = conversation
-        .messages
+    let replies: Vec<_> = conversations
         .iter()
+        .flat_map(|conversation| &conversation.messages)
         .filter(|m| m.role == "assistant")
         .collect();
     assert_eq!(replies.len(), 3);
@@ -378,7 +379,8 @@ fn native_announcements_attribute_only_subsequent_replies_in_the_same_run() {
     assert_eq!(replies[0].extra["model"], "gpt-4o");
     assert_eq!(replies[1].extra["model"], "claude-sonnet-4-5");
     assert!(replies[2].extra.get("model").is_none());
-    assert!(conversation.metadata.get("model").is_none());
+    assert_eq!(conversations[0].metadata["model"], "claude-sonnet-4-5");
+    assert!(conversations[1].metadata.get("model").is_none());
 }
 
 #[test]

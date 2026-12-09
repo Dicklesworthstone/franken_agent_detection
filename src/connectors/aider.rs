@@ -14,6 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use chrono::{Local, NaiveDateTime, TimeZone};
 use serde_json::json;
 use walkdir::WalkDir;
 
@@ -243,17 +244,19 @@ impl AiderConnector {
     }
 
     #[cfg(test)]
+    #[allow(clippy::unused_self)]
     fn parse_chat_history(&self, path: &Path) -> Result<NormalizedConversation> {
-        self.read_chat_history(path)?.ok_or_else(|| {
+        let (text, mtime) = Self::read_chat_history(path)?.ok_or_else(|| {
             anyhow::anyhow!("history has an unsupported encoding or exceeds the scan size cap")
-        })
+        })?;
+        let run = history_runs(text.trim_start_matches('\u{feff}'))
+            .next()
+            .unwrap();
+        Ok(run.conversation(path, 0, mtime, false))
     }
 
-    #[allow(clippy::unused_self)]
-    fn read_chat_history(&self, path: &Path) -> Result<Option<NormalizedConversation>> {
-        // History files accumulate for years; enforce the project's 100MB
-        // scan cap. The BOM strip keeps the first prompt from being
-        // misread into the system preamble (U+FEFF is not whitespace).
+    fn read_chat_history(path: &Path) -> Result<Option<(String, i64)>> {
+        // History files accumulate for years; enforce the project's 100MB scan cap.
         let text = match read_capped(path) {
             Ok(Some(text)) => text,
             Ok(None) => {
@@ -274,9 +277,6 @@ impl AiderConnector {
             }
             Err(error) => return Err(error.into()),
         };
-        let content = text.trim_start_matches('\u{feff}');
-        let (messages, active_model) = parse_history_messages(content);
-
         let mtime = fs::metadata(path)?.modified()?;
         let ts = i64::try_from(
             mtime
@@ -286,24 +286,7 @@ impl AiderConnector {
         )
         .unwrap_or(i64::MAX);
 
-        let metadata = active_model.map_or_else(|| json!({}), |model| json!({"model": model}));
-        let title_dir = path
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown");
-
-        Ok(Some(NormalizedConversation {
-            agent_slug: "aider".to_string(),
-            external_id: Some(path.to_string_lossy().to_string()),
-            title: Some(format!("Aider Chat: {title_dir}")),
-            workspace: path.parent().map(std::path::Path::to_path_buf),
-            source_path: path.to_path_buf(),
-            started_at: Some(ts),
-            ended_at: Some(ts),
-            metadata,
-            messages,
-        }))
+        Ok(Some((text, ts)))
     }
 
     fn source_roots(ctx: &ScanContext, configured: Option<&Path>) -> Vec<ScanRoot> {
@@ -458,7 +441,7 @@ impl Connector for AiderConnector {
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
         let mut failures = SourceFailures::default();
-        for discovered in Self::discover_sources(ctx)? {
+        'sources: for discovered in Self::discover_sources(ctx)? {
             let snapshot = SourceSnapshot::capture(&discovered);
             if !hooks.should_scan(&discovered) {
                 continue;
@@ -474,7 +457,7 @@ impl Connector for AiderConnector {
                     continue;
                 }
             };
-            let parsed = match self.read_chat_history(&discovered.source_path) {
+            let parsed = match Self::read_chat_history(&discovered.source_path) {
                 Ok(conversation) => conversation,
                 Err(error) => {
                     failures.record(&discovered.source_path, error);
@@ -485,18 +468,28 @@ impl Connector for AiderConnector {
                 failures.record(&discovered.source_path, error);
                 continue;
             }
-            if let Some(mut conv) = parsed {
-                ctx.apply_workspace_rewrite_for_path(&discovered.scan_root, &mut conv);
-                on_conversation(conv)?;
-                if let Err(error) = snapshot.check(&discovered.source_path) {
-                    failures.record(&discovered.source_path, error);
-                } else {
-                    hooks.complete(&SourceCompletion {
-                        source: discovered,
-                        required_sidecars: Vec::new(),
-                        conversations_emitted: 1,
-                    })?;
+            if let Some((text, mtime)) = parsed {
+                let mut count = 0;
+                for run in history_runs(text.trim_start_matches('\u{feff}')) {
+                    let mut conv = run.conversation(
+                        &discovered.source_path,
+                        count,
+                        mtime,
+                        discovered.origin.is_remote(),
+                    );
+                    ctx.apply_workspace_rewrite_for_path(&discovered.scan_root, &mut conv);
+                    on_conversation(conv)?;
+                    count += 1;
+                    if let Err(error) = snapshot.check(&discovered.source_path) {
+                        failures.record(&discovered.source_path, error);
+                        continue 'sources;
+                    }
                 }
+                hooks.complete(&SourceCompletion {
+                    source: discovered,
+                    required_sidecars: Vec::new(),
+                    conversations_emitted: count,
+                })?;
             }
         }
         failures.finish("aider")
@@ -505,6 +498,112 @@ impl Connector for AiderConnector {
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         Self::discover_sources(ctx)
     }
+}
+
+struct HistoryRun<'a> {
+    content: &'a str,
+    started: Option<NaiveDateTime>,
+}
+
+impl HistoryRun<'_> {
+    fn conversation(
+        &self,
+        path: &Path,
+        index: usize,
+        mtime: i64,
+        remote: bool,
+    ) -> NormalizedConversation {
+        let (messages, model) = parse_history_messages(self.content);
+        let mut metadata = model.map_or_else(|| json!({}), |model| json!({"model": model}));
+        let (started_at, ended_at) = self.started.map_or((Some(mtime), Some(mtime)), |started| {
+            // InputOutput.__init__ writes datetime.now() without a zone.
+            // A remote writer or a DST fold has no unambiguous local instant.
+            metadata["started_at_local"] = json!(started.to_string());
+            let start = if remote {
+                None
+            } else {
+                Local
+                    .from_local_datetime(&started)
+                    .single()
+                    .map(|time| time.timestamp_millis())
+            };
+            (start, None)
+        });
+        let path_id = path.to_string_lossy();
+        let id = if index == 0 {
+            path_id.into_owned()
+        } else {
+            format!("{path_id}#aider-run-{}", index + 1)
+        };
+        let directory = path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .unwrap_or("unknown");
+        let title = self
+            .started
+            .and_then(|_| {
+                messages
+                    .iter()
+                    .find(|message| message.role == "user")
+                    .and_then(|message| message.content.lines().next())
+                    .map(|line| line.chars().take(100).collect())
+            })
+            .unwrap_or_else(|| format!("Aider Chat: {directory}"));
+        NormalizedConversation {
+            agent_slug: "aider".to_string(),
+            external_id: Some(id),
+            title: Some(title),
+            workspace: path.parent().map(Path::to_path_buf),
+            source_path: path.to_path_buf(),
+            started_at,
+            ended_at,
+            metadata,
+            messages,
+        }
+    }
+}
+
+// Aider appends one native header per invocation, including launches that end
+// before the first prompt. Keep headerless imports and nonempty older prefixes.
+fn history_runs(content: &str) -> impl Iterator<Item = HistoryRun<'_>> {
+    let mut starts = Vec::new();
+    let mut fence = None;
+    let mut before_fence = 0;
+    let mut offset = 0;
+    for line in content.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let was_fenced = fence.is_some();
+        fenced_line(body, &mut fence);
+        if !was_fenced && fence.is_some() {
+            before_fence = starts.len();
+        } else if was_fenced && fence.is_none() {
+            // Examples in balanced fences are part of the answer. An
+            // abandoned fence at EOF can still be followed by real launches.
+            starts.truncate(before_fence);
+        } else if let Some(date) = body.strip_prefix("# aider chat started at ")
+            && date.len() == 19
+            && let Ok(started) = NaiveDateTime::parse_from_str(date, "%Y-%m-%d %H:%M:%S")
+        {
+            starts.push((offset, Some(started)));
+        }
+        offset += line.len();
+    }
+    if starts
+        .first()
+        .is_none_or(|(start, _)| !content[..*start].trim().is_empty())
+    {
+        starts.insert(0, (0, None));
+    }
+    let mut starts = starts.into_iter().peekable();
+    std::iter::from_fn(move || {
+        let (start, started) = starts.next()?;
+        let end = starts.peek().map_or(content.len(), |(offset, _)| *offset);
+        Some(HistoryRun {
+            content: &content[start..end],
+            started,
+        })
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -562,16 +661,9 @@ fn parse_history_messages(content: &str) -> (Vec<NormalizedMessage>, Option<Stri
     let mut active_model: Option<String> = None;
 
     for line in content.lines() {
-        let session_start = line.starts_with("# aider chat started at");
-        if session_start {
-            // Each run writes this header; an unclosed fence cannot span it.
-            fence = None;
-        }
         let was_fenced = fence.is_some();
         let fenced = fenced_line(line, &mut fence);
-        let (next, body) = if session_start {
-            (Some(HistoryBlock::Preamble), line)
-        } else if was_fenced {
+        let (next, body) = if was_fenced {
             (None, line)
         } else if let Some(prompt) = line
             .strip_prefix("#### ")
@@ -611,9 +703,7 @@ fn parse_history_messages(content: &str) -> (Vec<NormalizedMessage>, Option<Stri
         // The writer prefixes every line of one multiline prompt, including
         // blank lines. An unprefixed blank separates distinct user inputs.
         blank_separator = line.trim().is_empty();
-        if session_start {
-            active_model = None;
-        } else if !fenced
+        if !fenced
             && matches!(block, HistoryBlock::Preamble | HistoryBlock::Status)
             && let Some(model) = AiderConnector::extract_model_from_line(body)
         {
@@ -1354,9 +1444,8 @@ Done: logout now expires the cookie.\n";
         let content = "# aider chat started at 2026-01-01 10:00:00\n#### one\nreply one\n\
 ```\nunclosed fence\n\
 # aider chat started at 2026-01-02 10:00:00\n#### two\nreply two\n";
-        let roles: Vec<String> = parse_history_messages(content)
-            .0
-            .into_iter()
+        let roles: Vec<String> = history_runs(content)
+            .flat_map(|run| parse_history_messages(run.content).0)
             .map(|m| m.role)
             .collect();
         assert_eq!(
