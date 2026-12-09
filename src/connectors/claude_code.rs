@@ -7,24 +7,22 @@ use anyhow::Result;
 use serde_json::{Map, Value};
 
 use super::jsonl::{JsonlLines, parse_jsonl_line};
-use super::scan::{
-    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
-    SourceScanHooks,
-};
+use super::scan::{DiscoveredSourceFile, ScanContext, ScanRoot, SourceCompletion, SourceScanHooks};
 use super::source_read::{BudgetReader, SourceFailures, SourceSnapshot};
 use super::utils::{
     dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, extract_content_part,
-    extract_typed_tool_invocations, path_is_excluded, read_capped,
+    extract_typed_tool_invocations, read_capped,
 };
 use super::{
-    Connector, file_modified_since, flatten_content, franken_detection_for_connector,
-    parse_timestamp, unwrap_skill_invocations,
+    Connector, flatten_content, franken_detection_for_connector, parse_timestamp,
+    unwrap_skill_invocations,
 };
 use crate::types::{DetectionResult, NormalizedConversation, NormalizedMessage};
 
 mod local_sources;
 mod mirror;
 mod server_tools;
+mod subagents;
 use mirror::SessionRoot;
 
 #[cfg(test)]
@@ -125,7 +123,10 @@ impl ClaudeCodeConnector {
             roots.push(home.join(".config/claude/projects"));
             roots.push(home.join(".config/claude-code/projects"));
         }
-        roots.extend(crate::claude_desktop::native_roots(xdg_config_home, home_dir));
+        roots.extend(crate::claude_desktop::native_roots(
+            xdg_config_home,
+            home_dir,
+        ));
         roots.sort();
         roots.dedup();
         roots
@@ -279,7 +280,14 @@ impl ClaudeCodeConnector {
                 })
             })
             .collect();
-        roots.sort_by(|a, b| a.root.path.cmp(&b.root.path));
+        // A deleted companion event still needs to clear the old lineage,
+        // even when an overlapping broad scan's body fingerprint is current.
+        roots.sort_by_cached_key(|root| {
+            (
+                subagents::sidecar_transcript(&root.logical_path(&root.root.path)).is_none(),
+                root.root.path.clone(),
+            )
+        });
         roots.dedup_by(|a, b| a.root.path == b.root.path);
         roots
     }
@@ -297,37 +305,13 @@ impl ClaudeCodeConnector {
     ) -> Vec<DiscoveredSourceFile> {
         let mut out = Vec::new();
         let mut seen_files = HashSet::new();
+        let skip = subagents::skip_children();
         for selection in Self::source_roots(ctx) {
-            let root = &selection.root;
-            let session_paths = local_sources::session_paths(root);
-            for path in session_paths {
-                if path_is_excluded(&path, excluded_paths) {
-                    tracing::debug!(
-                        path = %path.display(),
-                        "claude_code skipping excluded session source"
-                    );
-                    continue;
+            for source in subagents::files(&selection, ctx, excluded_paths, skip) {
+                if seen_files.insert(dedupe_path_key(&source.primary.source_path)) {
+                    out.push(source.primary);
+                    out.extend(source.sidecar);
                 }
-                if !file_modified_since(&path, ctx.since_ts) {
-                    continue;
-                }
-                if !seen_files.insert(dedupe_path_key(&path)) {
-                    continue;
-                }
-                out.push(
-                    DiscoveredSourceFile::new(
-                        "claude_code",
-                        root,
-                        path.clone(),
-                        if selection.is_desktop_sidecar(&path) {
-                            DiscoveredSourceRole::MetadataSidecar
-                        } else {
-                            DiscoveredSourceRole::PrimarySessionLog
-                        },
-                        true,
-                    )
-                    .with_fs_metadata(),
-                );
             }
         }
         out
@@ -796,53 +780,39 @@ fn scan_claude_with_readers<R: BufRead>(
     let mut file_count = 0;
     let mut read_failures = SourceFailures::default();
 
+    let skip = subagents::skip_children();
     for selection in roots {
         let root = &selection.root;
-        let session_paths = local_sources::session_paths(root);
-        'sources: for path in session_paths {
-            if path_is_excluded(&path, excluded_paths) {
-                tracing::debug!(
-                    path = %path.display(),
-                    "claude_code skipping excluded session file"
-                );
-                continue;
-            }
+        'sources: for source in subagents::files(&selection, ctx, excluded_paths, skip) {
+            let discovered = &source.primary;
+            let path = discovered.source_path.clone();
             if !seen_files.insert(dedupe_path_key(&path)) {
                 continue;
             }
             let ext = path.extension().and_then(|s| s.to_str());
-            if !file_modified_since(&path, ctx.since_ts) {
-                continue;
-            }
-            // Pre-parse source identity: constructed exactly like
-            // discover_sources_with_exclusions(), with size/mtime observed
-            // BEFORE the file is opened (FAD#22).
-            let discovered = DiscoveredSourceFile::new(
-                "claude_code",
-                root,
-                path.clone(),
-                if selection.is_desktop_sidecar(&path) {
-                    DiscoveredSourceRole::MetadataSidecar
-                } else {
-                    DiscoveredSourceRole::PrimarySessionLog
-                },
-                true,
-            )
-            .with_fs_metadata();
-            let snapshot = SourceSnapshot::capture(&discovered);
-            if !hooks.should_scan(&discovered) {
-                tracing::debug!(
-                    path = %path.display(),
-                    "claude_code host ledger skipped unchanged source"
-                );
+            // Capture both observations before the host checks its ledger.
+            let snapshot = SourceSnapshot::capture(discovered);
+            let sidecar_snapshot = source
+                .sidecar
+                .as_ref()
+                .map(SourceSnapshot::capture)
+                .transpose();
+            let read_body = hooks.should_scan(discovered);
+            let read_sidecar = source
+                .sidecar
+                .as_ref()
+                .is_some_and(|sidecar| hooks.should_scan(sidecar));
+            if !read_body && !read_sidecar && !source.removed_sidecar {
                 continue;
             }
             ctx.tick();
-            let snapshot = match snapshot.and_then(|snapshot| {
-                snapshot.check(&path)?;
-                Ok(snapshot)
-            }) {
-                Ok(snapshot) => snapshot,
+            let snapshots = snapshot.and_then(|snapshot| {
+                let companion = sidecar_snapshot?;
+                source.check(&snapshot, companion.as_ref())?;
+                Ok((snapshot, companion))
+            });
+            let (snapshot, companion) = match snapshots {
+                Ok(pair) => pair,
                 Err(error) => {
                     read_failures.record(&path, error);
                     continue;
@@ -874,26 +844,6 @@ fn scan_claude_with_readers<R: BufRead>(
             let mut custom_title: Option<String> = None;
             let mut permission_mode: Option<String> = None;
             let mut source_kind = "claude_code";
-
-            // Subagent transcripts live at
-            // `<session>/subagents/agent-*.jsonl` and are separate
-            // conversations; surface the relationship instead of leaving the
-            // parent link implicit in the path.
-            let logical_path = selection.logical_path(&path);
-            let is_subagent_transcript = logical_path
-                .components()
-                .any(|c| c.as_os_str().to_str() == Some("subagents"));
-            let mut parent_session_id: Option<String> = None;
-            if is_subagent_transcript {
-                let components: Vec<_> = logical_path.components().collect();
-                if let Some(pos) = components
-                    .iter()
-                    .position(|c| c.as_os_str().to_str() == Some("subagents"))
-                    && pos > 0
-                {
-                    parent_session_id = components[pos - 1].as_os_str().to_str().map(String::from);
-                }
-            }
 
             if ext == Some("jsonl") {
                 let reader = match open_jsonl(&path) {
@@ -1046,7 +996,7 @@ fn scan_claude_with_readers<R: BufRead>(
                         continue;
                     }
                 };
-                if let Err(error) = snapshot.check(&path) {
+                if let Err(error) = source.check(&snapshot, companion.as_ref()) {
                     read_failures.record(&path, error);
                     continue;
                 }
@@ -1167,7 +1117,18 @@ fn scan_claude_with_readers<R: BufRead>(
                 crate::types::reindex_messages(&mut messages);
             }
 
-            if let Err(error) = snapshot.check(&path) {
+            let agent_metadata = if let Some(sidecar) = &source.sidecar {
+                match read_json(&sidecar.source_path) {
+                    Ok(content) => content.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                    Err(error) => {
+                        read_failures.record(&sidecar.source_path, error.into());
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            if let Err(error) = source.check(&snapshot, companion.as_ref()) {
                 read_failures.record(&path, error);
                 continue;
             }
@@ -1219,21 +1180,20 @@ fn scan_claude_with_readers<R: BufRead>(
                     "cliSessionId": cli_session_id,
                     "gitBranch": git_branch,
                     "permissionMode": permission_mode,
-                    "bodyAvailable": source_kind != "claude_code_desktop_sidecar",
-                    "sidechain": is_subagent_transcript,
-                    "parentSessionId": parent_session_id
+                    "bodyAvailable": source_kind != "claude_code_desktop_sidecar"
                 }),
                 messages,
             };
+            source.annotate(&mut conv.metadata, agent_metadata.as_ref());
             root.apply_workspace_rewrite(&mut conv);
             on_conversation(conv)?;
 
-            if let Err(error) = snapshot.check(&path) {
+            if let Err(error) = source.check(&snapshot, companion.as_ref()) {
                 read_failures.record(&path, error);
             } else {
                 hooks.complete(&SourceCompletion {
-                    source: discovered,
-                    required_sidecars: Vec::new(),
+                    source: source.primary,
+                    required_sidecars: source.sidecar.into_iter().collect(),
                     conversations_emitted: 1,
                 })?;
             }

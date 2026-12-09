@@ -12,7 +12,7 @@ pub(super) struct SessionRoot {
     pub(super) root: ScanRoot,
     identity_root: PathBuf,
     identity_prefix: PathBuf,
-    copied: bool,
+    pub(super) copied: bool,
     desktop_sidecar: bool,
 }
 
