@@ -45,6 +45,30 @@ use crate::types::{
 
 pub struct GooseConnector;
 
+fn skip_goose_subagents() -> bool {
+    super::utils::env_var_nonempty("CASS_SKIP_SUBAGENTS")
+        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+// Goose serializes SessionType::SubAgent with strum's snake_case spelling.
+// It sets parent_session_id separately and may leave it unset.
+fn is_goose_subagent(session_type: Option<&str>) -> bool {
+    session_type == Some("sub_agent")
+}
+
+fn apply_goose_lineage(
+    metadata: &mut serde_json::Value,
+    session_type: Option<&str>,
+    parent_session_id: Option<&str>,
+) {
+    if is_goose_subagent(session_type) {
+        metadata["is_sidechain"] = true.into();
+    }
+    if let Some(parent) = parent_session_id.filter(|parent| !parent.trim().is_empty()) {
+        metadata["parent_session_id"] = parent.into();
+    }
+}
+
 impl Default for GooseConnector {
     fn default() -> Self {
         Self::new()
@@ -519,14 +543,19 @@ impl GooseConnector {
                         provider_name: row.get_typed(5)?,
                         model_config_json: row.get_typed(6)?,
                         session_type: row.get_typed(7)?,
+                        parent_session_id: row.get_typed(8)?,
                     })
                 })
                 .with_context(|| "failed to query Goose sessions")?;
 
+            // A filtered child still owns its migrated JSONL copy.
             owned_ids.extend(sessions.iter().map(|session| session.id.clone()));
+            let skip_subagents = skip_goose_subagents();
             let mut seen_in_store = HashSet::new();
             for session in sessions {
-                if !seen_in_store.insert(session.id.clone()) {
+                if (skip_subagents && is_goose_subagent(session.session_type.as_deref()))
+                    || !seen_in_store.insert(session.id.clone())
+                {
                     continue;
                 }
                 ctx.tick();
@@ -581,6 +610,18 @@ impl GooseConnector {
                             .map(|s| s.chars().take(100).collect())
                     });
 
+                let mut metadata = serde_json::json!({
+                    "session_id": session.id,
+                    "provider_name": session.provider_name,
+                    "model_name": model_name,
+                    "session_type": session.session_type,
+                    "source": "sqlite",
+                });
+                apply_goose_lineage(
+                    &mut metadata,
+                    session.session_type.as_deref(),
+                    session.parent_session_id.as_deref(),
+                );
                 on_conversation(NormalizedConversation {
                     agent_slug: "goose".into(),
                     external_id: Some(session.id.clone()),
@@ -589,13 +630,7 @@ impl GooseConnector {
                     source_path: db_path.join(urlencoding::encode(&session.id).as_ref()),
                     started_at,
                     ended_at,
-                    metadata: serde_json::json!({
-                        "session_id": session.id,
-                        "provider_name": session.provider_name,
-                        "model_name": model_name,
-                        "session_type": session.session_type,
-                        "source": "sqlite",
-                    }),
+                    metadata,
                     messages,
                 })?;
             }
@@ -815,6 +850,7 @@ impl GooseSqliteSchema {
         let provider = optional("provider_name");
         let model = optional("model_config_json");
         let kind = optional("session_type");
+        let parent = optional("parent_session_id");
         let metadata = if messages.contains("metadata_json") {
             "metadata_json"
         } else {
@@ -823,7 +859,7 @@ impl GooseSqliteSchema {
         let sequence = if has_message_sequence { ", id ASC" } else { "" };
         Ok(Some(Self {
             sessions: format!(
-                "SELECT id, {title}, working_dir, created_at, updated_at, {provider}, {model}, {kind} \
+                "SELECT id, {title}, working_dir, created_at, updated_at, {provider}, {model}, {kind}, {parent} \
                  FROM sessions"
             ),
             messages: format!(
@@ -845,6 +881,7 @@ struct GooseSqliteSession {
     provider_name: Option<String>,
     model_config_json: Option<String>,
     session_type: Option<String>,
+    parent_session_id: Option<String>,
 }
 
 /// Message row from Goose SQLite.
