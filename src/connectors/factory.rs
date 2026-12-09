@@ -10,6 +10,7 @@
 //! The workspace path slug encodes the original working directory path,
 //! e.g., `-Users-alice-Dev-myproject` for `/Users/alice/Dev/myproject`.
 
+mod exec;
 mod message;
 mod mirror;
 mod settings;
@@ -341,21 +342,29 @@ impl Connector for FactoryConnector {
                 };
                 let parsed = check()
                     .and_then(|()| {
-                        parse_factory_session(&path, settings.as_deref(), skip_subagents)
+                        parse_factory_session(
+                            &path,
+                            settings.as_deref(),
+                            skip_subagents,
+                            root.path == path,
+                        )
                     })
                     .and_then(|conversation| {
                         check()?;
                         Ok(conversation)
                     });
                 match parsed {
-                    Ok(Some(mut conv)) => {
-                        root.apply_workspace_rewrite(&mut conv);
-                        on_conversation(conv)?;
-                        if let Err(error) = check() {
-                            failures.record(&path, error);
+                    Ok(conversations) => {
+                        for mut conv in conversations {
+                            conv.metadata["origin"] = serde_json::json!(root.origin);
+                            root.apply_workspace_rewrite(&mut conv);
+                            on_conversation(conv)?;
+                            if let Err(error) = check() {
+                                failures.record(&path, error);
+                                break;
+                            }
                         }
                     }
-                    Ok(None) => {}
                     Err(error) => failures.record(&path, error),
                 }
             }
@@ -413,7 +422,8 @@ fn parse_factory_session(
     path: &Path,
     settings: Option<&Path>,
     skip_subagents: bool,
-) -> Result<Option<NormalizedConversation>> {
+    allow_exec: bool,
+) -> Result<Vec<NormalizedConversation>> {
     let file =
         fs::File::open(path).with_context(|| format!("open session file {}", path.display()))?;
     parse_factory_session_reader(
@@ -421,6 +431,7 @@ fn parse_factory_session(
         std::io::BufReader::new(file),
         settings,
         skip_subagents,
+        allow_exec,
     )
 }
 
@@ -430,7 +441,9 @@ fn parse_factory_session_reader(
     reader: impl BufRead,
     settings: Option<&Path>,
     skip_subagents: bool,
-) -> Result<Option<NormalizedConversation>> {
+    allow_exec: bool,
+) -> Result<Vec<NormalizedConversation>> {
+    let mut captures = allow_exec.then(exec::Captures::default);
     let mut messages = Vec::new();
     let mut session_id: Option<String> = None;
     let mut title: Option<String> = None;
@@ -461,6 +474,15 @@ fn parse_factory_session_reader(
 
         let entry_type = val.get("type").and_then(|v| v.as_str());
 
+        // A native envelope always owns its file. Headless captures are
+        // admitted only when a caller selected this exact JSONL file.
+        if entry_type == Some("session_start")
+            || (entry_type == Some("message") && val["message"].is_object())
+        {
+            captures = None;
+        } else if let Some(captures) = &mut captures {
+            captures.record(&val);
+        }
         match entry_type {
             Some("session_start") => {
                 // Extract session metadata
@@ -477,7 +499,7 @@ fn parse_factory_session_reader(
                     })
                     .map(str::to_owned);
                 if skip_subagents && parent_session_id.is_some() {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
                 parent_tool_call_id = val["callingToolUseId"]
                     .as_str()
@@ -513,7 +535,7 @@ fn parse_factory_session_reader(
     crate::types::reindex_messages(&mut messages);
 
     if messages.is_empty() {
-        return Ok(None);
+        return Ok(captures.map_or_else(Vec::new, |captures| captures.finish(path)));
     }
 
     // Infer workspace from parent directory name if not set by session_start
@@ -561,7 +583,7 @@ fn parse_factory_session_reader(
         settings::append_metadata(path, &mut metadata)?;
     }
 
-    Ok(Some(NormalizedConversation {
+    Ok(vec![NormalizedConversation {
         agent_slug: "factory".into(),
         external_id: session_id
             .clone()
@@ -573,7 +595,7 @@ fn parse_factory_session_reader(
         ended_at,
         metadata,
         messages,
-    }))
+    }])
 }
 
 #[cfg(test)]
@@ -601,15 +623,17 @@ mod tests {
             r#"{"type":"message","message":{"role":"user","content":"Complete prefix"}}"#,
             "\n",
         );
-        let complete = parse_factory_session_reader(&path, Cursor::new(prefix), None, false)
+        let complete = parse_factory_session_reader(&path, Cursor::new(prefix), None, false, false)
             .unwrap()
+            .pop()
             .unwrap();
         assert_eq!(complete.messages.len(), 1);
         assert_eq!(complete.messages[0].content, "Complete prefix");
 
         for kind in [io::ErrorKind::Other, io::ErrorKind::InvalidData] {
             let reader = BufReader::new(prefix.as_bytes().chain(FailingReader(kind)));
-            let error = parse_factory_session_reader(&path, reader, None, false).unwrap_err();
+            let error =
+                parse_factory_session_reader(&path, reader, None, false, false).unwrap_err();
             assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), kind);
             assert!(error.to_string().contains("read-error.jsonl"));
         }
