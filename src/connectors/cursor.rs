@@ -30,6 +30,7 @@
 
 mod agent_transcripts;
 mod storage_roots;
+mod text_transcript;
 
 #[cfg(feature = "cursor")]
 use std::collections::HashMap;
@@ -1400,9 +1401,9 @@ impl CursorConnector {
         Ok(Some(PathBuf::from(workspace)))
     }
 
-    /// Read a complete JSONL snapshot. Malformed lines remain tolerable, but
+    /// Read a complete Agent transcript snapshot. Malformed lines remain tolerable, but
     /// read and byte-budget failures must keep the source eligible for retry.
-    fn read_agent_transcript_records(transcript: &Path) -> io::Result<Vec<Value>> {
+    fn read_agent_transcript_messages(transcript: &Path) -> io::Result<Vec<NormalizedMessage>> {
         let file = std::fs::File::open(transcript)?;
         if file.metadata()?.len() > MAX_SCAN_FILE_BYTES {
             return Err(io::Error::new(
@@ -1410,7 +1411,16 @@ impl CursorConnector {
                 "Cursor agent transcript exceeds the scan size cap",
             ));
         }
-        Self::read_agent_transcript_records_from(transcript, BufReader::new(file))
+        let reader = BufReader::new(file);
+        if transcript.extension().is_some_and(|ext| ext == "txt") {
+            return text_transcript::read(reader);
+        }
+        Ok(
+            Self::read_agent_transcript_records_from(transcript, reader)?
+                .iter()
+                .filter_map(Self::agent_record_to_message)
+                .collect(),
+        )
     }
 
     fn read_agent_transcript_records_from(
@@ -1513,32 +1523,12 @@ impl CursorConnector {
         excluded_paths: &[PathBuf],
     ) -> Result<Option<NormalizedConversation>> {
         let transcript = &source.path;
-        let records = Self::read_agent_transcript_records(transcript)?;
-        if records.is_empty() {
-            return Ok(None);
-        }
-
-        let mut messages: Vec<NormalizedMessage> = Vec::new();
-        let mut started_at: Option<i64> = None;
-        let mut ended_at: Option<i64> = None;
-        for rec in &records {
-            if let Some(msg) = Self::agent_record_to_message(rec) {
-                if let Some(ts) = msg.created_at {
-                    started_at = Some(started_at.map_or(ts, |cur| cur.min(ts)));
-                    ended_at = Some(ended_at.map_or(ts, |cur| cur.max(ts)));
-                }
-                messages.push(msg);
-            }
-        }
-
+        let mut messages = Self::read_agent_transcript_messages(transcript)?;
         if messages.is_empty() {
-            tracing::warn!(
-                transcript = %transcript.display(),
-                records = records.len(),
-                "cursor: agent transcript produced no messages (possible schema drift)"
-            );
             return Ok(None);
         }
+        let mut started_at = messages.iter().filter_map(|m| m.created_at).min();
+        let mut ended_at = messages.iter().filter_map(|m| m.created_at).max();
 
         // The documented record shape has no timestamps; fall back to the file's
         // mtime so the conversation still has a sortable time.

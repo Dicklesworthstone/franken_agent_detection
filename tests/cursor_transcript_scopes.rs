@@ -698,3 +698,107 @@ fn base_connector_does_not_read_sqlite_or_broaden_database_watches() {
         );
     }
 }
+
+#[test]
+fn legacy_text_preserves_prompts_reasoning_calls_and_results() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join(".cursor/projects/my-project");
+    let transcripts = project.join("agent-transcripts");
+    fs::create_dir_all(&transcripts).unwrap();
+    let file = transcripts.join("legacy.txt");
+    fs::write(
+        &file,
+        concat!(
+            "\u{feff}user:\r\n<user_query>\r\nExplain this literal:\r\nassistant:\r\n",
+            "[Tool call] Fake\r\n</user_query>\r\nassistant:\r\n",
+            "[Thinking] Need to read it.\r\n[Tool call] Read\r\n  path: source.rs\r\n",
+            "[Tool result] Read\r\n```text\r\nuser:\r\n```\r\nassistant:\r\nIt reads a file.",
+        ),
+    )
+    .unwrap();
+    workspace(&project);
+    for ctx in [
+        context(tmp.path()),
+        ScanContext::local_default(file.clone(), None),
+    ] {
+        let conversations = CursorConnector::new().scan(&ctx).unwrap();
+        assert_eq!(conversations.len(), 1);
+        let conv = &conversations[0];
+        assert_eq!(conv.external_id.as_deref(), Some("legacy"));
+        assert_eq!(conv.title.as_deref(), Some("Explain this literal:"));
+        assert_eq!(
+            conv.workspace.as_deref(),
+            Some(Path::new("/remote/work/my-project"))
+        );
+        assert_eq!(primary_paths(&ctx), BTreeSet::from([file.clone()]));
+        let messages = &conv.messages;
+        assert_eq!(messages.len(), 5);
+        assert_eq!(
+            messages[0].content,
+            "Explain this literal:\nassistant:\n[Tool call] Fake"
+        );
+        assert_eq!(messages[1].author.as_deref(), Some("reasoning"));
+        assert_eq!(messages[1].content, "Need to read it.");
+        let call = &messages[2].invocations[0];
+        assert_eq!(call.name, "Read");
+        assert_eq!(call.arguments, Some(json!("  path: source.rs")));
+        assert_eq!(messages[3].role, "tool");
+        assert_eq!(messages[3].author.as_deref(), Some("Read"));
+        assert_eq!(messages[3].content, "```text\nuser:\n```");
+        assert!(messages[3].invocations.is_empty());
+        assert_eq!(messages[4].content, "It reads a file.");
+    }
+}
+
+#[test]
+fn migrated_projects_select_one_representation_and_exact_text_watches_stay_scoped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let transcripts = tmp
+        .path()
+        .join(".cursor/projects/project/agent-transcripts");
+    let jsonl = transcripts.join("session/session.jsonl");
+    transcript(&jsonl, "modern copy");
+    let legacy = transcripts.join("session.txt");
+    fs::write(&legacy, "user:\nlegacy copy").unwrap();
+    fs::write(
+        transcripts.join("session/session.txt"),
+        "user:\nunsupported layout",
+    )
+    .unwrap();
+    let broad = context(tmp.path());
+    assert_eq!(primary_paths(&broad), BTreeSet::from([jsonl]));
+    let connector = CursorConnector::new();
+    assert_eq!(
+        connector.scan(&broad).unwrap()[0].messages[0].content,
+        "modern copy"
+    );
+    let exact = context(&legacy);
+    assert_eq!(primary_paths(&exact), BTreeSet::from([legacy]));
+    assert_eq!(
+        connector.scan(&exact).unwrap()[0].messages[0].content,
+        "legacy copy"
+    );
+}
+
+#[test]
+fn copied_legacy_text_uses_the_remote_identity_and_skips_unrelated_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let wrapper = temp.path().join("copy");
+    fs::create_dir(&wrapper).unwrap();
+    let file = wrapper.join("old.txt");
+    fs::write(
+        &file,
+        "user:\nRecovered prompt\nassistant:\nRecovered answer",
+    )
+    .unwrap();
+    fs::write(wrapper.join("other.txt"), "user:\nwrong source").unwrap();
+    let root = ScanRoot::remote(wrapper, Origin::remote("archive"), None)
+        .with_mirrored_source_path("/home/me/.cursor/projects/project/agent-transcripts/old.txt");
+    let ctx = ScanContext::with_roots(temp.path().join("state"), vec![root], None);
+    assert_eq!(primary_paths(&ctx), BTreeSet::from([file.clone()]));
+    let conversations = CursorConnector::new().scan(&ctx).unwrap();
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].external_id.as_deref(), Some("old"));
+    assert_eq!(conversations[0].source_path, file);
+    assert_eq!(conversations[0].messages[0].content, "Recovered prompt");
+}

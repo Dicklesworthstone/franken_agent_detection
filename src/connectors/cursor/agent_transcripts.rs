@@ -30,8 +30,15 @@ struct Layout {
     project_dir: PathBuf,
 }
 
+fn transcript_extension(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("jsonl" | "txt")
+    )
+}
+
 fn layout(path: &Path) -> Option<Layout> {
-    if path.extension()?.to_str()? != "jsonl" {
+    if !transcript_extension(path) {
         return None;
     }
     let id = path.file_stem()?.to_str()?.to_owned();
@@ -40,8 +47,10 @@ fn layout(path: &Path) -> Option<Layout> {
     }
     let parent = path.parent()?;
     let (transcripts, parent_session_id) = if parent.file_name()? == AGENT_TRANSCRIPTS_DIR {
-        // Legacy flat transcript: agent-transcripts/<id>.jsonl.
+        // Legacy flat transcript: agent-transcripts/<id>.txt or .jsonl.
         (parent, None)
+    } else if path.extension()? == "txt" {
+        return None; // Cursor wrote the plain-text format directly under agent-transcripts.
     } else if parent.file_name()? == "subagents" {
         // Delegated transcript: agent-transcripts/<parent>/subagents/<child>.jsonl.
         let session = parent.parent()?;
@@ -73,8 +82,7 @@ pub(super) fn workspace_metadata_path(path: &Path) -> Option<PathBuf> {
 /// An explicit transcript, project or subtree must stay selected even after
 /// deletion; default detection must not replace it with the live installation.
 pub(super) fn selected_scope(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|extension| extension == "jsonl")
+    transcript_extension(path)
         || path
             .file_name()
             .is_some_and(|name| name == ".workspace-trusted")
@@ -122,11 +130,7 @@ fn scopes(ctx: &ScanContext, excluded: &[PathBuf]) -> Vec<Scope> {
         if path_is_excluded(&root.path, excluded) {
             continue;
         }
-        let selected_file = root.path.is_file()
-            || root
-                .path
-                .extension()
-                .is_some_and(|extension| extension == "jsonl");
+        let selected_file = root.path.is_file() || transcript_extension(&root.path);
         let resolved = std::fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
         let priority = (selected_file, resolved.components().count());
         if root.origin.is_remote()
@@ -143,10 +147,7 @@ fn scopes(ctx: &ScanContext, excluded: &[PathBuf]) -> Vec<Scope> {
             // while pointing at one exact, structurally intact copied file.
             let selected_identity = suffix.as_ref().and_then(|parts| {
                 let declared: PathBuf = parts.iter().collect();
-                if declared
-                    .extension()
-                    .is_some_and(|extension| extension == "jsonl")
-                {
+                if transcript_extension(&declared) {
                     (layout(&declared).is_some() && declared.file_name() == root.path.file_name())
                         .then_some(declared)
                 } else {
@@ -209,9 +210,7 @@ fn scopes(ctx: &ScanContext, excluded: &[PathBuf]) -> Vec<Scope> {
 
 fn files(target: &Path) -> Vec<PathBuf> {
     if target.is_file() {
-        return target
-            .extension()
-            .is_some_and(|extension| extension == "jsonl")
+        return transcript_extension(target)
             .then(|| vec![target.to_path_buf()])
             .unwrap_or_default();
     }
@@ -220,13 +219,7 @@ fn files(target: &Path) -> Vec<PathBuf> {
         .max_depth(8)
         .into_iter()
         .filter_map(Result::ok)
-        .filter(|entry| {
-            entry.file_type().is_file()
-                && entry
-                    .path()
-                    .extension()
-                    .is_some_and(|extension| extension == "jsonl")
-        })
+        .filter(|entry| entry.file_type().is_file() && transcript_extension(entry.path()))
         .map(|entry| entry.into_path())
         .collect();
     files.sort();
@@ -242,6 +235,7 @@ pub(super) fn sources(ctx: &ScanContext, excluded: &[PathBuf]) -> Vec<Source> {
     });
     let mut seen = HashSet::new();
     let mut sources = Vec::new();
+    let mut legacy_paths = Vec::new();
     for scope in scopes(ctx, excluded) {
         let canonical_root =
             std::fs::canonicalize(&scope.root.path).unwrap_or_else(|_| scope.root.path.clone());
@@ -302,6 +296,9 @@ pub(super) fn sources(ctx: &ScanContext, excluded: &[PathBuf]) -> Vec<Source> {
             let key = path
                 .strip_prefix(&scope.root.path)
                 .map_or_else(|_| path.clone(), |relative| canonical_root.join(relative));
+            if path.extension().is_some_and(|ext| ext == "txt") {
+                legacy_paths.push((path.clone(), key.clone()));
+            }
             if !seen.insert(key) {
                 continue;
             }
@@ -330,6 +327,19 @@ pub(super) fn sources(ctx: &ScanContext, excluded: &[PathBuf]) -> Vec<Source> {
             });
         }
     }
+    // A migrated project can retain both exports for one native ID. Prefer
+    // the selected JSONL representation even if it is older than since_ts.
+    // An exact text-file selection remains independently importable.
+    let shadowed: HashSet<_> = legacy_paths
+        .into_iter()
+        .filter_map(|(path, key)| {
+            let id = key.file_stem()?;
+            let flat = key.with_extension("jsonl");
+            let nested = key.parent()?.join(id).join(flat.file_name()?);
+            (seen.contains(&flat) || seen.contains(&nested)).then_some(path)
+        })
+        .collect();
+    sources.retain(|source| !shadowed.contains(&source.path));
     sources.sort_by(|a, b| a.path.cmp(&b.path));
     sources
 }

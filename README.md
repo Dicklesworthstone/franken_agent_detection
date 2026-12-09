@@ -411,8 +411,12 @@ hosts remain independent. SQLite conversation metadata includes its origin.
 
 Cursor Agent history is available with the base `connectors` feature, without
 SQLite dependencies; the `cursor` feature adds Composer and legacy database
-histories. Agent history includes legacy flat JSONL files, current nested
+histories. Agent history includes legacy flat text and JSONL files, current nested
 transcripts, and delegated histories under `<parent>/subagents/<child>.jsonl`.
+Flat `agent-transcripts/<id>.txt` sessions retain prompts, replies, visible
+reasoning, tool calls with their recorded arguments, and tool output. When
+both formats are selected for the same session in one project, JSONL takes
+precedence. Selecting the text file itself reads its original history.
 Child conversations use `<parent>/subagents/<child>` identities and retain the
 native child and parent IDs, so a divergent top-level copy or a same-named child
 under another parent stays independent. Exact files, selected subtrees, and
