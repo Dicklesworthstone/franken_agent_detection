@@ -60,6 +60,26 @@ use archives::TranscriptName;
 
 pub struct OpenClawConnector;
 
+/// Traversal belongs to the selected input. A derived agent root carries its
+/// filesystem provenance independently of the SSH container it came from.
+struct SessionRoot {
+    root: ScanRoot,
+    copied: bool,
+}
+
+impl SessionRoot {
+    fn native(root: ScanRoot) -> Self {
+        Self {
+            root,
+            copied: false,
+        }
+    }
+
+    fn copied(root: ScanRoot) -> Self {
+        Self { root, copied: true }
+    }
+}
+
 #[cfg(feature = "openclaw-sqlite")]
 struct OpenClawDatabaseSource {
     source: SqliteSource,
@@ -334,17 +354,17 @@ impl OpenClawConnector {
         }
     }
 
-    fn session_files(root: &ScanRoot) -> Vec<PathBuf> {
+    fn session_files(root: &Path, copied: bool) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        if !root.path.exists() {
+        if !root.exists() {
             return out;
         }
 
         // OpenClaw writes transcripts and their archive generations directly
         // in sessions/. A copied store may share its transport with other
         // agent directories, whose transcripts have a different owner.
-        let mut walker = WalkDir::new(&root.path);
-        if root.origin.is_remote() && root.mirrored_source_path.is_some() {
+        let mut walker = WalkDir::new(root);
+        if copied {
             walker = walker.max_depth(1);
         }
         for entry in walker.into_iter().flatten() {
@@ -406,7 +426,7 @@ impl OpenClawConnector {
                     .filter(|path| {
                         fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
                     })
-                    .map(|path| Self::with_mirrored_identity(root, path)),
+                    .map(|path| root.with_path(path)),
             );
         }
         let sessions = root
@@ -419,12 +439,17 @@ impl OpenClawConnector {
         roots
     }
 
-    fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
-        let mut roots: Vec<ScanRoot> = Vec::new();
+    fn source_roots(ctx: &ScanContext) -> Vec<SessionRoot> {
+        let mut roots: Vec<SessionRoot> = Vec::new();
         if ctx.use_default_detection() {
             let explicit = Self::roots_from_scan_path(&ctx.data_dir);
             if !explicit.is_empty() {
-                roots.extend(explicit.into_iter().map(ScanRoot::local));
+                roots.extend(
+                    explicit
+                        .into_iter()
+                        .map(ScanRoot::local)
+                        .map(SessionRoot::native),
+                );
             } else {
                 #[cfg(feature = "openclaw-sqlite")]
                 if !Self::sqlite_roots_from_scan_path(&ctx.data_dir).is_empty()
@@ -439,7 +464,8 @@ impl OpenClawConnector {
                 roots.extend(
                     Self::find_agent_session_dirs()
                         .into_iter()
-                        .map(ScanRoot::local),
+                        .map(ScanRoot::local)
+                        .map(SessionRoot::native),
                 );
             }
         } else {
@@ -448,12 +474,16 @@ impl OpenClawConnector {
                     && root.mirrored_source_path.is_some()
                     && !fs::symlink_metadata(&root.path).is_ok_and(|metadata| metadata.is_file())
                 {
-                    roots.extend(Self::mirrored_session_roots(root));
+                    roots.extend(
+                        Self::mirrored_session_roots(root)
+                            .into_iter()
+                            .map(SessionRoot::copied),
+                    );
                 } else {
                     roots.extend(
                         Self::roots_from_scan_path(&root.path)
                             .into_iter()
-                            .map(|path| root.with_path(path)),
+                            .map(|path| SessionRoot::native(root.with_path(path))),
                     );
                 }
             }
@@ -462,13 +492,14 @@ impl OpenClawConnector {
         // A precise watcher selection owns its provenance and refreshes even
         // when the archived file retained an old mtime during a rename.
         roots.sort_by(|a, b| {
-            b.path
+            b.root
+                .path
                 .components()
                 .count()
-                .cmp(&a.path.components().count())
-                .then_with(|| a.path.cmp(&b.path))
+                .cmp(&a.root.path.components().count())
+                .then_with(|| a.root.path.cmp(&b.root.path))
         });
-        roots.dedup_by(|a, b| a.path == b.path);
+        roots.dedup_by(|a, b| a.root.path == b.root.path);
         roots
     }
 
@@ -482,12 +513,12 @@ impl OpenClawConnector {
             out.extend(candidate.source.files().cloned());
         }
 
-        for mut root in Self::source_roots(ctx) {
+        for SessionRoot { mut root, copied } in Self::source_roots(ctx) {
             if path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
             let exact_file = root.path.is_file();
-            let files = Self::session_files(&root);
+            let files = Self::session_files(&root.path, copied);
             if root.path.is_file() {
                 let parent = root.path.parent().unwrap_or(&root.path).to_path_buf();
                 root = root.with_path(parent);
@@ -585,7 +616,7 @@ impl OpenClawConnector {
         excluded_paths: &[PathBuf],
     ) -> Vec<OpenClawDatabaseSource> {
         let mut legacy_agents = std::collections::HashSet::new();
-        for root in Self::source_roots(ctx) {
+        for SessionRoot { root, copied } in Self::source_roots(ctx) {
             if path_is_excluded(&root.path, excluded_paths) {
                 continue;
             }
@@ -594,7 +625,7 @@ impl OpenClawConnector {
             } else {
                 &root.path
             };
-            if Self::session_files(&root).iter().any(|file| {
+            if Self::session_files(&root.path, copied).iter().any(|file| {
                 !path_is_excluded(file, excluded_paths)
                     && TranscriptName::for_path(file).is_some_and(|name| {
                         name.archive.is_none()
@@ -1449,13 +1480,13 @@ impl Connector for OpenClawConnector {
         let mut seen_files = std::collections::HashSet::new();
         let mut source_failures = SourceFailures::default();
 
-        for mut root in roots {
+        for SessionRoot { mut root, copied } in roots {
             if path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
             let mirrored_agent = Self::mirrored_agent_name(&root);
             let exact_file = root.path.is_file();
-            let files = Self::session_files(&root);
+            let files = Self::session_files(&root.path, copied);
             if root.path.is_file() {
                 let parent = root.path.parent().unwrap_or(&root.path).to_path_buf();
                 root = root.with_path(parent);
@@ -1689,12 +1720,14 @@ mod tests {
             );
             let derived = OpenClawConnector::source_roots(&ctx);
             assert_eq!(derived.len(), 1, "{source} -> {relative_agents}");
-            assert_eq!(derived[0].path, sessions);
-            assert_eq!(derived[0].origin, root.origin);
-            assert_eq!(derived[0].platform, root.platform);
-            assert!(derived[0].mirrored_source_path.is_none());
+            assert!(derived[0].copied);
+            let selected_root = &derived[0].root;
+            assert_eq!(selected_root.path, sessions);
+            assert_eq!(selected_root.origin, root.origin);
+            assert_eq!(selected_root.platform, root.platform);
+            assert!(selected_root.mirrored_source_path.is_none());
             assert_eq!(
-                derived[0].rewrite_workspace("/work/project", Some("openclaw/alice")),
+                selected_root.rewrite_workspace("/work/project", Some("openclaw/alice")),
                 "/local/work/project"
             );
             let connector = OpenClawConnector::new();
@@ -2108,7 +2141,7 @@ mod tests {
             &[r#"{"type":"message","message":{"role":"user","content":"a"}}"#],
         );
 
-        let files = OpenClawConnector::session_files(&ScanRoot::local(sessions));
+        let files = OpenClawConnector::session_files(&sessions, false);
         let file_names: Vec<String> = files
             .iter()
             .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
