@@ -1,5 +1,6 @@
 mod assistant_replies;
 mod completed_items;
+mod exec_capture;
 mod historical;
 mod reader;
 mod realtime;
@@ -176,11 +177,17 @@ enum RolloutFormat {
     /// `local_thread_store_compression` feature compresses a finished session
     /// this way. Read only with the `codex-zstd` feature.
     CompressedJsonl,
+    /// Explicitly selected stdout from `codex exec --json`.
+    ExecCapture,
     /// Legacy `rollout-*.json`: one JSON document.
     Json,
 }
 
 impl RolloutFormat {
+    fn selected(path: &Path) -> Option<Self> {
+        Self::of(path).or_else(|| exec_capture::has_header(path).then_some(Self::ExecCapture))
+    }
+
     fn of(path: &Path) -> Option<Self> {
         if reader::is_compressed_rollout(path) {
             return cfg!(feature = "codex-zstd").then_some(Self::CompressedJsonl);
@@ -363,7 +370,7 @@ impl CodexConnector {
     }
 
     fn is_rollout_file(path: &Path) -> bool {
-        RolloutFormat::of(path).is_some()
+        RolloutFormat::of(path).is_some() || exec_capture::is_candidate(path)
     }
 
     fn rollout_files(root: &Path) -> Vec<PathBuf> {
@@ -496,6 +503,9 @@ impl CodexConnector {
                     Self::file_metadata_if_modified(&file, ctx.since_ts),
                     FileScanMetadata::Skip
                 ) {
+                    continue;
+                }
+                if RolloutFormat::selected(&file).is_none() {
                     continue;
                 }
                 out.push(
@@ -699,6 +709,9 @@ fn scan_codex_with_hooks(
                 FileScanMetadata::Process(metadata) => metadata,
                 FileScanMetadata::Skip => continue,
             };
+            let Some(mut format) = RolloutFormat::selected(&file) else {
+                continue;
+            };
             // Pre-parse identity, mirrored from discover_sources() (FAD#22).
             let discovered = DiscoveredSourceFile::new(
                 "codex",
@@ -711,9 +724,6 @@ fn scan_codex_with_hooks(
             if !hooks.should_scan(&discovered) {
                 continue;
             }
-            let Some(format) = RolloutFormat::of(&file) else {
-                continue;
-            };
             let file_size_bytes = file_metadata.as_ref().map(std::fs::Metadata::len);
             // Size a compressed session by its text, as its plain form is sized.
             #[cfg(feature = "codex-zstd")]
@@ -744,6 +754,7 @@ fn scan_codex_with_hooks(
             let mut ended_at = None;
             let mut session_cwd: Option<PathBuf> = None;
             let mut native_thread = None;
+            let mut exec_thread_metadata = None;
             let mut rollback_metadata = None;
             // Pair individual records, not all occurrences of prompt text.
             // Capture stream/turn identity before large-message extra compaction.
@@ -758,7 +769,7 @@ fn scan_codex_with_hooks(
             let snapshot;
             if matches!(
                 format,
-                RolloutFormat::Jsonl | RolloutFormat::CompressedJsonl
+                RolloutFormat::Jsonl | RolloutFormat::CompressedJsonl | RolloutFormat::ExecCapture
             ) {
                 let mut reader = match reader::RolloutReader::open(
                     &file,
@@ -787,7 +798,29 @@ fn scan_codex_with_hooks(
                             continue 'sources;
                         }
                     };
-                    if std::mem::take(&mut first_record) && historical::is_header(&val) {
+                    let first = std::mem::take(&mut first_record);
+                    if first && let Some(thread_id) = exec_capture::thread_id(&val) {
+                        match exec_capture::read(&mut reader, thread_id) {
+                            Ok((history, thread)) => {
+                                messages = history;
+                                exec_thread_metadata = Some(thread);
+                                format = RolloutFormat::ExecCapture;
+                                break;
+                            }
+                            Err(error) => {
+                                read_failures.record(&file, error);
+                                continue 'sources;
+                            }
+                        }
+                    }
+                    if first && format == RolloutFormat::ExecCapture {
+                        read_failures.record(
+                            &file,
+                            anyhow::anyhow!("Codex exec header changed before scan"),
+                        );
+                        continue 'sources;
+                    }
+                    if first && historical::is_header(&val) {
                         historical_records = true;
                         native_thread = thread::Owner::from_header(&val);
                         if skip_subagents && native_thread.as_ref().is_some_and(|t| t.is_subagent) {
@@ -1310,7 +1343,13 @@ fn scan_codex_with_hooks(
                 })
             };
             let title = visible()
-                .find(|m| m.role == "user" && !is_injected_context_message(&m.content))
+                .find(|m| {
+                    if format == RolloutFormat::ExecCapture {
+                        m.role == "assistant" && m.author.is_none() && m.invocations.is_empty()
+                    } else {
+                        m.role == "user" && !is_injected_context_message(&m.content)
+                    }
+                })
                 .map(|m| {
                     m.content
                         .lines()
@@ -1335,11 +1374,17 @@ fn scan_codex_with_hooks(
                 source_path: source_path.clone(),
                 started_at,
                 ended_at,
-                metadata: serde_json::json!({"source": if format == RolloutFormat::Json { "rollout_json" } else { "rollout" }}),
+                metadata: serde_json::json!({"source": match format {
+                    RolloutFormat::Json => "rollout_json",
+                    RolloutFormat::ExecCapture => "exec_jsonl",
+                    _ => "rollout",
+                }}),
                 messages,
             };
             if let Some(thread) = native_thread {
                 thread.annotate(&mut conv.metadata);
+            } else if let Some(thread) = exec_thread_metadata {
+                conv.metadata["codex"] = thread;
             }
             if let Some(rollback) = rollback_metadata {
                 conv.metadata["codex"]["rollback"] = rollback;
