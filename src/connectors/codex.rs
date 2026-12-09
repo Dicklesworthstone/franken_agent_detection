@@ -6,6 +6,7 @@ mod realtime;
 mod response_items;
 mod rollback;
 mod sources;
+mod thread;
 mod user_prompts;
 
 pub use reader::{
@@ -117,35 +118,6 @@ impl UsageWindow {
         self.start = messages.len();
         self.previous
     }
-}
-
-/// Thread IDs are provider identities. Keep them separate from the connector's
-/// path-based external ID, so fork and spawn edges can join across rollouts.
-fn thread_metadata(payload: &Value) -> Option<Value> {
-    let label = |pointer| {
-        payload
-            .pointer(pointer)?
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-    };
-    let thread_id = label("/id")?;
-    let mut metadata = serde_json::json!({"thread_id": thread_id});
-    for (pointer, field) in [
-        ("/session_id", "session_id"),
-        ("/forked_from_id", "forked_from_id"),
-        ("/thread_source", "thread_source"),
-    ] {
-        if let Some(value) = label(pointer) {
-            metadata[field] = Value::from(value);
-        }
-    }
-    // Older spawned agents only record their parent inside SessionSource.
-    if let Some(parent) = label("/parent_thread_id")
-        .or_else(|| label("/source/subagent/thread_spawn/parent_thread_id"))
-    {
-        metadata["parent_thread_id"] = Value::from(parent);
-    }
-    Some(metadata)
 }
 
 /// Native rollouts carry routing in separate records. Keep only the two labels
@@ -702,6 +674,7 @@ fn scan_codex_with_hooks(
 ) -> Result<()> {
     let excluded_paths = CodexScanExclusions::from_env()?;
     let roots = CodexConnector::source_roots(ctx);
+    let skip_subagents = thread::skip_subagents();
 
     if roots.is_empty() {
         return Ok(());
@@ -816,7 +789,10 @@ fn scan_codex_with_hooks(
                     };
                     if std::mem::take(&mut first_record) && historical::is_header(&val) {
                         historical_records = true;
-                        native_thread = thread_metadata(&val);
+                        native_thread = thread::Owner::from_header(&val);
+                        if skip_subagents && native_thread.as_ref().is_some_and(|t| t.is_subagent) {
+                            continue 'sources;
+                        }
                         session_cwd = val.get("cwd").and_then(Value::as_str).map(PathBuf::from);
                         update_time_bounds(
                             &mut started_at,
@@ -874,8 +850,15 @@ fn scan_codex_with_hooks(
                         }
                         "session_meta" => {
                             if let Some(payload) = val.get("payload") {
+                                // Codex writes the owner's header first. Later headers may
+                                // be copies from the parent of a fork.
                                 if native_thread.is_none() {
-                                    native_thread = thread_metadata(payload);
+                                    native_thread = thread::Owner::from_header(payload);
+                                    if skip_subagents
+                                        && native_thread.as_ref().is_some_and(|t| t.is_subagent)
+                                    {
+                                        continue 'sources;
+                                    }
                                 }
                                 model_context.provider =
                                     ModelContext::label(payload, "model_provider");
@@ -1279,7 +1262,10 @@ fn scan_codex_with_hooks(
                 };
 
                 let meta = &val["session"];
-                native_thread = thread_metadata(meta);
+                native_thread = thread::Owner::from_header(meta);
+                if skip_subagents && native_thread.as_ref().is_some_and(|t| t.is_subagent) {
+                    continue;
+                }
                 session_cwd = meta.get("cwd").and_then(Value::as_str).map(PathBuf::from);
                 update_time_bounds(
                     &mut started_at,
@@ -1344,7 +1330,7 @@ fn scan_codex_with_hooks(
                 messages,
             };
             if let Some(thread) = native_thread {
-                conv.metadata["codex"] = thread;
+                thread.annotate(&mut conv.metadata);
             }
             if let Some(rollback) = rollback_metadata {
                 conv.metadata["codex"]["rollback"] = rollback;
