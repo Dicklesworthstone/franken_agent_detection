@@ -14,6 +14,7 @@ use super::{
 };
 use crate::types::{DetectionResult, NormalizedConversation, NormalizedMessage};
 
+mod api_history;
 mod native_messages;
 
 pub struct ClineConnector;
@@ -140,7 +141,7 @@ impl ClineConnector {
             && !path
                 .parent()
                 .is_some_and(|parent| parent.file_name().is_some_and(|name| name == "tasks"))
-            && Self::task_source(path).is_none()
+            && Self::task_source(path, None).is_none()
             && Self::sdk_task_source(path).is_none()
         {
             path.parent().unwrap_or(path).to_path_buf()
@@ -262,7 +263,9 @@ impl ClineConnector {
 
     fn is_message_path(path: &Path) -> bool {
         path.file_name().is_some_and(|name| {
-            name == "ui_messages.json" || name == "api_conversation_history.json"
+            name == "ui_messages.json"
+                || name == "api_conversation_history.json"
+                || name == "claude_messages.json"
         })
     }
 
@@ -353,16 +356,51 @@ impl ClineConnector {
         files
     }
 
-    fn task_source(task_dir: &Path) -> Option<PathBuf> {
+    fn legacy_extension(root: &ScanRoot, path: &Path) -> Option<&'static str> {
+        CLINE_EXTENSIONS
+            .into_iter()
+            .find(|extension| {
+                root.mirrored_source_suffix(&["globalStorage", extension])
+                    .is_some()
+            })
+            .or_else(|| {
+                path.ancestors().find_map(|ancestor| {
+                    if ancestor
+                        .parent()
+                        .is_some_and(|parent| parent.ends_with("tasks"))
+                    {
+                        return None;
+                    }
+                    CLINE_EXTENSIONS.into_iter().find(|extension| {
+                        ancestor.file_name().is_some_and(|name| name == *extension)
+                    })
+                })
+            })
+    }
+
+    fn task_source(task_dir: &Path, extension: Option<&str>) -> Option<PathBuf> {
         if task_dir
             .file_name()
             .is_some_and(|name| name == "taskHistory.json")
         {
             return None;
         }
-        // UI history is the user-facing transcript. Keep API history as the
-        // fallback only when that file is absent, as in the original adapter.
-        ["ui_messages.json", "api_conversation_history.json"]
+        // Cline's old display history and Roo's old API history share a
+        // filename. Preserve the provider's own precedence in named stores.
+        let names = if extension == Some("saoudrizwan.claude-dev") {
+            [
+                "ui_messages.json",
+                "claude_messages.json",
+                "api_conversation_history.json",
+            ]
+        } else {
+            [
+                "ui_messages.json",
+                "api_conversation_history.json",
+                "claude_messages.json",
+            ]
+        };
+        names
             .into_iter()
             .map(|name| task_dir.join(name))
             .find(|path| path.is_file())
@@ -377,7 +415,7 @@ impl ClineConnector {
             || path
                 .parent()
                 .is_some_and(|p| p.file_name().is_some_and(|n| n == "tasks"))
-            || Self::task_source(path).is_some()
+            || Self::task_source(path, None).is_some()
             || Self::contains_task_sources(&path.join("tasks"))
         {
             return true;
@@ -391,7 +429,7 @@ impl ClineConnector {
             entries.any(|entry| {
                 entry.is_ok_and(|entry| {
                     let path = entry.path();
-                    path.is_dir() && Self::task_source(&path).is_some()
+                    path.is_dir() && Self::task_source(&path, None).is_some()
                 })
             })
         })
@@ -516,7 +554,11 @@ impl ClineConnector {
                                 // This path is already a selected provider scope.
                                 // Native settings-path normalization would widen
                                 // a task literally named settings to its parent.
-                                paths.push(mirrored);
+                                let mut selected = root.with_path(mirrored);
+                                selected
+                                    .mirrored_source_path
+                                    .clone_from(&root.mirrored_source_path);
+                                explicit.push(selected);
                             }
                         }
                     }
@@ -561,7 +603,10 @@ impl ClineConnector {
         roots
     }
 
-    fn source_files(root: &Path) -> Vec<PathBuf> {
+    fn source_files(scope: &ScanRoot) -> Vec<PathBuf> {
+        let root = scope.path.as_path();
+        let task_source =
+            |task: &Path| Self::task_source(task, Self::legacy_extension(scope, task));
         if Self::is_metadata_event(root) {
             // SDK session IDs may themselves be "task_metadata". Preserve
             // that manifest pairing without changing native transcript precedence.
@@ -570,11 +615,7 @@ impl ClineConnector {
             }
             // Creation, update and deletion events select only the owning
             // task's preferred transcript, never adjacent task directories.
-            return root
-                .parent()
-                .and_then(Self::task_source)
-                .into_iter()
-                .collect();
+            return root.parent().and_then(task_source).into_iter().collect();
         }
         // A copied task directory can itself have a transcript-like name.
         // Only a non-directory spelling selects an exact transcript file;
@@ -590,7 +631,7 @@ impl ClineConnector {
         if Self::sdk_task_source(root).is_some() {
             return files;
         }
-        if let Some(source) = Self::task_source(root) {
+        if let Some(source) = task_source(root) {
             return vec![source];
         }
         if Self::is_sdk_scope(root) {
@@ -622,7 +663,7 @@ impl ClineConnector {
             for entry in entries.flatten() {
                 let task_dir = entry.path();
                 if task_dir.is_dir()
-                    && let Some(source) = Self::task_source(&task_dir)
+                    && let Some(source) = task_source(&task_dir)
                 {
                     files.push(source);
                 }
@@ -641,7 +682,7 @@ impl ClineConnector {
             if path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
-            for file in Self::source_files(&root.path) {
+            for file in Self::source_files(&root) {
                 if path_is_excluded(&file, &excluded_paths) {
                     continue;
                 }
@@ -747,21 +788,30 @@ impl ClineConnector {
                 .enumerate()
                 .filter_map(|(candidate_index, candidate)| {
                     let candidate = candidate.as_ref()?;
-                    (!candidate.sdk
-                        && candidate.primary.origin == sdk.primary.origin
-                        && !candidate.primary.source_path.ancestors().any(|path| {
-                            path.file_name()
+                    if candidate.sdk || candidate.primary.origin != sdk.primary.origin {
+                        return None;
+                    }
+                    let path = &candidate.primary.source_path;
+                    let extension = Self::legacy_extension(&candidate.root, path);
+                    // Roo has no Cline SDK migration. Its historical API file
+                    // shares a filename with Cline's historical UI, so require
+                    // identified Cline ownership before pairing that filename.
+                    if extension == Some("rooveterinaryinc.roo-cline")
+                        || (path.ends_with("claude_messages.json")
+                            && extension != Some("saoudrizwan.claude-dev"))
+                        || path.ancestors().any(|part| {
+                            part.file_name()
                                 .and_then(|name| name.to_str())
                                 .is_some_and(|name| name.contains("roo-cline"))
                         })
-                        && candidate
-                            .primary
-                            .source_path
-                            .parent()
-                            .and_then(|path| path.file_name())
-                            .and_then(|name| name.to_str())
-                            == id)
-                        .then_some(candidate_index)
+                    {
+                        return None;
+                    }
+                    let task_id = candidate
+                        .root
+                        .mirrored_file_parent_name()
+                        .or_else(|| path.parent()?.file_name()?.to_str());
+                    (task_id == id).then_some(candidate_index)
                 })
                 .collect();
             if let [legacy_index] = matching.as_slice() {
@@ -929,7 +979,7 @@ fn parse_source_group(source: &ClineSource) -> Result<Option<NormalizedConversat
         .primary
         .source_path
         .file_name()
-        .is_none_or(|name| name != "ui_messages.json")
+        .is_none_or(|name| name == "api_conversation_history.json")
     {
         // The SDK's migrated prefix already contains the API-history context
         // and cumulative legacy usage. Only the UI history supplies the full
@@ -939,6 +989,11 @@ fn parse_source_group(source: &ClineSource) -> Result<Option<NormalizedConversat
     let Some(legacy) = parse_legacy_source(legacy_source)? else {
         return Ok(Some(sdk));
     };
+    if legacy.metadata["history_format"] == "api" {
+        // A renamed archive can contain Roo's API fallback under the
+        // historical filename. Only display history replaces an SDK prefix.
+        return Ok(Some(sdk));
+    }
     let Some(boundary) = sdk.messages.iter().position(|message| {
         message
             .extra
@@ -1261,86 +1316,87 @@ fn parse_legacy_session(
         return Ok(None);
     };
 
+    let Some(arr) = val.as_array() else {
+        return Ok(None);
+    };
+    let display_history = api_history::is_display_history(file, arr);
+    let context = (!display_history && api_history::has_context_records(arr))
+        .then(|| api_history::EffectiveContext::new(arr));
     let mut messages = Vec::new();
-    if let Some(arr) = val.as_array() {
-        let mut legacy_usage = if file
-            .file_name()
-            .is_some_and(|name| name == "ui_messages.json")
-        {
-            super::token_extraction::cline_legacy_usage_attachments(arr)
-        } else {
-            std::collections::BTreeMap::new()
-        };
-        for (index, item) in arr.iter().enumerate() {
-            // Use parse_timestamp to handle both i64 milliseconds and ISO-8601 strings
-            let created = item
-                .get("timestamp")
-                .or_else(|| item.get("created_at"))
-                .or_else(|| item.get("ts"))
-                .and_then(parse_timestamp);
+    let mut legacy_usage = if display_history {
+        super::token_extraction::cline_legacy_usage_attachments(arr)
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    for (index, item) in arr.iter().enumerate() {
+        // Use parse_timestamp to handle both i64 milliseconds and ISO-8601 strings
+        let created = item
+            .get("timestamp")
+            .or_else(|| item.get("created_at"))
+            .or_else(|| item.get("ts"))
+            .and_then(parse_timestamp);
 
-            // NOTE: Do NOT filter individual messages by timestamp here!
-            // The file-level check in file_modified_since() is sufficient.
-            // Filtering messages would cause older messages to be lost when
-            // the file is re-indexed after new messages are added.
+        // NOTE: Do NOT filter individual messages by timestamp here!
+        // The file-level check in file_modified_since() is sufficient.
+        // Filtering messages would cause older messages to be lost when
+        // the file is re-indexed after new messages are added.
 
-            let native_messages::Projection {
-                role,
-                content,
-                invocations,
-            } = native_messages::project(item, normalized_role(item));
+        let native_messages::Projection {
+            role,
+            content,
+            invocations,
+        } = native_messages::project(item, normalized_role(item));
 
-            let attached_usage = legacy_usage.remove(&index);
-            let has_attached_usage = attached_usage
-                .as_ref()
-                .and_then(Value::as_object)
-                .is_some_and(|usage| !usage.is_empty());
-            if content.trim().is_empty() && !has_attached_usage {
-                continue;
-            }
-            let mut extra = item.clone();
-            if let Some(usage) = attached_usage {
-                // The original start/finish rows and their content stay
-                // intact; only selected counters are copied to cass.
-                if !extra.get("cass").is_some_and(Value::is_object) {
-                    extra["cass"] = serde_json::json!({});
-                }
-                extra["cass"]["token_usage"] = usage;
-            }
-
-            if !invocations.is_empty() {
-                if !extra.get("cass").is_some_and(Value::is_object) {
-                    extra["cass"] = serde_json::json!({});
-                }
-                extra["cass"]["tool_call_count"] = Value::from(invocations.len());
-            }
-
-            messages.push(NormalizedMessage {
-                idx: i64::try_from(messages.len()).unwrap_or(i64::MAX), // preserve original order for stable sorting
-                role: role.to_string(),
-                author: None,
-                created_at: created,
-                content,
-                extra,
-                invocations,
-                snippets: Vec::new(),
-            });
+        let attached_usage = legacy_usage.remove(&index);
+        let has_attached_usage = attached_usage
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|usage| !usage.is_empty());
+        if content.trim().is_empty() && !has_attached_usage {
+            continue;
         }
+        let mut extra = item.clone();
+        if let Some(usage) = attached_usage {
+            // The original start/finish rows and their content stay
+            // intact; only selected counters are copied to cass.
+            if !extra.get("cass").is_some_and(Value::is_object) {
+                extra["cass"] = serde_json::json!({});
+            }
+            extra["cass"]["token_usage"] = usage;
+        }
+
+        if !invocations.is_empty() {
+            if !extra.get("cass").is_some_and(Value::is_object) {
+                extra["cass"] = serde_json::json!({});
+            }
+            extra["cass"]["tool_call_count"] = Value::from(invocations.len());
+        }
+
+        let role = context.as_ref().map_or(role, |context| {
+            context.annotate(index, item, &mut extra, role)
+        });
+        messages.push(NormalizedMessage {
+            idx: i64::try_from(messages.len()).unwrap_or(i64::MAX),
+            role: role.to_string(),
+            author: None,
+            created_at: created,
+            content,
+            extra,
+            invocations,
+            snippets: Vec::new(),
+        });
     }
 
     if messages.is_empty() {
         return Ok(None);
     }
 
-    // Sort by timestamp (missing timestamps go last), preserving original order
-    messages.sort_by(|a, b| {
-        let a_ts = a.created_at.unwrap_or(i64::MAX);
-        let b_ts = b.created_at.unwrap_or(i64::MAX);
-        a_ts.cmp(&b_ts).then_with(|| a.idx.cmp(&b.idx))
-    });
-
-    // Re-index
-    crate::types::reindex_messages(&mut messages);
+    // UI timestamps determine display order. Native API arrays instead
+    // record model history in replay order, including inserted summaries.
+    if display_history {
+        messages.sort_by_key(|message| (message.created_at.unwrap_or(i64::MAX), message.idx));
+        crate::types::reindex_messages(&mut messages);
+    }
 
     // Only admitted sidecars may contribute metadata. A file that appears
     // after discovery causes a retry instead of entering an unchecked read.
@@ -1367,7 +1423,9 @@ fn parse_legacy_session(
     // Fallback title from first message
     if title.is_none() {
         title = messages
-            .first()
+            .iter()
+            .find(|message| display_history || message.role == "user")
+            .or_else(|| messages.first())
             .and_then(|m| m.content.lines().next())
             .map(|s| s.chars().take(100).collect());
     }
@@ -1380,7 +1438,10 @@ fn parse_legacy_session(
         source_path: file.to_path_buf(),
         started_at: messages.iter().filter_map(|m| m.created_at).min(),
         ended_at: messages.iter().filter_map(|m| m.created_at).max(),
-        metadata: serde_json::json!({"source": "cline"}),
+        metadata: serde_json::json!({
+            "source": "cline",
+            "history_format": if display_history { "ui" } else { "api" }
+        }),
         messages,
     }))
 }
