@@ -54,6 +54,39 @@ pub fn sessions_dir(home: &Path) -> PathBuf {
     }
 }
 
+/// Both producers write the same session JSON. An outer native store owns
+/// nested project and worker directories, even when their names look like
+/// the other application's store. Unmarked custom stores keep their existing
+/// connector-specific admission rules.
+pub(crate) fn native_store_owner(path: &Path) -> Option<&'static str> {
+    path.ancestors()
+        .filter_map(|ancestor| {
+            if ancestor.ends_with(".pi/agent") {
+                Some("pi_agent")
+            } else if ancestor.ends_with(".omp/agent")
+                || ancestor.ends_with(".omp/profiles")
+                || ancestor.ends_with(".local/share/omp")
+                || ancestor.ends_with("omp/sessions")
+                || ancestor.ends_with("omp/profiles")
+            {
+                Some("omp")
+            } else {
+                None
+            }
+        })
+        .last()
+}
+
+/// Resolve a selected directory alias once. Explicit native path spellings
+/// take precedence over the backing directory of a relocated native store.
+pub(crate) fn selected_store_owner(path: &Path) -> Option<&'static str> {
+    native_store_owner(path).or_else(|| {
+        std::fs::canonicalize(path)
+            .ok()
+            .and_then(|resolved| native_store_owner(&resolved))
+    })
+}
+
 /// Check an explicitly configured store without making its basename part of
 /// provider admission. Existing aliases compare by canonical path; a missing
 /// watcher path retains its lexical scope and discovers no source.
@@ -1601,12 +1634,24 @@ fn home_sources(
 
     let home = &root.path;
     let mut out = Vec::new();
+    // The mirror resolver has already checked ownership in the source host's
+    // namespace. A local transport container name cannot overrule it.
+    let known_owner = selected_store_owner(home);
+    let owned = |path: &Path| {
+        root.origin.is_remote()
+            || known_owner
+                .or_else(|| native_store_owner(path))
+                .is_none_or(|owner| owner == agent_slug)
+    };
     // A synced copy of a live SQLite database and its WAL is not one
     // consistent snapshot (the Shelley / pi_durable rule): remote SQLite
     // sessions are left to be indexed on their own host.
     #[cfg(feature = "pi-sqlite")]
     if !root.origin.is_remote() {
         for db in sqlite_session_files(home) {
+            if !owned(&db) {
+                continue;
+            }
             // SQLite can consult the WAL/SHM implicitly, including sidecars
             // created after selection. Reject the whole excluded bundle.
             let Some(bundle) = super::sqlite_source::SqliteSource::new(
@@ -1641,7 +1686,8 @@ fn home_sources(
     }
     for file in session_files(home) {
         // Match before deduplication and per-source metadata or pre-mirroring.
-        if super::pi_durable::is_bonsai_source(&file)
+        if !owned(&file)
+            || super::pi_durable::is_bonsai_source(&file)
             || path_is_excluded(&file, excluded_paths)
             || !seen_session_paths.insert(dedupe_path_key(&file))
             || !file_modified_since(&file, ctx.since_ts)

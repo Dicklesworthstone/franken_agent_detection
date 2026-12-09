@@ -90,6 +90,9 @@ impl OmpConnector {
     /// `sessions` directory handed over by a caller, or any path carrying
     /// the canonical `.omp` marker.
     fn looks_like_root(path: &Path) -> bool {
+        if let Some(owner) = super::pi_wire::selected_store_owner(path) {
+            return owner == "omp";
+        }
         if path
             .file_name()
             .is_some_and(|n| n == "sessions" || n == "omp")

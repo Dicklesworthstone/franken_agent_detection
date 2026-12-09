@@ -179,6 +179,9 @@ impl PiAgentConnector {
     }
 
     fn looks_like_root(path: &Path) -> bool {
+        if let Some(owner) = super::pi_wire::selected_store_owner(path) {
+            return owner == "pi_agent";
+        }
         path.join("sessions").exists()
             || path
                 .file_name()
@@ -284,6 +287,9 @@ impl PiAgentConnector {
             return out;
         }
         for entry in WalkDir::new(&sessions).into_iter().flatten() {
+            if !remote && super::pi_wire::native_store_owner(entry.path()) == Some("omp") {
+                continue;
+            }
             let name = entry.file_name().to_str().unwrap_or("");
             if entry.file_type().is_dir() {
                 let is_v2_dir = Path::new(name)
