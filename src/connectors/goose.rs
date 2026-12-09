@@ -19,7 +19,7 @@
 
 mod export;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -38,9 +38,9 @@ use walkdir::WalkDir;
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
 use super::utils::{
     MAX_SCAN_FILE_BYTES, dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env,
-    path_is_excluded, unwrap_skill_invocations,
+    path_is_excluded, source_file_modified_since, unwrap_skill_invocations,
 };
-use super::{Connector, file_modified_since, franken_detection_for_connector};
+use super::{Connector, franken_detection_for_connector};
 use crate::types::{
     DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
 };
@@ -320,14 +320,27 @@ impl GooseConnector {
         // session IDs when a selected transcript or export shares that origin
         // and store directory.
         let exports = export::selected_files(ctx, &excluded_paths);
-        let transcript_scopes: HashSet<_> = transcripts
-            .iter()
-            .chain(exports.iter().map(|(_, source)| source))
-            .map(Self::source_scope)
-            .collect();
+        let transcript_scopes: HashSet<_> = transcripts.iter().map(Self::source_scope).collect();
+        let mut export_paths = HashMap::<_, Vec<_>>::new();
+        for (_, source) in &exports {
+            export_paths
+                .entry(Self::source_scope(source))
+                .or_default()
+                .push(&source.source_path);
+        }
         databases.retain(|source| {
-            source.modified_since(ctx)
-                || transcript_scopes.contains(&Self::source_scope(&source.database))
+            if source.modified_since(ctx) {
+                return true;
+            }
+            let scope = Self::source_scope(&source.database);
+            transcript_scopes.contains(&scope)
+                || export_paths.get(&scope).is_some_and(|paths| {
+                    // A foreign JSON file cannot require reopening an unchanged store.
+                    // Export read errors are returned when its own source is processed.
+                    paths
+                        .iter()
+                        .any(|path| export::recognizes(path).unwrap_or(false))
+                })
         });
         Ok(SelectedSources {
             databases,
@@ -491,7 +504,7 @@ impl GooseConnector {
                 {
                     continue;
                 }
-                if !file_modified_since(&jsonl_file, ctx.since_ts) {
+                if !source_file_modified_since(&jsonl_file, ctx.since_ts, &root.origin) {
                     continue;
                 }
                 sources.push(

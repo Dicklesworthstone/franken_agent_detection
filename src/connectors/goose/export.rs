@@ -10,12 +10,13 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
-use super::super::utils::{dedupe_path_key, path_is_excluded, read_capped_bytes};
+use super::super::utils::{
+    dedupe_path_key, path_is_excluded, read_capped_bytes, source_file_modified_since,
+};
 use super::{
     DiscoveredSourceFile, DiscoveredSourceRole, GooseConnector, GooseJsonlLine,
     NormalizedConversation, ScanContext, ScanRoot, SessionIdentity, apply_goose_lineage,
-    file_modified_since, goose_metadata_label, is_goose_subagent, normalize_goose_message,
-    skip_goose_subagents,
+    goose_metadata_label, is_goose_subagent, normalize_goose_message, skip_goose_subagents,
 };
 
 // Only an explicitly named file is eligible. Arbitrary JSON inside a project
@@ -39,7 +40,7 @@ pub(super) fn selected_files(
             path.extension().is_some_and(|ext| ext == "json")
                 && !path_is_excluded(path, excluded)
                 && path.is_file()
-                && file_modified_since(path, ctx.since_ts)
+                && source_file_modified_since(path, ctx.since_ts, &root.origin)
                 && seen.insert((root.origin.source_id.clone(), dedupe_path_key(path)))
         })
         .map(|root| {

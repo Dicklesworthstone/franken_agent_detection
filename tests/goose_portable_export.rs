@@ -58,6 +58,15 @@ fn write(path: &Path, value: &Value) {
     fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
 }
 
+fn set_mtime(path: &Path, millis: i64) {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_millis(u64::try_from(millis).unwrap()))
+        .unwrap();
+}
+
 fn explicit(path: &Path, since: Option<i64>) -> ScanContext {
     ScanContext::with_roots(
         PathBuf::new(),
@@ -150,14 +159,9 @@ fn historical_descriptions_survive_and_source_mtime_controls_incremental_replay(
     write(&path, &older);
 
     let modified = 1_800_000_000_000_i64;
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_modified(UNIX_EPOCH + Duration::from_millis(modified as u64))
-        .unwrap();
+    set_mtime(&path, modified);
     let connector = GooseConnector::new();
-    let stale = explicit(&path, Some(modified + 1));
+    let stale = explicit(&path, Some(modified + 2_000));
     assert!(connector.discover_source_files(&stale).unwrap().is_empty());
     assert!(connector.scan(&stale).unwrap().is_empty());
     let fresh = explicit(&path, Some(modified - 1));
@@ -267,18 +271,12 @@ fn a_selected_native_store_owns_its_export_after_the_export_is_copied() {
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].messages[0].content, "Native conversation");
 
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&db_path)
-        .unwrap()
-        .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
-        .unwrap();
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_modified(UNIX_EPOCH + Duration::from_secs(1_800_000_000))
-        .unwrap();
+    set_mtime(&db_path, 1_700_000_000_000);
+    let wal = temp.path().join("sessions.db-wal");
+    if wal.is_file() {
+        set_mtime(&wal, 1_700_000_000_000);
+    }
+    set_mtime(&path, 1_800_000_000_000);
     let fresh_copy = ScanContext::with_roots(PathBuf::new(), roots, Some(1_750_000_000_000));
     assert!(connector.scan(&fresh_copy).unwrap().is_empty());
 }
@@ -350,4 +348,64 @@ fn goose_portable_scope_child() {
             .is_empty()
     );
     assert!(connector.scan(&removed).unwrap().is_empty());
+}
+
+#[test]
+fn foreign_json_does_not_reopen_an_unchanged_native_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("sessions.db");
+    fs::write(&db, b"unrelated unreadable native store").unwrap();
+    set_mtime(&db, 1_700_000_000_000);
+    let settings = temp.path().join("settings.json");
+    write(
+        &settings,
+        &json!({"agent": "another tool", "conversation": []}),
+    );
+    set_mtime(&settings, 1_800_000_000_000);
+    let ctx = ScanContext::with_roots(
+        PathBuf::new(),
+        vec![ScanRoot::local(db), ScanRoot::local(settings)],
+        Some(1_750_000_000_000),
+    );
+    let connector = GooseConnector::new();
+    assert!(connector.discover_source_files(&ctx).unwrap().is_empty());
+    assert!(connector.scan(&ctx).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn named_local_archives_pick_up_histories_copied_with_preserved_mtimes() {
+    let temp = tempfile::tempdir().unwrap();
+    let portable = temp.path().join("backup.json");
+    let legacy = temp.path().join("legacy.jsonl");
+    write(&portable, &export());
+    fs::write(&legacy, r#"{"role":"user","content":"Archived question"}"#).unwrap();
+    let since = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let mut roots = vec![ScanRoot::local(portable), ScanRoot::local(legacy)];
+    for root in &mut roots {
+        set_mtime(&root.path, 1_600_000_000_000);
+        root.origin.source_id = "restored-backup".to_string();
+    }
+    let ctx = ScanContext::with_roots(PathBuf::new(), roots, Some(since));
+    let connector = GooseConnector::new();
+    let sources = connector.discover_source_files(&ctx).unwrap();
+    assert_eq!(sources.len(), 2);
+    assert!(
+        sources
+            .iter()
+            .all(|source| source.modified_at_ms == Some(1_600_000_000_000))
+    );
+    let sessions = connector.scan(&ctx).unwrap();
+    let mut ids: Vec<_> = sessions
+        .iter()
+        .map(|session| session.external_id.as_deref().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["20251114_12", "legacy"]);
 }
