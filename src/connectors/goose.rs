@@ -1,4 +1,4 @@
-//! Goose connector for SQLite and legacy JSONL session storage.
+//! Goose connector for SQLite, legacy JSONL and explicitly selected JSON exports.
 //!
 //! **v1.10+ (SQLite):** Data is stored in `~/.local/share/goose/sessions/sessions.db`
 //! with tables: `sessions` and `messages`.
@@ -16,6 +16,8 @@
     clippy::too_many_lines,
     clippy::unreadable_literal
 )]
+
+mod export;
 
 use std::collections::HashSet;
 use std::fs;
@@ -44,6 +46,14 @@ use crate::types::{
 };
 
 pub struct GooseConnector;
+
+type SessionIdentity = (String, PathBuf, String);
+
+struct SelectedSources {
+    databases: Vec<SqliteSource>,
+    transcripts: Vec<DiscoveredSourceFile>,
+    exports: Vec<(ScanRoot, DiscoveredSourceFile)>,
+}
 
 fn skip_goose_subagents() -> bool {
     super::utils::env_var_nonempty("CASS_SKIP_SUBAGENTS")
@@ -278,7 +288,11 @@ impl GooseConnector {
     fn is_history_file(path: &Path) -> bool {
         path.is_file()
             || path.extension().is_some_and(|ext| {
-                ext == "db" || ext == "db-wal" || ext == "db-shm" || ext == "jsonl"
+                ext == "db"
+                    || ext == "db-wal"
+                    || ext == "db-shm"
+                    || ext == "jsonl"
+                    || (ext == "json" && !path.is_dir())
             })
     }
 
@@ -292,39 +306,50 @@ impl GooseConnector {
 
     // Native migration owns only colocated histories from the same origin.
     // Different profiles or mirrors can reuse a native session ID.
-    fn session_identity(
-        source: &DiscoveredSourceFile,
-        session_id: String,
-    ) -> (String, PathBuf, String) {
+    fn session_identity(source: &DiscoveredSourceFile, session_id: String) -> SessionIdentity {
         let (origin, directory) = Self::source_scope(source);
         (origin, directory, session_id)
     }
 
-    fn selected_sources(
-        ctx: &ScanContext,
-    ) -> Result<(Vec<SqliteSource>, Vec<DiscoveredSourceFile>)> {
+    fn selected_sources(ctx: &ScanContext) -> Result<SelectedSources> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut databases = Self::discover_sqlite_sources(ctx, &excluded_paths);
         let mut transcripts = Vec::new();
         Self::discover_jsonl_sources(ctx, &excluded_paths, &mut transcripts);
         // An unchanged native store still owns its migrated sessions. Read its
-        // session IDs only when a selected legacy transcript shares that origin
-        // and physical store; unrelated profiles must not reopen one another.
-        let transcript_scopes: HashSet<_> = transcripts.iter().map(Self::source_scope).collect();
+        // session IDs when a selected transcript or export shares that origin
+        // and store directory.
+        let exports = export::selected_files(ctx, &excluded_paths);
+        let transcript_scopes: HashSet<_> = transcripts
+            .iter()
+            .chain(exports.iter().map(|(_, source)| source))
+            .map(Self::source_scope)
+            .collect();
         databases.retain(|source| {
             source.modified_since(ctx)
                 || transcript_scopes.contains(&Self::source_scope(&source.database))
         });
-        Ok((databases, transcripts))
+        Ok(SelectedSources {
+            databases,
+            transcripts,
+            exports,
+        })
     }
 
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
-        let (databases, transcripts) = Self::selected_sources(ctx)?;
-        Ok(databases
+        let selected = Self::selected_sources(ctx)?;
+        let mut sources: Vec<_> = selected
+            .databases
             .iter()
             .flat_map(|source| source.files().cloned())
-            .chain(transcripts)
-            .collect())
+            .chain(selected.transcripts)
+            .collect();
+        for (_, source) in selected.exports {
+            if export::recognizes(&source.source_path)? {
+                sources.push(source);
+            }
+        }
+        Ok(sources)
     }
 
     fn discover_sqlite_sources(ctx: &ScanContext, excluded_paths: &[PathBuf]) -> Vec<SqliteSource> {
@@ -939,7 +964,11 @@ impl Connector for GooseConnector {
         // A later WAL and SQLite/JSONL migration ownership cannot be certified
         // by a per-file receipt. The trait's boundary fallback calls this
         // streaming path without applying incomplete skip/completion hooks.
-        let (databases, transcripts) = Self::selected_sources(ctx)?;
+        let SelectedSources {
+            databases,
+            transcripts,
+            exports,
+        } = Self::selected_sources(ctx)?;
         let mut owned_sessions = HashSet::new();
         let mut first_read_error: Option<anyhow::Error> = None;
         let mut read_failure_count = 0usize;
@@ -982,6 +1011,27 @@ impl Connector for GooseConnector {
                         "failed to read Goose SQLite store: {}",
                         source.database.source_path.display()
                     )));
+                }
+            }
+        }
+
+        for (root, source) in exports {
+            ctx.tick();
+            match export::read_selected(&source, &mut owned_sessions) {
+                Ok(Some(mut conversation)) => {
+                    conversation.metadata["origin"] = serde_json::json!(root.origin);
+                    root.apply_workspace_rewrite(&mut conversation);
+                    on_conversation(conversation)?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    read_failure_count += 1;
+                    first_read_error.get_or_insert_with(|| {
+                        error.context(format!(
+                            "failed to read Goose JSON export: {}",
+                            source.source_path.display()
+                        ))
+                    });
                 }
             }
         }
@@ -1370,6 +1420,121 @@ fn goose_result_text(block: &serde_json::Value) -> Option<&str> {
     }
 }
 
+fn normalize_goose_message(
+    entry: GooseJsonlLine,
+    session_id: &str,
+    index: usize,
+    session_model: Option<&str>,
+    session_provider: Option<&str>,
+) -> Option<NormalizedMessage> {
+    let msg_id = entry.id.unwrap_or_else(|| format!("{session_id}-{index}"));
+
+    let raw_role = entry.role.unwrap_or_else(|| "assistant".to_string());
+
+    // Parse content — may be a string or an array of content blocks
+    let content = entry
+        .content
+        .as_ref()
+        .map(parse_goose_content)
+        .unwrap_or_default();
+    let role = content.normalized_role(&raw_role).to_string();
+
+    // Goose's native Message uses created. Keep existing projected
+    // created_at timestamps, including ISO-8601 and millisecond values.
+    let created_at = match entry.created_at.as_ref().or(entry.created.as_ref()) {
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                normalize_goose_timestamp(Some(i))
+            } else if let Some(f) = n.as_f64() {
+                if f.is_nan() || f.is_infinite() {
+                    None
+                } else if (1_000_000_000.0..10_000_000_000.0).contains(&f) {
+                    Some((f * 1000.0) as i64)
+                } else {
+                    normalize_goose_timestamp(Some(f as i64))
+                }
+            } else {
+                None
+            }
+        }
+        Some(serde_json::Value::String(s)) => {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+                Some(dt.timestamp_millis())
+            } else if let Ok(ts) = s.parse::<i64>() {
+                normalize_goose_timestamp(Some(ts))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    let metadata = entry.metadata.filter(serde_json::Value::is_object);
+    let author = if role == "assistant" {
+        goose_metadata_label(
+            metadata.as_ref(),
+            &[
+                "/inference/resolvedModel",
+                "/inference/requestedModel",
+                "/model",
+                "/model_name",
+            ],
+            entry.model.as_deref().or(session_model),
+        )
+    } else if role == "tool" {
+        None
+    } else {
+        Some("user".to_string())
+    };
+    let provider = (role == "assistant")
+        .then(|| {
+            goose_metadata_label(
+                metadata.as_ref(),
+                &["/inference/provider", "/provider", "/provider_name"],
+                session_provider,
+            )
+        })
+        .flatten();
+
+    let mut extra = serde_json::json!({
+        "message_id": msg_id,
+        "session_id": session_id,
+    });
+    let model = if role == "assistant" {
+        author.as_ref()
+    } else {
+        entry.model.as_ref()
+    };
+    if let Some(model) = model {
+        extra["model"] = serde_json::json!(model);
+    }
+    if let Some(provider) = provider {
+        extra["provider"] = provider.into();
+    }
+    if let Some(metadata) = metadata {
+        extra["metadata"] = metadata;
+    }
+    content.annotate_extra(&mut extra, &raw_role);
+
+    if content.text.trim().is_empty()
+        && content.invocations.is_empty()
+        && !extract_tokens_for_agent("goose", &extra, "", &role).has_token_data()
+    {
+        return None;
+    }
+
+    Some(NormalizedMessage {
+        idx: 0,
+        role,
+        author,
+        created_at,
+        content: content.text,
+        extra,
+        invocations: content.invocations,
+        snippets: Vec::new(),
+    })
+}
+
 /// Parse a legacy Goose JSONL session file.
 fn parse_goose_jsonl(path: &Path, session_id: &str) -> Result<NormalizedConversation> {
     if let Ok(meta) = fs::metadata(path)
@@ -1413,114 +1578,9 @@ fn parse_goose_jsonl_reader(
             }
         };
 
-        let msg_id = entry
-            .id
-            .unwrap_or_else(|| format!("{session_id}-{line_idx}"));
-
-        let raw_role = entry.role.unwrap_or_else(|| "assistant".to_string());
-
-        // Parse content — may be a string or an array of content blocks
-        let content = entry
-            .content
-            .as_ref()
-            .map(parse_goose_content)
-            .unwrap_or_default();
-        let role = content.normalized_role(&raw_role).to_string();
-
-        // Goose's native Message uses created. Keep existing projected
-        // created_at timestamps, including ISO-8601 and millisecond values.
-        let created_at = match entry.created_at.as_ref().or(entry.created.as_ref()) {
-            Some(serde_json::Value::Number(n)) => {
-                if let Some(i) = n.as_i64() {
-                    normalize_goose_timestamp(Some(i))
-                } else if let Some(f) = n.as_f64() {
-                    if f.is_nan() || f.is_infinite() {
-                        None
-                    } else if (1_000_000_000.0..10_000_000_000.0).contains(&f) {
-                        Some((f * 1000.0) as i64)
-                    } else {
-                        normalize_goose_timestamp(Some(f as i64))
-                    }
-                } else {
-                    None
-                }
-            }
-            Some(serde_json::Value::String(s)) => {
-                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-                    Some(dt.timestamp_millis())
-                } else if let Ok(ts) = s.parse::<i64>() {
-                    normalize_goose_timestamp(Some(ts))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-
-        let metadata = entry.metadata.filter(serde_json::Value::is_object);
-        let author = if role == "assistant" {
-            goose_metadata_label(
-                metadata.as_ref(),
-                &[
-                    "/inference/resolvedModel",
-                    "/inference/requestedModel",
-                    "/model",
-                    "/model_name",
-                ],
-                entry.model.as_deref(),
-            )
-        } else if role == "tool" {
-            None
-        } else {
-            Some("user".to_string())
-        };
-        let provider = (role == "assistant")
-            .then(|| {
-                goose_metadata_label(
-                    metadata.as_ref(),
-                    &["/inference/provider", "/provider", "/provider_name"],
-                    None,
-                )
-            })
-            .flatten();
-
-        let mut extra = serde_json::json!({
-            "message_id": msg_id,
-            "session_id": session_id,
-        });
-        let model = if role == "assistant" {
-            author.as_ref()
-        } else {
-            entry.model.as_ref()
-        };
-        if let Some(model) = model {
-            extra["model"] = serde_json::json!(model);
+        if let Some(message) = normalize_goose_message(entry, session_id, line_idx, None, None) {
+            messages.push(message);
         }
-        if let Some(provider) = provider {
-            extra["provider"] = provider.into();
-        }
-        if let Some(metadata) = metadata {
-            extra["metadata"] = metadata;
-        }
-        content.annotate_extra(&mut extra, &raw_role);
-
-        if content.text.trim().is_empty()
-            && content.invocations.is_empty()
-            && !extract_tokens_for_agent("goose", &extra, "", &role).has_token_data()
-        {
-            continue;
-        }
-
-        messages.push(NormalizedMessage {
-            idx: 0,
-            role,
-            author,
-            created_at,
-            content: content.text,
-            extra,
-            invocations: content.invocations,
-            snippets: Vec::new(),
-        });
     }
 
     // A physical log orders tied/missing timestamps. Provider message IDs

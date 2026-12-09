@@ -961,6 +961,14 @@ events. Database/sidecar exclusions apply to the whole source. Read failures
 are returned after healthy delivery, callback errors stop immediately, and
 the boundary API uses the streaming fallback instead of incomplete receipts.
 
+Passing a JSON file from `goose session export --format json` as a scan root
+imports that session under its original ID, even after the file is renamed.
+The importer preserves the exported message order, title and working directory.
+An explicitly selected native database owns matching exports in the same
+directory and origin. Goose identifies delegated sessions with `is_sidechain`,
+preserves recorded parent IDs, and honors `CASS_SKIP_SUBAGENTS` for both
+SQLite and exported sessions.
+
 Goose native messages retain readable thinking and tool-response text, including
 tagged errors and embedded text resources. Response-only rows use the tool role
 and retain call IDs without creating extra invocations. Native SQLite sequence
@@ -1148,7 +1156,7 @@ selected owner's metadata scope and exclusion policy.
 | `devin` | Devin CLI | `sessions.db` (detection-only without `devin`) |
 | `factory` | Factory Droid | session JSONL |
 | `gemini` | Gemini CLI | session JSON and event-sourced JSONL |
-| `goose` | Goose | `sessions.db` and legacy JSONL |
+| `goose` | Goose | `sessions.db`, legacy JSONL and explicitly selected JSON exports |
 | `grok` / `grok_bot` | Grok Build CLI / Grok Bot desktop | session logs / rolling replicas |
 | `hermes` | Hermes Agent | `state.db` |
 | `kimi`, `kiro`, `qwen`, `vibe`, `muse` | Kimi Code, Kiro CLI, Qwen Code, Mistral Vibe, Muse Code | their session logs |

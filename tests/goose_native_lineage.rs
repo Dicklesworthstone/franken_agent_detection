@@ -114,7 +114,11 @@ fn native_delegation_and_migrated_copies_follow_the_subagent_setting() {
                 .unwrap();
         }
     }
-    for (mode, setting) in [("all", None), ("all", Some("false")), ("skip", Some(" YeS "))] {
+    for (mode, setting) in [
+        ("all", None),
+        ("all", Some("false")),
+        ("skip", Some(" YeS ")),
+    ] {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args(["--exact", "check_goose_delegation"])
