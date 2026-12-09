@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde_json::{Map, Value};
-use walkdir::WalkDir;
 
 use super::jsonl::{JsonlLines, parse_jsonl_line};
 use super::scan::{
@@ -23,6 +22,7 @@ use super::{
 };
 use crate::types::{DetectionResult, NormalizedConversation, NormalizedMessage};
 
+mod local_sources;
 mod mirror;
 mod server_tools;
 use mirror::SessionRoot;
@@ -143,22 +143,6 @@ impl ClaudeCodeConnector {
         roots.sort();
         roots.dedup();
         roots
-    }
-
-    fn session_files(scan_target: &Path) -> Vec<PathBuf> {
-        let mut files = Vec::new();
-        for entry in WalkDir::new(scan_target).into_iter().flatten() {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let ext = entry.path().extension().and_then(|s| s.to_str());
-            if ext == Some("jsonl") || ext == Some("json") || ext == Some("claude") {
-                files.push(entry.path().to_path_buf());
-            }
-        }
-        // Keep connector traversal deterministic across filesystems/runs.
-        files.sort();
-        files
     }
 
     fn projects_root_for_explicit_file(path: &Path) -> Option<PathBuf> {
@@ -329,15 +313,7 @@ impl ClaudeCodeConnector {
         let mut seen_files = HashSet::new();
         for selection in Self::source_roots(ctx) {
             let root = &selection.root;
-            let scan_target = root.path.clone();
-            if !scan_target.exists() {
-                continue;
-            }
-            let session_paths = if scan_target.is_file() {
-                vec![scan_target]
-            } else {
-                Self::session_files(&scan_target)
-            };
+            let session_paths = local_sources::session_paths(root);
             for path in session_paths {
                 if path_is_excluded(&path, excluded_paths) {
                     tracing::debug!(
@@ -836,19 +812,7 @@ fn scan_claude_with_readers<R: BufRead>(
 
     for selection in roots {
         let root = &selection.root;
-        let explicit_file_root = root.path.is_file();
-        let scan_target = root.path.clone();
-
-        if !scan_target.exists() {
-            continue;
-        }
-
-        let session_paths = if explicit_file_root {
-            vec![scan_target.clone()]
-        } else {
-            ClaudeCodeConnector::session_files(&scan_target)
-        };
-
+        let session_paths = local_sources::session_paths(root);
         'sources: for path in session_paths {
             if path_is_excluded(&path, excluded_paths) {
                 tracing::debug!(
@@ -969,6 +933,16 @@ fn scan_claude_with_readers<R: BufRead>(
                             continue 'sources;
                         }
                     };
+                    // A loose Pi transcript can be renamed and explicitly selected
+                    // outside its store. Its session header owns the following
+                    // generic `message` envelopes, even in a Claude-named file.
+                    if val.get("type").and_then(Value::as_str) == Some("session")
+                        && val.get("version").and_then(Value::as_u64).is_some()
+                        && val.get("id").and_then(Value::as_str).is_some()
+                        && val.get("cwd").and_then(Value::as_str).is_some()
+                    {
+                        continue 'sources;
+                    }
                     if workspace.is_none() {
                         workspace = val.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from);
                     }
@@ -1535,7 +1509,7 @@ mod tests {
         fs::write(dir.path().join("a.jsonl"), "{}").unwrap();
         fs::write(dir.path().join("ignore.txt"), "x").unwrap();
 
-        let files = ClaudeCodeConnector::session_files(dir.path());
+        let files = local_sources::session_paths(&ScanRoot::local(dir.path().to_owned()));
         assert_eq!(files.len(), 2);
 
         let names: Vec<_> = files
