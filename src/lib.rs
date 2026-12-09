@@ -477,6 +477,9 @@ pub(crate) fn cline_sdk_sessions_root() -> Option<PathBuf> {
     Some(normalized)
 }
 
+// VS Code's server.main.ts places User data under <server folder>/data.
+const CLINE_SERVER_FOLDERS: [&str; 2] = [".vscode-server", ".vscode-server-insiders"];
+
 fn cline_storage_probe_roots_from_home(home: &std::path::Path) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for ext in ["saoudrizwan.claude-dev", "rooveterinaryinc.roo-cline"] {
@@ -519,6 +522,9 @@ fn cline_storage_probe_roots_from_home(home: &std::path::Path) -> Vec<PathBuf> {
             home.join("AppData/Roaming/Cursor/User/globalStorage")
                 .join(ext),
         );
+        for server in CLINE_SERVER_FOLDERS {
+            roots.push(home.join(server).join("data/User/globalStorage").join(ext));
+        }
     }
     roots
 }
@@ -1958,6 +1964,16 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
                 "cline" => {
                     let mut paths = vec![tilde(&[".cline", "data", "sessions"])];
                     for ext in ["saoudrizwan.claude-dev", "rooveterinaryinc.roo-cline"] {
+                        for server in CLINE_SERVER_FOLDERS {
+                            paths.push(tilde(&[
+                                server,
+                                "data",
+                                "User",
+                                "globalStorage",
+                                ext,
+                                "tasks",
+                            ]));
+                        }
                         paths.push(tilde(&[".config", "Code", "User", "globalStorage", ext]));
                         paths.push(tilde(&[
                             ".config",

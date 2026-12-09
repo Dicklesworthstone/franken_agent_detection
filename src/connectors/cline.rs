@@ -102,28 +102,7 @@ impl ClineConnector {
             return roots;
         };
 
-        let code_roots = [
-            base.join(".config/Code/User/globalStorage"),
-            base.join(".config/Code - Insiders/User/globalStorage"),
-            base.join(".config/VSCodium/User/globalStorage"),
-            base.join("Library/Application Support/Code/User/globalStorage"),
-            base.join("Library/Application Support/Code - Insiders/User/globalStorage"),
-            base.join("Library/Application Support/VSCodium/User/globalStorage"),
-            base.join("AppData/Roaming/Code/User/globalStorage"),
-            base.join("AppData/Roaming/Code - Insiders/User/globalStorage"),
-            base.join("AppData/Roaming/VSCodium/User/globalStorage"),
-        ];
-        let cursor_roots = [
-            base.join(".config/Cursor/User/globalStorage"),
-            base.join("Library/Application Support/Cursor/User/globalStorage"),
-            base.join("AppData/Roaming/Cursor/User/globalStorage"),
-        ];
-        for root in code_roots.iter().chain(cursor_roots.iter()) {
-            for ext in &CLINE_EXTENSIONS {
-                roots.push(root.join(ext));
-            }
-        }
-
+        roots.extend(crate::cline_storage_probe_roots_from_home(&base));
         roots
     }
 
@@ -148,6 +127,20 @@ impl ClineConnector {
         } else {
             path.to_path_buf()
         }
+    }
+
+    fn server_global_storage(base: &Path) -> Option<PathBuf> {
+        for server in crate::CLINE_SERVER_FOLDERS {
+            if base.ends_with(server) {
+                return Some(base.join("data/User/globalStorage"));
+            }
+            if base.ends_with("data")
+                && base.parent().is_some_and(|parent| parent.ends_with(server))
+            {
+                return Some(base.join("User/globalStorage"));
+            }
+        }
+        None
     }
 
     fn append_explicit_roots(roots: &mut Vec<PathBuf>, base: &Path) {
@@ -221,13 +214,18 @@ impl ClineConnector {
             storage_roots.push(base.join("globalStorage"));
         }
 
-        if !(is_config
+        if let Some(store) = Self::server_global_storage(&base) {
+            storage_roots.push(store);
+        } else if !(is_config
             || is_app_support
             || is_appdata_roaming
             || is_code_variant
             || is_user
             || is_global_storage)
         {
+            for server in crate::CLINE_SERVER_FOLDERS {
+                storage_roots.push(base.join(server).join("data/User/globalStorage"));
+            }
             storage_roots.push(base.join(".config/Code/User/globalStorage"));
             storage_roots.push(base.join(".config/Code - Insiders/User/globalStorage"));
             storage_roots.push(base.join(".config/VSCodium/User/globalStorage"));
@@ -436,24 +434,26 @@ impl ClineConnector {
     }
 
     fn is_storage_container(path: &Path) -> bool {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                matches!(
-                    name,
-                    ".config"
-                        | "Application Support"
-                        | "Code"
-                        | "Code - Insiders"
-                        | "VSCodium"
-                        | "Cursor"
-                        | "User"
-                        | "globalStorage"
-                ) || (name == "Roaming"
-                    && path
-                        .parent()
-                        .is_some_and(|parent| parent.file_name().is_some_and(|n| n == "AppData")))
-            })
+        Self::server_global_storage(path).is_some()
+            || path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    matches!(
+                        name,
+                        ".config"
+                            | "Application Support"
+                            | "Code"
+                            | "Code - Insiders"
+                            | "VSCodium"
+                            | "Cursor"
+                            | "User"
+                            | "globalStorage"
+                    ) || (name == "Roaming"
+                        && path.parent().is_some_and(|parent| {
+                            parent.file_name().is_some_and(|n| n == "AppData")
+                        }))
+                })
     }
 
     #[allow(clippy::too_many_lines)]
@@ -485,6 +485,8 @@ impl ClineConnector {
                 let mut paths = Vec::new();
                 for store in [
                     &[".cline", "data", "sessions"][..],
+                    &[".vscode-server", "data", "User", "globalStorage"][..],
+                    &[".vscode-server-insiders", "data", "User", "globalStorage"][..],
                     &[".config", "Code", "User", "globalStorage"][..],
                     &[".config", "Code - Insiders", "User", "globalStorage"][..],
                     &[".config", "VSCodium", "User", "globalStorage"][..],

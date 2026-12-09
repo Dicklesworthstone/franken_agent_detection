@@ -52,7 +52,7 @@ struct SourceFile {
 struct Fixture {
     directory: TempDir,
     files: Vec<SourceFile>,
-    legacy: bool,
+    legacy_root: Option<&'static str>,
 }
 
 impl Fixture {
@@ -60,7 +60,7 @@ impl Fixture {
         let mut fixture = Self {
             directory: TempDir::new().unwrap(),
             files: Vec::new(),
-            legacy,
+            legacy_root: legacy.then_some(LEGACY_ROOT),
         };
         for root in [
             "home/.cline/data/sessions",
@@ -125,10 +125,10 @@ impl Fixture {
             .map(|root| root.join("session-native/session-native.messages.json"))
             .into_iter()
             .collect();
-        if self.legacy && scope.is_none() {
-            expected_roots.push(self.path(LEGACY_ROOT));
+        if let Some(legacy) = self.legacy_root.filter(|_| scope.is_none()) {
+            expected_roots.push(self.path(legacy));
             expected_sources
-                .push(self.path(&format!("{LEGACY_ROOT}/tasks/legacy-task/ui_messages.json")));
+                .push(self.path(&format!("{legacy}/tasks/legacy-task/ui_messages.json")));
         }
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
@@ -503,4 +503,79 @@ fn remote_cline_probes_include_sdk_and_legacy_stores() {
             .iter()
             .any(|path| path == "~/.config/Code/User/globalStorage/saoudrizwan.claude-dev")
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn remote_extension_hosts_detect_and_scan_only_the_owning_extension() {
+    // Cline #4359 (dev containers) and Roo-Code #4174 (VS Code Server)
+    // report these extension-owned task stores. The server itself is common
+    // to many unrelated extensions and cannot establish a Cline installation.
+    for (folder, extension, store) in [
+        (
+            ".vscode-server",
+            "saoudrizwan.claude-dev",
+            "home/.vscode-server/data/User/globalStorage/saoudrizwan.claude-dev",
+        ),
+        (
+            ".vscode-server-insiders",
+            "rooveterinaryinc.roo-cline",
+            "home/.vscode-server-insiders/data/User/globalStorage/rooveterinaryinc.roo-cline",
+        ),
+    ] {
+        let mut fixture = Fixture {
+            directory: TempDir::new().unwrap(),
+            files: Vec::new(),
+            legacy_root: None,
+        };
+        let relative = format!("{store}/tasks/legacy-task/ui_messages.json");
+        fixture.write(&format!("home/{folder}/data/User/globalStorage/unrelated.extension/tasks/legacy-task/ui_messages.json"), LEGACY_MESSAGES);
+        fixture.run(&[], None, None, false);
+        fixture.write(&relative, LEGACY_MESSAGES);
+        fixture.legacy_root = Some(store);
+        fixture.run(&[], None, None, false);
+
+        let (_, probes) = default_probe_paths_tilde()
+            .into_iter()
+            .find(|(slug, _)| *slug == "cline")
+            .unwrap();
+        assert!(probes.contains(&format!(
+            "~/{folder}/data/User/globalStorage/{extension}/tasks"
+        )));
+
+        #[cfg(feature = "connectors")]
+        {
+            use franken_agent_detection::{
+                ClineConnector, Connector, Origin, ScanContext, ScanRoot,
+            };
+            let container = fixture.path("copy");
+            fixture.write("copy/tasks/legacy-task/ui_messages.json", LEGACY_MESSAGES);
+            let scope = ScanRoot::remote(container.clone(), Origin::remote("linux-server"), None)
+                .with_mirrored_source_path(format!(
+                    "/home/dev/{folder}/data/User/globalStorage/{extension}/tasks"
+                ));
+            let ctx = ScanContext::with_roots(PathBuf::new(), vec![scope], None);
+            let rows = ClineConnector::new().scan(&ctx).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].source_path,
+                container.join("tasks/legacy-task/ui_messages.json")
+            );
+
+            for scope in [
+                "home".to_string(),
+                format!("home/{folder}"),
+                format!("home/{folder}/data"),
+            ] {
+                let ctx = ScanContext::with_roots(
+                    PathBuf::new(),
+                    vec![ScanRoot::local(fixture.path(&scope))],
+                    None,
+                );
+                let files = ClineConnector::new().discover_source_files(&ctx).unwrap();
+                assert_eq!(files.len(), 1);
+                assert_eq!(files[0].source_path, fixture.path(&relative));
+            }
+        }
+    }
 }
