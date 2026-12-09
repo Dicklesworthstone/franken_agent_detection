@@ -296,3 +296,74 @@ fn malformed_records_remain_recoverable_and_empty_sources_remain_skippable() {
         assert_eq!(fs::read(&fixture.files[1]).unwrap(), recoverable);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn atomic_mirror_replacements_with_old_mtime_never_complete_stale_history() {
+    for (slug, connector) in connectors() {
+        for replace_after_delivery in [false, true] {
+            let mut fixture = Fixture::new(slug, &["a_swapped.jsonl", "b_healthy.jsonl"]);
+            let first = fixture.files[0].clone();
+            let swap = move || {
+                let mtime = fs::metadata(&first).unwrap().modified().unwrap();
+                let replacement = first.with_extension("incoming");
+                let bytes = TRANSCRIPT.replace("complete reply", "archived reply");
+                assert_eq!(TRANSCRIPT.len(), bytes.len());
+                fs::write(&replacement, bytes).unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&replacement)
+                    .unwrap()
+                    .set_modified(mtime)
+                    .unwrap();
+                fs::rename(replacement, &first).unwrap();
+            };
+            if !replace_after_delivery {
+                let before = swap.clone();
+                let n = AtomicUsize::new(0);
+                fixture.context = fixture.context.with_progress_tick(Arc::new(move || {
+                    if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                        before();
+                    }
+                }));
+            }
+            let mut completed = Vec::new();
+            let mut delivered = Vec::new();
+            let error = connector
+                .scan_with_source_boundaries(
+                    &fixture.context,
+                    &mut SourceScanHooks {
+                        should_scan_source: None,
+                        on_source_complete: Some(&mut |completion| {
+                            completed.push(completion.source.source_path.clone());
+                            Ok(())
+                        }),
+                    },
+                    &mut |conversation| {
+                        if replace_after_delivery && conversation.source_path == fixture.files[0] {
+                            assert_eq!(conversation.messages[1].content, "complete reply");
+                            swap();
+                        }
+                        delivered.push(conversation.source_path);
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("retry required"));
+            if connector.supports_source_boundaries() {
+                assert_eq!(completed, fixture.files[1..]);
+            } else {
+                assert!(completed.is_empty());
+            }
+            let expected = if replace_after_delivery {
+                &fixture.files[..]
+            } else {
+                &fixture.files[1..]
+            };
+            assert_eq!(delivered, expected);
+            fixture.context.progress_tick = None;
+            let retried = connector.scan(&fixture.context).unwrap();
+            assert_eq!(retried[0].messages[1].content, "archived reply");
+        }
+    }
+}

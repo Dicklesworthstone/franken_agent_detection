@@ -30,6 +30,7 @@ pub(crate) mod mirror;
 mod session_state;
 
 use super::jsonl::{JsonlLines, parse_jsonl_line};
+use super::source_read::SourceSnapshot;
 use super::utils::{
     MAX_SCAN_FILE_BYTES, dedupe_path_key, excluded_scan_paths_from_env, open_capped_reader,
     path_is_excluded, unwrap_skill_invocations,
@@ -1583,6 +1584,27 @@ struct HomeSource {
     sqlite: bool,
 }
 
+impl HomeSource {
+    fn check(&self, snapshot: Option<&SourceSnapshot>) -> Result<()> {
+        if let Some(snapshot) = snapshot {
+            return snapshot.check(&self.source.source_path);
+        }
+        // SQLite reads a transaction and never issues a completion receipt.
+        // Keep its existing database/WAL freshness policy.
+        if self.source.fs_metadata_changed()
+            || self
+                .required_sidecars
+                .iter()
+                .any(|part| part.fs_metadata_changed())
+        {
+            anyhow::bail!(std::io::Error::other(
+                "session source changed during scan; retry required"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Preserve one actionable error chain while healthy sibling sources keep
 /// streaming. Callback errors are returned directly and never enter this list.
 #[derive(Default)]
@@ -1598,13 +1620,6 @@ impl SourceReadFailures {
         if self.first.is_none() {
             self.first = Some(error.context(format!("read source {}", path.display())));
         }
-    }
-
-    fn changed(&mut self, path: &Path) {
-        self.record(
-            path,
-            std::io::Error::other("session source changed during scan; retry required").into(),
-        );
     }
 
     fn finish(self, agent_slug: &str) -> Result<()> {
@@ -1836,7 +1851,7 @@ pub fn scan_roots_with_boundaries(
     hooks: &mut super::SourceScanHooks<'_>,
     on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
 ) -> Result<()> {
-    use super::{DiscoveredSourceFile, SourceCompletion};
+    use super::SourceCompletion;
 
     let excluded_paths = excluded_scan_paths_from_env()?;
     #[cfg(feature = "pi-sqlite")]
@@ -1886,48 +1901,59 @@ pub fn scan_roots_with_boundaries(
             &excluded_paths,
             &mut seen_session_paths,
         );
-        for HomeSource {
-            source,
-            required_sidecars: sidecars,
-            sqlite,
-        } in sources
-        {
-            if !hooks.should_scan(&source) {
+        for found in sources {
+            let path = &found.source.source_path;
+            // Capture identity before host callbacks: transports can atomically
+            // replace a transcript with different, equally long bytes and carry
+            // forward its original mtime. A receipt for the old file cannot
+            // certify its replacement.
+            let snapshot = (!found.sqlite)
+                .then(|| SourceSnapshot::capture(&found.source))
+                .transpose();
+            if !hooks.should_scan(&found.source) {
                 continue;
             }
             ctx.tick();
-            let parsed = if sqlite {
-                parse_sqlite_source(&source.source_path, &sessions, agent_slug)
+            let snapshot = match snapshot {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    read_failures.record(path, error);
+                    continue;
+                }
+            };
+            let check = || found.check(snapshot.as_ref());
+            if !found.sqlite
+                && let Err(error) = check()
+            {
+                read_failures.record(path, error);
+                continue;
+            }
+            let parsed = if found.sqlite {
+                parse_sqlite_source(path, &sessions, agent_slug)
             } else {
-                try_parse_session_file(&source.source_path, &sessions, agent_slug)
+                try_parse_session_file(path, &sessions, agent_slug)
             };
             let conversation = match parsed {
                 Ok(conversation) => conversation,
                 Err(error) => {
-                    read_failures.record(&source.source_path, error);
+                    read_failures.record(path, error);
                     continue;
                 }
             };
-            let changed = || {
-                source.fs_metadata_changed()
-                    || sidecars
-                        .iter()
-                        .any(DiscoveredSourceFile::fs_metadata_changed)
-            };
-            if changed() {
-                read_failures.changed(&source.source_path);
+            if let Err(error) = check() {
+                read_failures.record(path, error);
                 continue;
             }
             let Some(conversation) = conversation else {
                 continue;
             };
             on_conversation(tag(conversation))?;
-            if changed() {
-                read_failures.changed(&source.source_path);
+            if let Err(error) = check() {
+                read_failures.record(path, error);
             } else {
                 hooks.complete(&SourceCompletion {
-                    source,
-                    required_sidecars: sidecars,
+                    source: found.source,
+                    required_sidecars: found.required_sidecars,
                     conversations_emitted: 1,
                 })?;
             }
