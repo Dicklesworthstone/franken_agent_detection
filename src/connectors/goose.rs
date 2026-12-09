@@ -1,9 +1,9 @@
 //! Goose connector for SQLite and legacy JSONL session storage.
 //!
-//! **v1.20+ (SQLite):** Data is stored in `~/.local/share/goose/sessions/sessions.db`
+//! **v1.10+ (SQLite):** Data is stored in `~/.local/share/goose/sessions/sessions.db`
 //! with tables: `sessions` and `messages`.
 //!
-//! **Pre-v1.20 (JSONL):** Data at `~/.local/share/goose/sessions/` or legacy
+//! **Legacy (JSONL):** Data at `~/.local/share/goose/sessions/` or legacy
 //! `~/.goose/sessions/` using `*.jsonl` files — one per session.
 
 #![allow(
@@ -105,7 +105,7 @@ impl GooseConnector {
         None
     }
 
-    /// Find the Goose SQLite database (v1.20+).
+    /// Find the Goose SQLite database (v1.10+).
     /// Returns the path to `sessions.db` if it exists.
     fn sqlite_db_path() -> Option<PathBuf> {
         // Check for env override first
@@ -459,65 +459,6 @@ impl GooseConnector {
         }
     }
 
-    /// Reject readable foreign schemas without hiding native read failures.
-    fn supports_schema(conn: &Connection) -> Result<bool> {
-        const TABLES: &[(&str, &str, &[&str])] = &[
-            (
-                "sessions",
-                "PRAGMA table_info(sessions)",
-                &[
-                    "id",
-                    "description",
-                    "working_dir",
-                    "created_at",
-                    "updated_at",
-                    "provider_name",
-                    "model_config_json",
-                    "session_type",
-                ],
-            ),
-            (
-                "messages",
-                "PRAGMA table_info(messages)",
-                &[
-                    "session_id",
-                    "role",
-                    "content_json",
-                    "created_timestamp",
-                    "tokens",
-                    "metadata_json",
-                    "message_id",
-                ],
-            ),
-        ];
-        let tables: Vec<(String, String)> = conn
-            .query_map_collect("SELECT name, type FROM sqlite_master", &[], |row| {
-                Ok((row.get_typed(0)?, row.get_typed(1)?))
-            })
-            .context("failed to inspect Goose SQLite schema")?;
-        for &(table, pragma, required_columns) in TABLES {
-            if !tables
-                .iter()
-                .any(|(name, kind)| name.eq_ignore_ascii_case(table) && kind == "table")
-            {
-                tracing::debug!(table, "goose sqlite: unsupported table schema");
-                return Ok(false);
-            }
-            let columns: Vec<String> = conn
-                .query_map_collect(pragma, &[], |row| row.get_typed(1))
-                .with_context(|| format!("failed to inspect Goose {table} columns"))?;
-            if required_columns.iter().any(|required| {
-                !columns
-                    .iter()
-                    .any(|column| column.eq_ignore_ascii_case(required))
-            }) {
-                tracing::debug!(table, "goose sqlite: unsupported column schema");
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     #[cfg(test)]
     fn extract_from_sqlite(db_path: &Path) -> Result<Vec<NormalizedConversation>> {
         let mut conversations = Vec::new();
@@ -555,45 +496,37 @@ impl GooseConnector {
             .with_context(|| "failed to set busy_timeout")?;
 
         conn.read_transaction(|conn| {
-            if !Self::supports_schema(conn)? {
+            let Some(schema) = GooseSqliteSchema::inspect(conn)? else {
+                return Ok(());
+            };
+            if !emit_conversations {
+                let ids: Vec<String> = conn
+                    .query_map_collect("SELECT id FROM sessions", &[], |row| row.get_typed(0))
+                    .context("failed to query Goose session IDs")?;
+                owned_ids.extend(ids);
                 return Ok(());
             }
 
             // Enumerate session metadata once, then stream one complete history at a time.
             let sessions: Vec<GooseSqliteSession> = conn
-                .query_map_collect(
-                    "SELECT id, description, working_dir, created_at, updated_at, \
-                            provider_name, model_config_json, session_type \
-                     FROM sessions",
-                    params![],
-                    |row| {
-                        Ok(GooseSqliteSession {
-                            id: row.get_typed(0)?,
-                            description: row.get_typed(1)?,
-                            working_dir: row.get_typed(2)?,
-                            created_at: optional_sqlite_value(row, 3),
-                            updated_at: optional_sqlite_value(row, 4),
-                            provider_name: row.get_typed(5)?,
-                            model_config_json: row.get_typed(6)?,
-                            session_type: row.get_typed(7)?,
-                        })
-                    },
-                )
+                .query_map_collect(&schema.sessions, params![], |row| {
+                    Ok(GooseSqliteSession {
+                        id: row.get_typed(0)?,
+                        description: row.get_typed(1)?,
+                        working_dir: row.get_typed(2)?,
+                        created_at: optional_sqlite_value(row, 3),
+                        updated_at: optional_sqlite_value(row, 4),
+                        provider_name: row.get_typed(5)?,
+                        model_config_json: row.get_typed(6)?,
+                        session_type: row.get_typed(7)?,
+                    })
+                })
                 .with_context(|| "failed to query Goose sessions")?;
 
             owned_ids.extend(sessions.iter().map(|session| session.id.clone()));
             let mut seen_in_store = HashSet::new();
-            let message_columns: Vec<String> =
-                conn.query_map_collect("PRAGMA table_info(messages)", &[], |row| row.get_typed(1))?;
-            let has_message_sequence = message_columns
-                .iter()
-                .any(|column| column.eq_ignore_ascii_case("id"));
-
             for session in sessions {
                 if !seen_in_store.insert(session.id.clone()) {
-                    continue;
-                }
-                if !emit_conversations {
                     continue;
                 }
                 ctx.tick();
@@ -625,7 +558,7 @@ impl GooseConnector {
                     &session.id,
                     model_name.as_deref(),
                     session.provider_name.as_deref(),
-                    has_message_sequence,
+                    &schema,
                 )?;
                 if messages.is_empty() {
                     continue;
@@ -638,12 +571,15 @@ impl GooseConnector {
                 let ended_at = session_updated_ms.max(msg_ended_at).or(started_at);
 
                 let workspace = session.working_dir.map(PathBuf::from);
-                let title = session.description.or_else(|| {
-                    messages
-                        .first()
-                        .and_then(|m| m.content.lines().next())
-                        .map(|s| s.chars().take(100).collect())
-                });
+                let title = session
+                    .description
+                    .filter(|title| !title.is_empty())
+                    .or_else(|| {
+                        messages
+                            .first()
+                            .and_then(|m| m.content.lines().next())
+                            .map(|s| s.chars().take(100).collect())
+                    });
 
                 on_conversation(NormalizedConversation {
                     agent_slug: "goose".into(),
@@ -674,20 +610,10 @@ impl GooseConnector {
         session_id: &str,
         session_model: Option<&str>,
         session_provider: Option<&str>,
-        has_message_sequence: bool,
+        schema: &GooseSqliteSchema,
     ) -> Result<Vec<NormalizedMessage>> {
-        // Native Goose timestamps have second precision. Its integer id,
-        // rather than the arbitrary message_id, orders tool activity within
-        // that second. Keep accepting older projected schemas without id.
-        let query = if has_message_sequence {
-            "SELECT message_id, role, content_json, created_timestamp, tokens, metadata_json \
-             FROM messages WHERE session_id = ? ORDER BY created_timestamp ASC, id ASC"
-        } else {
-            "SELECT message_id, role, content_json, created_timestamp, tokens, metadata_json \
-             FROM messages WHERE session_id = ? ORDER BY created_timestamp ASC"
-        };
         let rows: Vec<GooseSqliteMessage> =
-            conn.query_map_collect(query, params![session_id], |row| {
+            conn.query_map_collect(&schema.messages, params![session_id], |row| {
                 Ok(GooseSqliteMessage {
                     message_id: row.get_typed(0)?,
                     role: row.get_typed(1)?,
@@ -794,7 +720,7 @@ impl GooseConnector {
                 .created_at
                 .unwrap_or(i64::MAX)
                 .cmp(&right.created_at.unwrap_or(i64::MAX));
-            if has_message_sequence {
+            if schema.has_message_sequence {
                 chronological
             } else {
                 chronological.then_with(|| {
@@ -807,6 +733,105 @@ impl GooseConnector {
         crate::types::reindex_messages(&mut messages);
 
         Ok(messages)
+    }
+}
+
+/// Projections for the native schema in this database. Goose added metadata,
+/// names, model fields and message IDs in separate migrations (versions 3–7).
+struct GooseSqliteSchema {
+    sessions: String,
+    messages: String,
+    has_message_sequence: bool,
+}
+
+impl GooseSqliteSchema {
+    fn inspect(conn: &Connection) -> Result<Option<Self>> {
+        let tables: Vec<String> = conn
+            .query_map_collect(
+                "SELECT name FROM sqlite_master WHERE type = 'table'",
+                &[],
+                |row| row.get_typed(0),
+            )
+            .context("failed to inspect Goose SQLite schema")?;
+        if !["sessions", "messages"]
+            .iter()
+            .all(|table| tables.iter().any(|name| name.eq_ignore_ascii_case(table)))
+        {
+            return Ok(None);
+        }
+        let columns = |query: &str| -> Result<HashSet<String>> {
+            let names: Vec<String> = conn.query_map_collect(query, &[], |row| row.get_typed(1))?;
+            Ok(names
+                .into_iter()
+                .map(|name| name.to_ascii_lowercase())
+                .collect())
+        };
+        let sessions =
+            columns("PRAGMA table_info(sessions)").context("failed to inspect Goose sessions")?;
+        let messages =
+            columns("PRAGMA table_info(messages)").context("failed to inspect Goose messages")?;
+        let session_columns = [
+            "id",
+            "description",
+            "working_dir",
+            "created_at",
+            "updated_at",
+        ];
+        let message_columns = [
+            "session_id",
+            "role",
+            "content_json",
+            "created_timestamp",
+            "tokens",
+        ];
+        if !session_columns.iter().all(|&name| sessions.contains(name))
+            || !message_columns.iter().all(|&name| messages.contains(name))
+        {
+            return Ok(None);
+        }
+        let has_message_sequence = messages.contains("id");
+        // Migration 7 backfills this exact identity from the native integer
+        // primary key. A read-only scan before and after migration must agree.
+        let message_id = match (messages.contains("message_id"), has_message_sequence) {
+            (true, true) => "COALESCE(NULLIF(message_id, ''), 'msg_' || session_id || '_' || id)",
+            (true, false) => "message_id",
+            (false, true) => "'msg_' || session_id || '_' || id",
+            (false, false) => return Ok(None),
+        };
+        let title = if sessions.contains("name") {
+            "COALESCE(NULLIF(name, ''), description)"
+        } else {
+            "description"
+        };
+        // All SQL fragments are fixed literals selected from the verified
+        // columns. No names read from the database are interpolated.
+        let optional = |name: &'static str| {
+            if sessions.contains(name) {
+                name
+            } else {
+                "NULL"
+            }
+        };
+        let provider = optional("provider_name");
+        let model = optional("model_config_json");
+        let kind = optional("session_type");
+        let metadata = if messages.contains("metadata_json") {
+            "metadata_json"
+        } else {
+            "NULL"
+        };
+        let sequence = if has_message_sequence { ", id ASC" } else { "" };
+        Ok(Some(Self {
+            sessions: format!(
+                "SELECT id, {title}, working_dir, created_at, updated_at, {provider}, {model}, {kind} \
+                 FROM sessions"
+            ),
+            messages: format!(
+                "SELECT {message_id}, role, content_json, created_timestamp, tokens, {metadata} \
+                 FROM messages WHERE session_id = ? ORDER BY created_timestamp ASC{sequence}"
+            ),
+            has_message_sequence,
+        }))
     }
 }
 
