@@ -129,3 +129,97 @@ fn mixed_results_preserve_native_order_and_do_not_enter_the_authored_prompt() {
             .all(|m| m.extra.to_string().find("hidden").is_none())
     );
 }
+
+#[test]
+fn task_lineage_and_session_accounting_survive_independent_scans() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = temp.path().join("task.jsonl");
+    let settings = session.with_extension("settings.json");
+    transcript(
+        &session,
+        json!({"type":"session_start","id":"child","callingSessionId":"parent","callingToolUseId":"call-17"}),
+        &[
+            json!({"role":"user","content":"worker input"}),
+            json!({"role":"assistant","content":"worker output"}),
+        ],
+    );
+    fs::write(&settings, json!({"model":"worker-model","apiProviderLock":"custom",
+        "tokenUsage":{"inputTokens":42,"outputTokens":7,"cacheReadTokens":0,"factoryCredits":0.5,"key":"ignore"},
+        "childInclusiveTokenUsageBySessionId":{
+            "grandchild":{"outputTokens":15,"cacheCreationTokens":16,"thinkingTokens":2},
+            "malformed":{"outputTokens":-1,"thinkingTokens":"oops"}
+        }}).to_string()).unwrap();
+    let rows = scan(&settings);
+    assert_eq!(rows.len(), 1);
+    let c = &rows[0];
+    assert_eq!(c.external_id.as_deref(), Some("child"));
+    assert_eq!(c.metadata["parent_session_id"], "parent");
+    assert_eq!(c.metadata["parent_tool_call_id"], "call-17");
+    assert_eq!(c.metadata["is_sidechain"], true);
+    assert_eq!(c.metadata["provider"], "custom");
+    assert_eq!(
+        c.metadata["tokenUsage"],
+        json!({"inputTokens":42,"outputTokens":7,"cacheReadTokens":0,"factoryCredits":0.5})
+    );
+    assert_eq!(
+        c.metadata["childInclusiveTokenUsageBySessionId"],
+        json!({"grandchild":{"outputTokens":15,"cacheCreationTokens":16,"thinkingTokens":2}})
+    );
+    assert!(
+        c.messages
+            .iter()
+            .all(|m| m.extra.get("tokenUsage").is_none())
+    );
+}
+
+#[test]
+fn subagent_filter_preserves_root_and_resumed_sessions() {
+    use std::process::Command;
+    let temp = tempfile::tempdir().unwrap();
+    for (id, link) in [
+        ("worker", json!({"callingSessionId":"main"})),
+        ("main", json!({})),
+        ("resume", json!({"previousSessionId":"main"})),
+        ("broken", json!({"callingSessionId":"broken"})),
+    ] {
+        let mut start = json!({"type":"session_start","id":id});
+        start
+            .as_object_mut()
+            .unwrap()
+            .extend(link.as_object().unwrap().clone());
+        transcript(
+            &temp.path().join(format!("{id}.jsonl")),
+            start,
+            &[json!({"role":"user","content":id})],
+        );
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "factory_subagent_filter_child"])
+        .env("FAD_FACTORY_FILTER_FIXTURE", temp.path())
+        .env("CASS_SKIP_SUBAGENTS", " Yes ")
+        .env("CASS_EXCLUDE_PATHS", "")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn factory_subagent_filter_child() {
+    let Some(dir) = std::env::var_os("FAD_FACTORY_FILTER_FIXTURE").map(PathBuf::from) else {
+        return;
+    };
+    for id in ["main", "resume", "broken", "worker"] {
+        let rows = scan(&dir.join(format!("{id}.jsonl")));
+        if id == "worker" {
+            assert!(rows.is_empty());
+        } else {
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].metadata.get("is_sidechain").is_none());
+        }
+    }
+}

@@ -12,6 +12,7 @@
 
 mod message;
 mod mirror;
+mod settings;
 
 use std::collections::HashSet;
 use std::fs;
@@ -25,7 +26,9 @@ use walkdir::WalkDir;
 use super::jsonl::JsonlLines;
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
 use super::source_read::{SourceFailures, SourceSnapshot};
-use super::utils::{dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, read_capped};
+use super::utils::{
+    dedupe_path_key, env_var_nonempty, excluded_scan_paths_from_env, path_is_excluded,
+};
 use super::{Connector, file_modified_since, franken_detection_for_connector, parse_timestamp};
 use crate::types::{DetectionResult, NormalizedConversation};
 
@@ -264,6 +267,9 @@ impl Connector for FactoryConnector {
 
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
         let mut failures = SourceFailures::default();
+        let skip_subagents = env_var_nonempty("CASS_SKIP_SUBAGENTS").is_some_and(|value| {
+            matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        });
 
         for root in roots {
             if path_is_excluded(&root.path, &excluded_paths) {
@@ -334,7 +340,9 @@ impl Connector for FactoryConnector {
                     Ok(())
                 };
                 let parsed = check()
-                    .and_then(|()| parse_factory_session(&path, settings.as_deref()))
+                    .and_then(|()| {
+                        parse_factory_session(&path, settings.as_deref(), skip_subagents)
+                    })
                     .and_then(|conversation| {
                         check()?;
                         Ok(conversation)
@@ -404,10 +412,16 @@ fn update_time_bounds(started_at: &mut Option<i64>, ended_at: &mut Option<i64>, 
 fn parse_factory_session(
     path: &Path,
     settings: Option<&Path>,
+    skip_subagents: bool,
 ) -> Result<Option<NormalizedConversation>> {
     let file =
         fs::File::open(path).with_context(|| format!("open session file {}", path.display()))?;
-    parse_factory_session_reader(path, std::io::BufReader::new(file), settings)
+    parse_factory_session_reader(
+        path,
+        std::io::BufReader::new(file),
+        settings,
+        skip_subagents,
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -415,12 +429,15 @@ fn parse_factory_session_reader(
     path: &Path,
     reader: impl BufRead,
     settings: Option<&Path>,
+    skip_subagents: bool,
 ) -> Result<Option<NormalizedConversation>> {
     let mut messages = Vec::new();
     let mut session_id: Option<String> = None;
     let mut title: Option<String> = None;
     let mut workspace: Option<PathBuf> = None;
     let mut owner: Option<String> = None;
+    let mut parent_session_id = None;
+    let mut parent_tool_call_id = None;
     let mut started_at: Option<i64> = None;
     let mut ended_at: Option<i64> = None;
 
@@ -448,6 +465,25 @@ fn parse_factory_session_reader(
             Some("session_start") => {
                 // Extract session metadata
                 session_id = val.get("id").and_then(|v| v.as_str()).map(String::from);
+                let own_id = session_id.as_deref().or_else(|| path.file_stem()?.to_str());
+                parent_session_id = val["callingSessionId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|id| {
+                        !id.is_empty()
+                            && !id.contains(['/', '\\'])
+                            && !id.chars().any(char::is_control)
+                            && Some(*id) != own_id
+                    })
+                    .map(str::to_owned);
+                if skip_subagents && parent_session_id.is_some() {
+                    return Ok(None);
+                }
+                parent_tool_call_id = val["callingToolUseId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
                 title = val.get("title").and_then(|v| v.as_str()).map(String::from);
                 owner = val.get("owner").and_then(|v| v.as_str()).map(String::from);
                 workspace = val
@@ -511,25 +547,19 @@ fn parse_factory_session_reader(
 
     // Consult only the sidecar admitted by the shared source selection. An
     // excluded optional settings file must never be reopened by the parser.
-    let model_info = if let Some(settings_path) = settings {
-        let contents = match read_capped(settings_path) {
-            // Invalid text is a format skip, not a transient filesystem error.
-            Err(error)
-                if error
-                    .get_ref()
-                    .is_some_and(|cause| cause.is::<std::str::Utf8Error>()) =>
-            {
-                None
-            }
-            result => result
-                .with_context(|| format!("read Factory settings {}", settings_path.display()))?,
-        };
-        contents
-            .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
-            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
-    } else {
-        None
-    };
+    let mut metadata = serde_json::json!({
+        "source": "factory", "sessionId": session_id, "owner": owner, "model": null
+    });
+    if let Some(parent) = parent_session_id {
+        metadata["is_sidechain"] = true.into();
+        metadata["parent_session_id"] = parent.into();
+        if let Some(call) = parent_tool_call_id {
+            metadata["parent_tool_call_id"] = call.into();
+        }
+    }
+    if let Some(path) = settings {
+        settings::append_metadata(path, &mut metadata)?;
+    }
 
     Ok(Some(NormalizedConversation {
         agent_slug: "factory".into(),
@@ -541,12 +571,7 @@ fn parse_factory_session_reader(
         source_path: path.to_path_buf(),
         started_at,
         ended_at,
-        metadata: serde_json::json!({
-            "source": "factory",
-            "sessionId": session_id,
-            "owner": owner,
-            "model": model_info,
-        }),
+        metadata,
         messages,
     }))
 }
@@ -576,7 +601,7 @@ mod tests {
             r#"{"type":"message","message":{"role":"user","content":"Complete prefix"}}"#,
             "\n",
         );
-        let complete = parse_factory_session_reader(&path, Cursor::new(prefix), None)
+        let complete = parse_factory_session_reader(&path, Cursor::new(prefix), None, false)
             .unwrap()
             .unwrap();
         assert_eq!(complete.messages.len(), 1);
@@ -584,7 +609,7 @@ mod tests {
 
         for kind in [io::ErrorKind::Other, io::ErrorKind::InvalidData] {
             let reader = BufReader::new(prefix.as_bytes().chain(FailingReader(kind)));
-            let error = parse_factory_session_reader(&path, reader, None).unwrap_err();
+            let error = parse_factory_session_reader(&path, reader, None, false).unwrap_err();
             assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), kind);
             assert!(error.to_string().contains("read-error.jsonl"));
         }
