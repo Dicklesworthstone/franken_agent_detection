@@ -51,14 +51,13 @@ pub(super) fn session_paths(root: &ScanRoot) -> Vec<PathBuf> {
             ".claude/projects",
             ".config/claude/projects",
             ".config/claude-code/projects",
-            "Library/Application Support/Claude/claude-code-sessions",
-            "Library/Application Support/Claude/local-agent-mode-sessions",
         ] {
             let path = root.path.join(suffix);
             if path.is_dir() {
                 home_stores.push(path);
             }
         }
+        home_stores.extend(crate::claude_desktop::home_roots(&root.path).filter(|p| p.is_dir()));
     }
     let mut files = Vec::new();
     // Walk from the original root so that narrowing a home never follows a

@@ -749,6 +749,13 @@ empty; it cannot scan unrelated histories in its transport container.
 Overlapping selections share one discovered source and conversation while
 retaining the owning source's provenance and workspace mappings.
 
+Claude Desktop Code and Cowork history can also be discovered on Linux and
+Windows. The connector reads `claude-code-sessions` and
+`local-agent-mode-sessions` under the Desktop profile, including the Windows
+MSIX package's local cache. A desktop record with a title and CLI session ID
+can be indexed even after its transcript has expired. Its
+`metadata.bodyAvailable` field records whether a message body was available.
+
 Claude JSONL and JSON snapshots preserve readable thinking in content-block
 order, including replies containing only thinking. Opaque signatures, redacted
 thinking and image payloads stay out of searchable text. JSON snapshots also

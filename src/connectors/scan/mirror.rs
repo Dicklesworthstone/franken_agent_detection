@@ -154,6 +154,7 @@ fn supports_home_mirror(store: &[&str]) -> bool {
         || is_openclaw_store(store)
         || is_opencode_store(store)
         || is_cursor_store(store)
+        || crate::claude_desktop::is_store(store)
         || matches!(
             store,
             ["Library", "Application Support", "com.openai.chat"]
@@ -167,12 +168,6 @@ fn supports_home_mirror(store: &[&str]) -> bool {
                 | [".cache", ".gemini", "tmp"]
                 | [".claude", "projects"]
                 | [".config", "claude-code" | "claude", "projects"]
-                | [
-                    "Library",
-                    "Application Support",
-                    "Claude",
-                    "claude-code-sessions" | "local-agent-mode-sessions",
-                ]
                 | [".dsh" | ".continue" | ".clawdbot" | ".grok", "sessions"]
                 | [".prime", "agent", "sessions"]
                 | [".openhands" | ".openhands-state", "conversations"]

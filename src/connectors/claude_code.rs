@@ -72,20 +72,6 @@ impl ClaudeCodeConnector {
         roots
     }
 
-    fn desktop_session_roots_resolved(home_dir: Option<&Path>) -> Vec<PathBuf> {
-        let Some(home) = home_dir else {
-            return Vec::new();
-        };
-        let claude_support = home
-            .join("Library")
-            .join("Application Support")
-            .join("Claude");
-        vec![
-            claude_support.join("claude-code-sessions"),
-            claude_support.join("local-agent-mode-sessions"),
-        ]
-    }
-
     /// Pure resolver for [`Self::projects_root`] — split out so the precedence
     /// chain can be unit-tested without manipulating process env vars
     /// (`std::env::set_var` is `unsafe` and not safe across parallel tests).
@@ -139,7 +125,7 @@ impl ClaudeCodeConnector {
             roots.push(home.join(".config/claude/projects"));
             roots.push(home.join(".config/claude-code/projects"));
         }
-        roots.extend(Self::desktop_session_roots_resolved(home_dir));
+        roots.extend(crate::claude_desktop::native_roots(xdg_config_home, home_dir));
         roots.sort();
         roots.dedup();
         roots

@@ -8,19 +8,6 @@ const PROJECTS: &[&str] = &[".claude", "projects"];
 const LEGACY_CONFIG_PROJECTS: &[&str] = &[".config", "claude", "projects"];
 const XDG_PROJECTS: &[&str] = &["claude-code", "projects"];
 const DEFAULT_XDG_PROJECTS: &[&str] = &[".config", "claude-code", "projects"];
-const DESKTOP: &[&str] = &[
-    "Library",
-    "Application Support",
-    "Claude",
-    "claude-code-sessions",
-];
-const LOCAL_AGENT: &[&str] = &[
-    "Library",
-    "Application Support",
-    "Claude",
-    "local-agent-mode-sessions",
-];
-
 pub(super) struct SessionRoot {
     pub(super) root: ScanRoot,
     identity_root: PathBuf,
@@ -101,13 +88,15 @@ fn resolve(root: &ScanRoot, source: &str) -> Vec<SessionRoot> {
     let normalized = root
         .clone()
         .with_mirrored_source_path(source.replace('\\', "/"));
-    let stores = [
+    let desktop_stores: Vec<_> = crate::claude_desktop::stores().collect();
+    let stores: Vec<_> = [
         (PROJECTS, false),
         (LEGACY_CONFIG_PROJECTS, false),
         (XDG_PROJECTS, false),
-        (DESKTOP, true),
-        (LOCAL_AGENT, true),
-    ];
+    ]
+    .into_iter()
+    .chain(desktop_stores.iter().map(|store| (store.as_slice(), true)))
+    .collect();
 
     // A provider-qualified subtree takes precedence over ancestor spellings:
     // a project named `.claude` still belongs to its enclosing projects store.
@@ -156,14 +145,7 @@ fn resolve(root: &ScanRoot, source: &str) -> Vec<SessionRoot> {
     // Application, configuration and whole-home copies expand only into these
     // known stores. They never recursively scan an arbitrary transport root.
     let mut roots = Vec::new();
-    for (store, desktop) in [
-        (PROJECTS, false),
-        (LEGACY_CONFIG_PROJECTS, false),
-        (DEFAULT_XDG_PROJECTS, false),
-        (XDG_PROJECTS, false),
-        (DESKTOP, true),
-        (LOCAL_AGENT, true),
-    ] {
+    for (store, desktop) in std::iter::once((DEFAULT_XDG_PROJECTS, false)).chain(stores) {
         if let Some(path) = normalized.mirrored_store(store) {
             roots.push(SessionRoot {
                 root: root.with_path(path.clone()),

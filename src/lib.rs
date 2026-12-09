@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::uninlined_format_args, clippy::redundant_clone))]
 
+mod claude_desktop;
 #[cfg(feature = "connectors")]
 pub mod connectors;
 mod copilot_roots;
@@ -932,21 +933,15 @@ fn claude_default_probe_roots(
     if let Some(xdg) = xdg_config_home {
         out.push(xdg.join("claude-code"));
     }
-    let Some(home) = home else {
-        return out;
-    };
-    out.push(home.join(".claude"));
-    out.push(home.join(".config").join("claude"));
-    let default_xdg = home.join(".config/claude-code");
-    if !out.contains(&default_xdg) {
-        out.push(default_xdg);
+    if let Some(home) = home {
+        out.push(home.join(".claude"));
+        out.push(home.join(".config").join("claude"));
+        let default_xdg = home.join(".config/claude-code");
+        if !out.contains(&default_xdg) {
+            out.push(default_xdg);
+        }
     }
-    let claude_support = home
-        .join("Library")
-        .join("Application Support")
-        .join("Claude");
-    out.push(claude_support.join("claude-code-sessions"));
-    out.push(claude_support.join("local-agent-mode-sessions"));
+    out.extend(claude_desktop::native_roots(xdg_config_home, home));
     out
 }
 
@@ -1948,23 +1943,15 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
                     "Application Support",
                     "com.openai.chat",
                 ])],
-                "claude" => vec![
-                    tilde(&[".claude", "projects"]),
-                    tilde(&[".config", "claude", "projects"]),
-                    tilde(&[".config", "claude-code", "projects"]),
-                    tilde(&[
-                        "Library",
-                        "Application Support",
-                        "Claude",
-                        "claude-code-sessions",
-                    ]),
-                    tilde(&[
-                        "Library",
-                        "Application Support",
-                        "Claude",
-                        "local-agent-mode-sessions",
-                    ]),
-                ],
+                "claude" => {
+                    let mut paths = vec![
+                        tilde(&[".claude", "projects"]),
+                        tilde(&[".config", "claude", "projects"]),
+                        tilde(&[".config", "claude-code", "projects"]),
+                    ];
+                    paths.extend(claude_desktop::stores().map(|store| tilde(&store)));
+                    paths
+                }
                 "clawdbot" => vec![tilde(&[".clawdbot", "sessions"]), tilde(&[".clawdbot"])],
                 "cline" => {
                     let mut paths = vec![tilde(&[".cline", "data", "sessions"])];
@@ -2432,11 +2419,10 @@ mod tests {
     #[test]
     fn claude_default_probe_roots_without_home_keep_only_xdg() {
         let xdg = PathBuf::from("/x");
-        assert_eq!(
-            claude_default_probe_roots(Some(&xdg), None),
-            vec![PathBuf::from("/x/claude-code")]
-        );
-        assert!(claude_default_probe_roots(None, None).is_empty());
+        let roots = claude_default_probe_roots(Some(&xdg), None);
+        assert_eq!(roots.first(), Some(&PathBuf::from("/x/claude-code")));
+        assert!(roots.contains(&xdg.join("Claude/local-agent-mode-sessions")));
+        assert!(!roots.iter().any(|p| p == &PathBuf::from(".claude")));
     }
 
     #[test]
