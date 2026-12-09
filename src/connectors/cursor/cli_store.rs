@@ -242,28 +242,57 @@ fn metadata(db: &Connection, path: &Path, tables: &[String]) -> Result<Option<Va
 pub(super) fn with_session<T>(
     path: &Path,
     expected: Option<&str>,
-    owns: impl FnOnce(&str) -> bool,
+    mut owns: impl FnMut(&str) -> bool,
     load: impl FnOnce(&Connection, &Value) -> Result<T>,
 ) -> Result<Option<T>> {
-    let db = super::open_with_flags(
-        path.to_string_lossy().as_ref(),
-        super::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
-    db.read_transaction(|db| {
-        let tables: Vec<String> = db.query_map_collect(
-            "SELECT name FROM sqlite_master WHERE type='table'",
-            &[],
-            |row| row.get_typed(0),
+    let mut identified = false;
+    let result = (|| {
+        let db = super::open_with_flags(
+            path.to_string_lossy().as_ref(),
+            super::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        let Some(meta) = metadata(db, path, &tables)? else {
-            return Ok(None);
-        };
-        let id = meta["agentId"].as_str().expect("verified session ID");
-        if expected.is_some_and(|other| other != id) || owns(id) {
+        db.read_transaction(|db| {
+            let tables: Vec<String> = db.query_map_collect(
+                "SELECT name FROM sqlite_master WHERE type='table'",
+                &[],
+                |row| row.get_typed(0),
+            )?;
+            let Some(meta) = metadata(db, path, &tables)? else {
+                return Ok(None);
+            };
+            identified = true;
+            let id = meta["agentId"].as_str().expect("verified session ID");
+            let parent = parent_id(&meta);
+            if expected.is_some_and(|other| other != id)
+                || (meta["subagentInfo"].is_object() && super::agent_transcripts::skip_subagents())
+                || owns(&super::agent_transcripts::external_id(id, parent))
+            {
+                return Ok(None);
+            }
+            load(db, &meta).map(Some)
+        })
+    })();
+    // A broken secondary store must not block an otherwise readable primary
+    // transcript. Once metadata reveals a child, its parent-scoped identity is
+    // authoritative even when an unrelated primary transcript has the same ID.
+    if result.is_err() && !identified {
+        let named = expected.or_else(|| {
+            path.parent()?
+                .file_name()?
+                .to_str()
+                .filter(|id| paths::uuid(id))
+        });
+        if named.is_some_and(owns) {
             return Ok(None);
         }
-        load(db, &meta).map(Some)
-    })
+    }
+    result
+}
+
+fn parent_id(meta: &Value) -> Option<&str> {
+    meta["subagentInfo"]["parentAgentId"]
+        .as_str()
+        .filter(|id| paths::uuid(id))
 }
 
 pub(super) fn conversation(
@@ -329,16 +358,33 @@ pub(super) fn conversation(
                 .map(|s| s.chars().take(100).collect())
         });
     reindex_messages(&mut messages);
+    // Metadata may contain a blob encryption key. Only project an allowlist.
+    let mut metadata = json!({"source":"cursor","cursor_format":"cli_store","session_id":id});
+    let parent = parent_id(meta);
+    if let Some(parent) = parent {
+        metadata["is_sidechain"] = json!(true);
+        metadata["parent_session_id"] = json!(parent);
+        metadata["native_session_id"] = json!(id);
+        let info = &meta["subagentInfo"];
+        if let Some(root) = info["rootParentAgentId"]
+            .as_str()
+            .filter(|id| paths::uuid(id))
+        {
+            metadata["root_parent_session_id"] = json!(root);
+        }
+        if let Some(call) = info["toolCallId"].as_str().filter(|s| !s.trim().is_empty()) {
+            metadata["parent_tool_call_id"] = json!(call);
+        }
+    }
     Ok(Some(NormalizedConversation {
         agent_slug: "cursor".to_owned(),
-        external_id: Some(id.to_owned()),
+        external_id: Some(super::agent_transcripts::external_id(id, parent)),
         title,
         workspace,
         source_path: path.to_owned(),
         started_at,
         ended_at,
-        // Metadata may contain a blob encryption key. Only project an allowlist.
-        metadata: json!({"source":"cursor","cursor_format":"cli_store","session_id":id}),
+        metadata,
         messages,
     }))
 }

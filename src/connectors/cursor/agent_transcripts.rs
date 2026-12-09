@@ -227,13 +227,24 @@ fn files(target: &Path) -> Vec<PathBuf> {
     files
 }
 
-pub(super) fn sources(ctx: &ScanContext, excluded: &[PathBuf]) -> Vec<Source> {
-    let skip_subagents = std::env::var("CASS_SKIP_SUBAGENTS").is_ok_and(|value| {
+pub(super) fn external_id(id: &str, parent: Option<&str>) -> String {
+    parent.map_or_else(
+        || id.to_owned(),
+        |parent| format!("{parent}/subagents/{id}"),
+    )
+}
+
+pub(super) fn skip_subagents() -> bool {
+    std::env::var("CASS_SKIP_SUBAGENTS").is_ok_and(|value| {
         matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes"
         )
-    });
+    })
+}
+
+pub(super) fn sources(ctx: &ScanContext, excluded: &[PathBuf]) -> Vec<Source> {
+    let skip_subagents = skip_subagents();
     let mut seen = HashSet::new();
     let mut sources = Vec::new();
     let mut legacy_paths = Vec::new();

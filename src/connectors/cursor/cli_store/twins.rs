@@ -27,14 +27,16 @@ impl TranscriptTwins {
             let mut all = ctx.clone();
             all.since_ts = None;
             for source in agent_transcripts::sources(&all, excluded) {
-                if source.parent_session_id.is_none() {
-                    candidates
-                        .entry(source.root.origin.source_id.clone())
-                        .or_default()
-                        .entry(source.native_session_id.clone())
-                        .or_default()
-                        .push(source);
-                }
+                let id = agent_transcripts::external_id(
+                    &source.native_session_id,
+                    source.parent_session_id.as_deref(),
+                );
+                candidates
+                    .entry(source.root.origin.source_id.clone())
+                    .or_default()
+                    .entry(id)
+                    .or_default()
+                    .push(source);
             }
         }
         Self {
@@ -72,22 +74,5 @@ impl TranscriptTwins {
         });
         self.usable.insert(key, usable);
         usable
-    }
-
-    pub(in crate::connectors::cursor) fn shadows(
-        &mut self,
-        source: &SqliteSource,
-        excluded: &[PathBuf],
-    ) -> bool {
-        let db = &source.database.source_path;
-        db.ends_with("store.db")
-            && super::remote_id(&source.root)
-                .or_else(|| {
-                    db.parent()?
-                        .file_name()?
-                        .to_str()
-                        .filter(|id| super::paths::uuid(id))
-                })
-                .is_some_and(|id| self.owns(&source.root, id, excluded))
     }
 }

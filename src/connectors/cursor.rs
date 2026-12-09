@@ -483,9 +483,6 @@ impl CursorConnector {
             let mut twins = cli_store::TranscriptTwins::inventory(ctx, &databases, &excluded_paths);
             for source in databases {
                 let path = &source.database.source_path;
-                if twins.shadows(&source, &excluded_paths) {
-                    continue;
-                }
                 if !path.ends_with("store.db")
                     || cli_store::with_session(
                         path,
@@ -1590,9 +1587,9 @@ impl CursorConnector {
 
         reindex_messages(&mut messages);
 
-        let external_id = Some(source.parent_session_id.as_ref().map_or_else(
-            || source.native_session_id.clone(),
-            |parent| format!("{parent}/subagents/{}", source.native_session_id),
+        let external_id = Some(agent_transcripts::external_id(
+            &source.native_session_id,
+            source.parent_session_id.as_deref(),
         ));
         let explicit_workspace = source
             .workspace_metadata
@@ -1753,9 +1750,6 @@ impl CursorConnector {
             for source in databases {
                 let db = &source.database.source_path;
                 ctx.tick();
-                if twins.shadows(&source, &excluded_paths) {
-                    continue;
-                }
                 let mut callback_failed = false;
                 let mut deliver = |mut conversation: NormalizedConversation| {
                     if conversation.external_id.as_ref().is_some_and(|id| {

@@ -579,3 +579,105 @@ fn large_native_prompts_follow_only_their_plain_text_and_keep_sender_provenance(
     let error = CursorConnector::new().scan(&ctx(&path)).unwrap_err();
     assert!(format!("{error:#}").contains("missing selected Cursor history blob"));
 }
+
+#[test]
+fn native_child_stores_use_parent_scoped_identity_and_respect_opt_out() {
+    const FLAG: &str = "FAD_CURSOR_CHILD_STORE_PROBE";
+    if let Some(path) = std::env::var_os(FLAG) {
+        let context = ctx(Path::new(&path));
+        let connector = CursorConnector::new();
+        assert!(
+            connector
+                .discover_source_files(&context)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(connector.scan(&context).unwrap().is_empty());
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = path(tmp.path());
+    let db = fixture(&db_path);
+    let parent = "55555555-5555-4555-8555-555555555555";
+    let agent_turn = insert(&db, &field(1, &field(1, &field(1, b"delegated prompt"))));
+    let root = insert(&db, &field(8, &agent_turn));
+    let meta = json!({
+        "agentId":SESSION,
+        "latestRootBlobId":hex(&root),
+        "subagentInfo":{"parentAgentId":parent, "rootParentAgentId":parent, "toolCallId":"dispatch-1", "ignored":"PRIVATE_META"}
+    }).to_string();
+    db.execute_compat(
+        "UPDATE meta SET value=?1 WHERE key='0'",
+        params![hex(meta.as_bytes())],
+    )
+    .unwrap();
+    let transcript_dir = tmp.path().join(".cursor/projects/proj/agent-transcripts");
+    fs::create_dir_all(&transcript_dir).unwrap();
+    fs::write(
+        transcript_dir.join(format!("{SESSION}.jsonl")),
+        r#"{"role":"user","content":"unrelated top-level copy"}"#,
+    )
+    .unwrap();
+    let context = ctx(tmp.path());
+    let connector = CursorConnector::new();
+    let scoped_id = format!("{parent}/subagents/{SESSION}");
+    let all = connector.scan(&context).unwrap();
+    assert_eq!(all.len(), 2);
+    let child = all
+        .iter()
+        .find(|c| c.external_id.as_deref() == Some(scoped_id.as_str()))
+        .unwrap();
+    assert_eq!(child.source_path, db_path);
+    assert_eq!(child.messages[0].content, "delegated prompt");
+    assert_eq!(child.metadata["is_sidechain"], true);
+    assert_eq!(child.metadata["parent_session_id"], parent);
+    assert_eq!(child.metadata["root_parent_session_id"], parent);
+    assert_eq!(child.metadata["parent_tool_call_id"], "dispatch-1");
+    assert!(
+        !serde_json::to_string(child)
+            .unwrap()
+            .contains("PRIVATE_META")
+    );
+
+    let transcript = transcript_dir
+        .join(parent)
+        .join("subagents")
+        .join(format!("{SESSION}.jsonl"));
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(
+        &transcript,
+        r#"{"role":"user","content":"delegated export"}"#,
+    )
+    .unwrap();
+    db.execute_compat("DELETE FROM blobs WHERE id=?1", params![hex(&root)])
+        .unwrap();
+    let with_twin = connector.scan(&context).unwrap();
+    assert_eq!(with_twin.len(), 2);
+    assert!(with_twin.iter().any(
+        |c| c.source_path == transcript && c.external_id.as_deref() == Some(scoped_id.as_str())
+    ));
+    assert!(
+        !connector
+            .discover_source_files(&context)
+            .unwrap()
+            .iter()
+            .any(|s| s.source_path == db_path)
+    );
+
+    let run = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "native_child_stores_use_parent_scoped_identity_and_respect_opt_out",
+        ])
+        .env(FLAG, &db_path)
+        .env("CASS_SKIP_SUBAGENTS", " TrUe ")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
