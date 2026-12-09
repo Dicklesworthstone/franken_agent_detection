@@ -484,3 +484,55 @@ fn native_dynamic_results_file_changes_and_manual_shell_keep_their_roles() {
     assert_eq!(messages[6].role, "tool");
     assert!(messages.iter().all(|m| !m.content.contains("OPAQUE_")));
 }
+
+#[test]
+fn collaboration_results_retain_each_childs_answer_status_and_error() {
+    let item = json!({"type":"CollabAgentToolCall","id":"wait-call","tool":"wait","status":"completed",
+        "sender_thread_id":THREAD,"receiver_thread_ids":["child-a","child-b","child-c"],
+        "agents_states":{"child-a":{"completed":"The failing import was repaired."},
+        "child-b":{"errored":"Could not open the session file."},"child-c":"running",
+        "child-d":{"completed":null},"unknown":{"future":"not visible"}}});
+    for compact in [false, true] {
+        let c = scan(
+            &[session(), turn("turn-a"), completed("turn-a", item.clone())],
+            compact,
+        );
+        assert_eq!(c.messages.len(), 2);
+        let (call, result) = (&c.messages[0], &c.messages[1]);
+        assert_eq!(call.invocations[0].call_id.as_deref(), Some("wait-call"));
+        assert_eq!(result.role, "tool");
+        assert!(result.invocations.is_empty());
+        assert_eq!(result.extra["cass"]["call_id"], "wait-call");
+        let detail = &result.extra["cass"]["completed_item"];
+        assert_eq!(detail["sender_thread_id"], THREAD);
+        assert_eq!(detail["agents_states"]["child-a"], "completed");
+        assert_eq!(detail["agents_states"]["child-b"], "errored");
+        assert!(detail["agents_states"].get("unknown").is_none());
+        for text in [
+            "[child-a] completed\nThe failing import was repaired.",
+            "[child-b] errored\nCould not open the session file.",
+            "[child-c] running",
+            "[child-d] completed",
+        ] {
+            assert!(result.content.contains(text), "{}", result.content);
+        }
+        assert!(!result.content.contains("not visible"));
+    }
+    let c = scan(
+        &[
+            session(),
+            turn("turn-a"),
+            completed("turn-a", item),
+            response(json!({
+                "type":"function_call_output","call_id":"wait-call","output":"The failing import was repaired."
+            })),
+        ],
+        false,
+    );
+    assert_eq!(c.messages.iter().filter(|m| m.role == "tool").count(), 1);
+    assert!(
+        c.messages
+            .iter()
+            .any(|m| m.content.contains("Could not open the session file."))
+    );
+}

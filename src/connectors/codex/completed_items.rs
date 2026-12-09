@@ -376,6 +376,30 @@ fn tool_outcome(item: &Value, text: &str) -> String {
     )
 }
 
+/// AgentStatus is an externally tagged enum. Completed and errored are the
+/// only states that carry prose; the other variants are plain strings.
+fn agent_outcome(state: &Value) -> Option<(&str, Option<&str>)> {
+    match state {
+        Value::String(status)
+            if matches!(
+                status.as_str(),
+                "pending_init" | "running" | "interrupted" | "shutdown" | "not_found"
+            ) =>
+        {
+            Some((status, None))
+        }
+        Value::Object(tag) if tag.len() == 1 => {
+            let (status, value) = tag.iter().next()?;
+            match (status.as_str(), value) {
+                ("completed", Value::Null) => Some(("completed", None)),
+                ("completed" | "errored", Value::String(text)) => Some((status, Some(text))),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn metadata(record: &Value, compact: bool) -> Value {
     let payload = &record["payload"];
     let item = &payload["item"];
@@ -640,7 +664,38 @@ pub(super) fn parse(record: &Value, created: Option<i64>, compact: bool) -> Vec<
         }
         Some("CollabAgentToolCall") => {
             let name = label(item, "tool").unwrap_or("unknown");
-            out.call(name, json!({"prompt": item["prompt"], "receiver_thread_ids": item["receiver_thread_ids"], "model": item["model"]}), label(item, "prompt").unwrap_or_default());
+            if let Some(sender) = label(item, "sender_thread_id") {
+                out.extra["cass"]["completed_item"]["sender_thread_id"] = sender.into();
+            }
+            out.call(
+                name,
+                json!({"prompt": item["prompt"], "receiver_thread_ids": item["receiver_thread_ids"], "model": item["model"]}),
+                label(item, "prompt").unwrap_or_default(),
+            );
+            // A wait can return several workers' final answers. Keep them in
+            // one tool row so its call ID still pairs with a raw Responses result.
+            let mut results = Vec::new();
+            let mut states = Map::new();
+            for (thread, value) in item["agents_states"].as_object().into_iter().flatten() {
+                let Some((status, text)) = agent_outcome(value) else {
+                    continue;
+                };
+                states.insert(thread.clone(), status.into());
+                let heading = format!("[{thread}] {status}");
+                results.push(match text.filter(|s| !s.trim().is_empty()) {
+                    Some(text) => format!("{heading}\n{text}"),
+                    None => heading,
+                });
+            }
+            if !states.is_empty() {
+                out.extra["cass"]["completed_item"]["agents_states"] = Value::Object(states);
+            }
+            let text = if results.is_empty() && label(item, "status") == Some("interrupted") {
+                "[Tool execution interrupted]".to_owned()
+            } else {
+                tool_outcome(item, &results.join("\n\n"))
+            };
+            out.result(name, text);
         }
         _ => {}
     }
