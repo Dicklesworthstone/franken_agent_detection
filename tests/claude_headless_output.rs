@@ -116,3 +116,76 @@ fn structured_results_and_failed_runs_remain_searchable() {
     let rows = scan(&write(temp.path(), &value));
     assert_eq!(rows[0].messages[0].content, "error_max_turns");
 }
+
+#[test]
+fn forwarded_subagent_events_keep_their_owner_and_respect_the_child_filter() {
+    const FIXTURE: &str = "FAD_TEST_CLAUDE_HEADLESS_CHILDREN";
+    if let Some(path) = std::env::var_os(FIXTURE) {
+        let rows = scan(Path::new(&path));
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.title.as_deref(), Some("Root question"));
+        let all = &row.messages;
+        let root = all
+            .iter()
+            .filter(|m| m.extra["parent_tool_use_id"].is_null());
+        assert_eq!(
+            root.map(|m| m.content.as_str()).collect::<Vec<_>>(),
+            ["Root question", "Child completed", "Final answer"]
+        );
+        assert_eq!(row.metadata["headless_result"]["num_turns"], 1);
+        if std::env::var("CASS_SKIP_SUBAGENTS").as_deref() == Ok("1") {
+            assert_eq!(all.len(), 3);
+        } else {
+            assert_eq!(all.len(), 6);
+            let children: Vec<_> = all
+                .iter()
+                .filter(|m| m.extra["parent_tool_use_id"] == "agent-call")
+                .collect();
+            assert_eq!(children.len(), 3);
+            assert!(children.iter().all(|m| m.extra["agent_id"] == "worker-1"));
+            assert_eq!(children[0].content, "Child briefing");
+            assert_eq!(children[0].extra["image_count"], 1);
+            assert_eq!(children[1].invocations[0].name, "Read");
+            assert_eq!(children[2].role, "tool");
+            assert_eq!(children[2].content, "Child tool output");
+            assert_eq!(children[2].extra["tool_use_id"], "read-1");
+        }
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let file = write(
+        temp.path(),
+        &json!([
+            {"type":"user","session_id":"run-1","parent_tool_use_id":"agent-call","agent_id":"worker-1",
+             "message":{"role":"user","content":[{"type":"image","source":{"type":"base64","data":"AA=="}},{"type":"text","text":"Child briefing"}]}},
+            {"type":"assistant","session_id":"run-1","parent_tool_use_id":"agent-call","agent_id":"worker-1",
+             "message":{"role":"assistant","content":[{"type":"tool_use","id":"read-1","name":"Read","input":{"file_path":"child.txt"}}]}},
+            {"type":"user","session_id":"run-1","parent_tool_use_id":"agent-call","agent_id":"worker-1",
+             "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"read-1","content":"Child tool output"}]}},
+            {"type":"user","session_id":"run-1","parent_tool_use_id":null,
+             "message":{"role":"user","content":"Root question"}},
+            {"type":"user","session_id":"run-1","parent_tool_use_id":null,
+             "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"agent-call","content":"Child completed"}]}},
+            result()
+        ]),
+    );
+    for setting in ["0", "1"] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "forwarded_subagent_events_keep_their_owner_and_respect_the_child_filter",
+            ])
+            .env(FIXTURE, &file)
+            .env("CASS_SKIP_SUBAGENTS", setting)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "CASS_SKIP_SUBAGENTS={setting}\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

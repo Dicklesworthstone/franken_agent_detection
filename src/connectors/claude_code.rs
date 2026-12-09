@@ -1061,6 +1061,12 @@ fn scan_claude_with_readers<R: BufRead>(
                         if output.as_ref().is_some_and(|run| !run.is_message(item)) {
                             continue;
                         }
+                        let child = output
+                            .as_ref()
+                            .and_then(|_| headless::Child::from_event(item));
+                        if skip && child.is_some() {
+                            continue;
+                        }
                         let message = item
                             .get("message")
                             .filter(|message| message.is_object())
@@ -1093,39 +1099,41 @@ fn scan_claude_with_readers<R: BufRead>(
                             .or_else(|| message.get("text"))
                             .or_else(|| item.get("content"))
                             .or_else(|| item.get("text"));
+                        let first = messages.len();
                         push_tool_results(content_val, created, &mut messages);
                         let (content_str, projected_extra) =
                             project_message(item, role, content_val);
 
-                        if content_str.trim().is_empty() {
-                            continue;
+                        if !content_str.trim().is_empty() {
+                            let mut invocations = content_val.map_or_else(Vec::new, |v| {
+                                extract_typed_tool_invocations(v, role == "assistant")
+                            });
+                            unwrap_skill_invocations(&mut invocations);
+
+                            messages.push(NormalizedMessage {
+                                idx: 0,
+                                role: indexed_role(item, role).to_owned(),
+                                author: message
+                                    .get("model")
+                                    .or_else(|| item.get("model"))
+                                    .and_then(Value::as_str)
+                                    .map(String::from),
+                                created_at: created,
+                                content: content_str,
+                                extra: if let Some(extra) = projected_extra {
+                                    extra
+                                } else if compact_message_extra {
+                                    ClaudeCodeConnector::compact_message_extra(item)
+                                } else {
+                                    item.clone()
+                                },
+                                invocations,
+                                snippets: Vec::new(),
+                            });
                         }
-
-                        let mut invocations = content_val.map_or_else(Vec::new, |v| {
-                            extract_typed_tool_invocations(v, role == "assistant")
-                        });
-                        unwrap_skill_invocations(&mut invocations);
-
-                        messages.push(NormalizedMessage {
-                            idx: 0,
-                            role: indexed_role(item, role).to_owned(),
-                            author: message
-                                .get("model")
-                                .or_else(|| item.get("model"))
-                                .and_then(Value::as_str)
-                                .map(String::from),
-                            created_at: created,
-                            content: content_str,
-                            extra: if let Some(extra) = projected_extra {
-                                extra
-                            } else if compact_message_extra {
-                                ClaudeCodeConnector::compact_message_extra(item)
-                            } else {
-                                item.clone()
-                            },
-                            invocations,
-                            snippets: Vec::new(),
-                        });
+                        if let Some(child) = child {
+                            child.annotate(&mut messages[first..]);
+                        }
                     }
                 }
                 if let Some(run) = &output {
@@ -1177,7 +1185,11 @@ fn scan_claude_with_readers<R: BufRead>(
             let title = custom_title.or(json_title).or_else(|| {
                 messages
                     .iter()
-                    .find(|m| m.role == "user")
+                    .find(|m| {
+                        m.role == "user"
+                            && (headless_result.is_none()
+                                || m.extra["parent_tool_use_id"].is_null())
+                    })
                     .map(|m| {
                         m.content
                             .lines()

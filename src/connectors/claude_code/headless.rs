@@ -11,6 +11,34 @@ pub(super) struct Output<'a> {
     result: &'a Value,
 }
 
+/// Child messages share the root session_id. The Agent tool call is the
+/// owning edge, including for tool results projected out of user envelopes.
+pub(super) struct Child<'a> {
+    parent_tool_use_id: &'a str,
+    agent_id: Option<&'a str>,
+}
+
+impl<'a> Child<'a> {
+    pub(super) fn from_event(event: &'a Value) -> Option<Self> {
+        let parent_tool_use_id = event["parent_tool_use_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())?;
+        Some(Self {
+            parent_tool_use_id,
+            agent_id: event["agent_id"].as_str().filter(|id| !id.is_empty()),
+        })
+    }
+
+    pub(super) fn annotate(&self, messages: &mut [NormalizedMessage]) {
+        for message in messages {
+            message.extra["parent_tool_use_id"] = self.parent_tool_use_id.into();
+            if let Some(id) = self.agent_id {
+                message.extra["agent_id"] = id.into();
+            }
+        }
+    }
+}
+
 impl<'a> Output<'a> {
     pub(super) fn parse(value: &'a Value) -> Option<Self> {
         let events = value.as_array().map_or(&[][..], Vec::as_slice);
