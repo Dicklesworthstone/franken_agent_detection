@@ -171,7 +171,10 @@ fn supports_home_mirror(store: &[&str]) -> bool {
                 | [".config", "claude-code" | "claude", "projects"]
                 | [".dsh" | ".continue" | ".clawdbot" | ".grok", "sessions"]
                 | [".prime", "agent", "sessions"]
-                | [".openhands" | ".openhands-state", "conversations"]
+                | [
+                    ".openhands" | ".openhands-state",
+                    "conversations" | "sessions" | "users"
+                ]
                 | [".vibe", "logs", "session"]
                 | [".kiro", "sessions"]
                 | [".kiro", "sessions", "cli"]
@@ -221,7 +224,10 @@ pub(super) fn resolve(container: &Path, source: &str, store: &[&str]) -> Option<
                 | [".qwen", "tmp"]
                 | [".kiro", "sessions"]
                 | [".kiro", "sessions", "cli"]
-                | [".openhands" | ".openhands-state", "conversations"]
+                | [
+                    ".openhands" | ".openhands-state",
+                    "conversations" | "sessions" | "users"
+                ]
                 | [".codex", "archived_sessions"]
                 | [".copilot", "session-state" | "history-session-state"]
                 | [".config", "gh-copilot"]

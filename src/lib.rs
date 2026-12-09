@@ -1376,6 +1376,8 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
         "openhands" => {
             maybe_push(&mut out, &[".openhands", "conversations"]);
             maybe_push(&mut out, &[".openhands"]);
+            maybe_push(&mut out, &[".openhands-state", "sessions"]);
+            maybe_push(&mut out, &[".openhands-state", "users"]);
         }
         "omp" => {
             // Use the scanner's profile-aware root policy even in a
@@ -2207,6 +2209,8 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
                 "openhands" => vec![
                     tilde(&[".openhands", "conversations"]),
                     tilde(&[".openhands"]),
+                    tilde(&[".openhands-state", "sessions"]),
+                    tilde(&[".openhands-state", "users"]),
                 ],
                 "omp" => vec![
                     // Oh My Pi (`omp`, https://omp.sh) canonical stores; the

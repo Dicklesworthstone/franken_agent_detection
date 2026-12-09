@@ -791,8 +791,16 @@ count are returned. Consumer cancellation stops immediately. Their boundary
 APIs keep the streaming fallback so later metadata creation cannot be hidden
 by a transcript-only completion receipt.
 
+OpenHands V0 stores local sessions under `~/.openhands/sessions/<id>` and
+server histories under `users/<user>/conversations/<id>` in the same store.
+The connector also recognizes the `.openhands-state` mount. It reads
+`events/<number>.json` in numeric order, takes the title from `metadata.json`
+when available, and preserves user prompts, agent answers and tool results.
+Numeric causes link results to their originating actions, including sessions
+that predate model-issued tool call identifiers.
+
 OpenHands accepts conversation directories, `events` directories, individual
-event files, and `base_state.json` watch events. New events, metadata updates,
+event files, and `base_state.json` (SDK) or `metadata.json` (V0) watch events. New events, metadata updates,
 directory membership changes, and targeted deletion events refresh the complete
 owning conversation. Each scan selects its event list once before parsing.
 Selected event I/O failures discard the incomplete conversation; healthy
@@ -810,7 +818,7 @@ workspace rewrite. Physical directory aliases and overlapping selections do
 not duplicate messages. Missing, foreign, malformed or symlinked selections
 do not import unrelated histories from their transport directory.
 
-OpenHands reconstruction follows the saved `leaf_event_id`, parent links, and
+OpenHands SDK reconstruction follows the saved `leaf_event_id`, parent links, and
 deliberately empty heads. Rewinds and alternate roots no longer merge abandoned
 branches into the visible conversation. Damaged native event files retain their
 filename-derived ancestry; duplicate IDs or cyclic active ancestry request a
