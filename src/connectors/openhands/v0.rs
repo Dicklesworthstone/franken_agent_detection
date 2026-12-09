@@ -1,4 +1,4 @@
-//! OpenHands V0's local FileStore uses a linear stream, independent of SDK heads.
+//! `OpenHands` V0's local `FileStore` uses a linear stream, independent of SDK heads.
 //! Storage paths and envelopes follow OpenHands/OpenHands 0.59.0,
 //! `openhands/storage/locations.py` and `openhands/events/serialization/event.py`.
 
@@ -10,8 +10,8 @@ use serde_json::{Map, Value, json};
 
 use super::{
     ConversationSelection, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
-    OpenHandsConnector, attach_observation_to_action, env_path_nonempty, parse_event_timestamp,
-    unwrap_skill_invocations, update_time_bounds,
+    OpenHandsConnector, ScanRoot, attach_observation_to_action, env_path_nonempty,
+    parse_event_timestamp, unwrap_skill_invocations, update_time_bounds,
 };
 
 pub(super) fn store_base(path: &Path) -> bool {
@@ -34,7 +34,7 @@ pub(super) fn session_dir(directory: &Path) -> bool {
         let Some(users) = parent.parent().and_then(Path::parent) else {
             return false;
         };
-        if !users.file_name().is_some_and(|name| name == "users") {
+        if users.file_name().is_none_or(|name| name != "users") {
             return false;
         }
         users
@@ -102,7 +102,7 @@ fn tool_arguments(kind: &str, args: &Value) -> Option<Value> {
 }
 
 #[derive(Default)]
-struct Timeline {
+pub(super) struct Timeline {
     messages: Vec<NormalizedMessage>,
     action_index: HashMap<String, usize>,
     action_calls: HashMap<u64, String>,
@@ -244,7 +244,7 @@ impl Timeline {
         })
     }
 
-    fn push(&mut self, event: &Value, id: u64) {
+    pub(super) fn push(&mut self, event: &Value, id: u64) {
         if event.get("id").and_then(Value::as_u64) != Some(id)
             || event.pointer("/args/hidden").and_then(Value::as_bool) == Some(true)
             || event.pointer("/extras/hidden").and_then(Value::as_bool) == Some(true)
@@ -284,39 +284,55 @@ pub(super) fn parse(
             timeline.push(&event, id);
         }
     }
-    if timeline.messages.is_empty() {
-        return Ok(None);
-    }
-    crate::types::reindex_messages(&mut timeline.messages);
-    let title = metadata
-        .and_then(|value| text_at(value, "/title"))
-        .map(str::to_owned)
-        .or_else(|| {
-            timeline
-                .messages
+    let external_id = OpenHandsConnector::conversation_id(
+        &selected.directory,
+        None,
+        selected.original_id.as_deref(),
+    );
+    Ok(timeline.conversation(
+        &selected.root,
+        files[0].clone(),
+        external_id,
+        metadata.and_then(|value| text_at(value, "/title")),
+        "openhands-v0",
+    ))
+}
+
+impl Timeline {
+    pub(super) fn conversation(
+        mut self,
+        root: &ScanRoot,
+        source_path: PathBuf,
+        external_id: Option<String>,
+        title: Option<&str>,
+        format: &str,
+    ) -> Option<NormalizedConversation> {
+        if self.messages.is_empty() {
+            return None;
+        }
+        crate::types::reindex_messages(&mut self.messages);
+        let title = title.map(str::to_owned).or_else(|| {
+            self.messages
                 .iter()
                 .find(|message| message.role == "user")
-                .or_else(|| timeline.messages.first())?
+                .or_else(|| self.messages.first())?
                 .content
                 .lines()
                 .next()
                 .map(|line| line.chars().take(100).collect())
         });
-    let mut conversation = NormalizedConversation {
-        agent_slug: "openhands".to_owned(),
-        external_id: OpenHandsConnector::conversation_id(
-            &selected.directory,
-            None,
-            selected.original_id.as_deref(),
-        ),
-        title,
-        workspace: timeline.workspace,
-        source_path: files[0].clone(),
-        started_at: timeline.started_at,
-        ended_at: timeline.ended_at,
-        metadata: json!({"source":"openhands", "format":"openhands-v0"}),
-        messages: timeline.messages,
-    };
-    selected.root.apply_workspace_rewrite(&mut conversation);
-    Ok(Some(conversation))
+        let mut conversation = NormalizedConversation {
+            agent_slug: "openhands".to_owned(),
+            external_id,
+            title,
+            workspace: self.workspace,
+            source_path,
+            started_at: self.started_at,
+            ended_at: self.ended_at,
+            metadata: json!({"source":"openhands", "format":format}),
+            messages: self.messages,
+        };
+        root.apply_workspace_rewrite(&mut conversation);
+        Some(conversation)
+    }
 }

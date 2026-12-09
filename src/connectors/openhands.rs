@@ -1,6 +1,6 @@
 //! `OpenHands` connector.
 //!
-//! The V0 FileStore saves numbered action and observation files under
+//! The V0 `FileStore` saves numbered action and observation files under
 //! `sessions/<id>/events` or `users/<user>/conversations/<id>/events`.
 //! Newer SDK versions persist each conversation as a directory under
 //! `~/.openhands/conversations/<conversation-id>/` containing:
@@ -43,6 +43,7 @@ use walkdir::WalkDir;
 
 mod history;
 mod sdk_events;
+mod trajectory;
 mod v0;
 
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
@@ -306,24 +307,29 @@ impl OpenHandsConnector {
             // Preserve explicit local contexts and the native override's
             // precedence. Qualified remote containers are resolved below.
             let d = &ctx.data_dir;
-            let looks_like_base = d.join("conversations").is_dir()
+            let looks_like_base = (d.is_file()
+                && d.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json")))
+                || d.join("conversations").is_dir()
                 || (v0::store_base(d) && (d.join("sessions").is_dir() || d.join("users").is_dir()))
                 || (d.parent().is_some_and(v0::store_base)
                     && d.file_name()
                         .is_some_and(|name| name == "sessions" || name == "users"))
                 || d.file_name().is_some_and(|n| n == "conversations")
                 || Self::targeted_conversation_dir(d).is_some();
-            if let Some(explicit) = env_path_nonempty("CASS_OPENHANDS_DATA_ROOT") {
-                vec![ScanRoot::local(explicit)]
-            } else if looks_like_base {
-                vec![ScanRoot::local(d.clone())]
-            } else {
-                let home = dirs::home_dir().unwrap_or_default();
-                [".openhands", ".openhands-state"]
-                    .iter()
-                    .map(|name| ScanRoot::local(home.join(name)))
-                    .collect()
-            }
+            env_path_nonempty("CASS_OPENHANDS_DATA_ROOT").map_or_else(
+                || {
+                    if looks_like_base {
+                        return vec![ScanRoot::local(d.clone())];
+                    }
+                    let home = dirs::home_dir().unwrap_or_default();
+                    [".openhands", ".openhands-state"]
+                        .iter()
+                        .map(|name| ScanRoot::local(home.join(name)))
+                        .collect()
+                },
+                |explicit| vec![ScanRoot::local(explicit)],
+            )
         } else {
             ctx.scan_roots.clone()
         };
@@ -1172,6 +1178,13 @@ fn scan_openhands_with_callback(
     let excluded_paths = excluded_scan_paths_from_env()?;
     let mut first_read_error: Option<anyhow::Error> = None;
     let mut read_failure_count = 0_usize;
+    let mut record_failure = |path: &Path, error: anyhow::Error| {
+        read_failure_count = read_failure_count.saturating_add(1);
+        tracing::warn!(conversation = %path.display(), error = %error, "openhands: skipping unreadable selected conversation");
+        if first_read_error.is_none() {
+            first_read_error = Some(error);
+        }
+    };
     for selected in OpenHandsConnector::conversation_sources(ctx, &excluded_paths) {
         let parsed = selected
             .selected_event_files(ctx.since_ts, &excluded_paths)
@@ -1204,15 +1217,21 @@ fn scan_openhands_with_callback(
             Err(error) => Err(error),
         };
         if let Err(error) = result {
-            read_failure_count = read_failure_count.saturating_add(1);
-            tracing::warn!(
-                conversation = %selected.directory.display(),
-                error = %error,
-                "openhands: skipping unreadable selected conversation"
-            );
-            if first_read_error.is_none() {
-                first_read_error = Some(error);
+            record_failure(&selected.directory, error);
+        }
+    }
+    for selected in trajectory::selections(ctx, &excluded_paths) {
+        let path = &selected.source.source_path;
+        match selected.read(ctx) {
+            Ok(Some((conversation, snapshot))) => {
+                on_conversation(conversation)
+                    .with_context(|| format!("emit OpenHands trajectory {}", path.display()))?;
+                if let Err(error) = selected.check(&snapshot) {
+                    record_failure(path, error);
+                }
             }
+            Ok(None) => {}
+            Err(error) => record_failure(path, error),
         }
     }
 
@@ -1271,6 +1290,13 @@ fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         }
     }
 
+    for selected in trajectory::selections(ctx, &excluded_paths) {
+        if !seen.contains(&dedupe_path_key(&selected.source.source_path))
+            && selected.read(ctx)?.is_some()
+        {
+            out.push(selected.source);
+        }
+    }
     Ok(out)
 }
 

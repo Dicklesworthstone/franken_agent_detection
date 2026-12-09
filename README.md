@@ -799,6 +799,12 @@ when available, and preserves user prompts, agent answers and tool results.
 Numeric causes link results to their originating actions, including sessions
 that predate model-issued tool call identifiers.
 
+The V0 CLI can also write the full trajectory to a JSON file using
+`save_trajectory_path`. Select that file directly to import it. The reader
+validates the entire event array and identifies OpenHands from its versioned
+system action or native tool-call metadata. The exported array carries no
+conversation ID, so the file supplies its source identity.
+
 OpenHands accepts conversation directories, `events` directories, individual
 event files, and `base_state.json` (SDK) or `metadata.json` (V0) watch events. New events, metadata updates,
 directory membership changes, and targeted deletion events refresh the complete

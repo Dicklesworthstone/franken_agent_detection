@@ -1,4 +1,4 @@
-//! Replay the native OpenHands 0.59 FileStore through public connector APIs.
+//! Replay the native `OpenHands` 0.59 `FileStore` through public connector APIs.
 #![cfg(feature = "connectors")]
 
 use std::fs;
