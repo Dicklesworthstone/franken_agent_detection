@@ -22,14 +22,12 @@ impl Section {
     fn emit(self, body: &str, messages: &mut Vec<NormalizedMessage>) {
         let text = body.trim_matches('\n');
         let mut invocations = Vec::new();
+        let mut created_at = None;
         let mut extra = json!({});
         let (role, author, content) = match self {
             Self::User => {
-                let content = text
-                    .trim()
-                    .strip_prefix("<user_query>")
-                    .and_then(|query| query.strip_suffix("</user_query>"))
-                    .map_or(text, str::trim);
+                let (content, timestamp) = super::prompt::unwrap(text).unwrap_or((text, None));
+                created_at = timestamp;
                 ("user", None, content.to_owned())
             }
             Self::Assistant => ("assistant", None, text.to_owned()),
@@ -72,7 +70,7 @@ impl Section {
                 idx: 0,
                 role: role.to_owned(),
                 author,
-                created_at: None,
+                created_at,
                 content,
                 extra,
                 invocations,

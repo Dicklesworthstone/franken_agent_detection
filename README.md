@@ -417,6 +417,11 @@ Flat `agent-transcripts/<id>.txt` sessions retain prompts, replies, visible
 reasoning, tool calls with their recorded arguments, and tool output. When
 both formats are selected for the same session in one project, JSONL takes
 precedence. Selecting the text file itself reads its original history.
+Cursor's native user prompt wrapper supplies the searchable prompt and title.
+When the wrapper carries a local time and UTC offset, the connector dates the
+user message to that recorded minute. Explicit message timestamps take priority.
+Session bounds use recorded message times and fall back to file modification
+time when none are available.
 Child conversations use `<parent>/subagents/<child>` identities and retain the
 native child and parent IDs, so a divergent top-level copy or a same-named child
 under another parent stays independent. Exact files, selected subtrees, and

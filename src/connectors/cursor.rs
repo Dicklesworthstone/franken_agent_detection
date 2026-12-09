@@ -29,6 +29,7 @@
 )]
 
 mod agent_transcripts;
+mod prompt;
 mod storage_roots;
 mod text_transcript;
 
@@ -1475,23 +1476,25 @@ impl CursorConnector {
         let content_val = rec
             .pointer("/message/content")
             .or_else(|| rec.get("content"));
-        let (content, invocations) = content_val.map_or_else(
-            || (String::new(), Vec::new()),
-            |v| {
-                (
-                    flatten_content(v),
-                    extract_invocations_from_content_blocks(v),
-                )
+        let (content, prompt_time) = content_val.map_or_else(
+            || (String::new(), None),
+            |value| {
+                if role == "user" {
+                    prompt::content(value)
+                } else {
+                    (flatten_content(value), None)
+                }
             },
         );
+        let invocations =
+            content_val.map_or_else(Vec::new, extract_invocations_from_content_blocks);
 
-        // No per-message timestamp in the documented shape; use one defensively
-        // if a future/real record carries it.
-        let created_at = rec
+        let explicit_time = rec
             .get("timestamp")
             .or_else(|| rec.get("createdAt"))
             .or_else(|| rec.get("created_at"))
             .and_then(parse_timestamp);
+        let created_at = explicit_time.or(prompt_time);
 
         if content.trim().is_empty() && invocations.is_empty() {
             return None;
