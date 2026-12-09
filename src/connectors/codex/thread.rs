@@ -12,6 +12,7 @@ pub(super) fn skip_subagents() -> bool {
 
 pub(super) struct Owner {
     pub(super) is_subagent: bool,
+    history_start_ordinal: Option<u64>,
     metadata: Value,
 }
 
@@ -61,9 +62,28 @@ impl Owner {
                 metadata["agent_role"] = role.into();
             }
         }
+        // Only paginated rollouts have producer-assigned record ordinals.
+        let history_start_ordinal = match payload["history_mode"].as_str() {
+            Some("paginated") => payload["subagent_history_start_ordinal"].as_u64(),
+            _ => None,
+        };
+        if let Some(start) = history_start_ordinal {
+            metadata["subagent_history_start_ordinal"] = start.into();
+        }
         Some(Self {
             is_subagent,
+            history_start_ordinal,
             metadata,
+        })
+    }
+
+    /// The paginated projector requires a record ordinal and omits the
+    /// persisted parent prefix from the child's own turns and realtime history.
+    pub(super) fn excludes_record(&self, record: &Value) -> bool {
+        self.history_start_ordinal.is_some_and(|start| {
+            record["ordinal"]
+                .as_u64()
+                .is_none_or(|ordinal| ordinal < start)
         })
     }
 

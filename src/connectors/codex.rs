@@ -808,6 +808,15 @@ fn scan_codex_with_hooks(
                         }
                         continue;
                     }
+                    // A paginated worker can carry its parent's messages, tools, usage
+                    // and routing records before its own first ordinal. Keep those
+                    // out of every projection, including title and accounting.
+                    if native_thread
+                        .as_ref()
+                        .is_some_and(|owner| owner.excludes_record(&val))
+                    {
+                        continue;
+                    }
                     let entry_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let created = val.get("timestamp").and_then(parse_timestamp);
                     // Mail metadata applies only to the immediately following delivery.
