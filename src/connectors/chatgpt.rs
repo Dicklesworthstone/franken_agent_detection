@@ -49,8 +49,10 @@
     clippy::unreadable_literal
 )]
 
+mod export_reader;
 #[cfg(feature = "chatgpt-zip")]
 mod export_zip;
+use export_reader::ExportInput;
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -115,7 +117,7 @@ enum Selection {
 }
 
 struct ValidatedExport {
-    bytes: Vec<u8>,
+    input: ExportInput<fs::File>,
     reserved_ids: HashSet<String>,
 }
 
@@ -1221,30 +1223,31 @@ impl ChatGptConnector {
         })
     }
 
-    fn read_export(path: &Path) -> Result<ValidatedExport> {
-        let Some(bytes) =
-            read_capped_bytes(path).with_context(|| format!("read {}", path.display()))?
-        else {
-            anyhow::bail!(
-                "ChatGPT export exceeds the 100 MiB read limit: {}",
-                path.display()
-            );
-        };
-
+    fn read_export(path: &Path, snapshot: &SourceSnapshot) -> Result<ValidatedExport> {
+        let file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let size = file.metadata()?.len();
+        let mut input = ExportInput::open(file, size, export_reader::configured_limit()?)?;
         let mut reserved_ids = HashSet::new();
-        Self::validate_export(&bytes, &mut reserved_ids)
+        Self::validate_export(&mut input, &mut reserved_ids)
             .with_context(|| format!("parse ChatGPT export {}", path.display()))?;
+        if input.streamed() {
+            snapshot.check(path)?;
+            input.rewind()?;
+        }
         Ok(ValidatedExport {
-            bytes,
+            input,
             reserved_ids,
         })
     }
 
-    fn validate_export(bytes: &[u8], reserved_ids: &mut HashSet<String>) -> Result<()> {
+    fn validate_export<R: std::io::Read>(
+        input: &mut ExportInput<R>,
+        reserved_ids: &mut HashSet<String>,
+    ) -> Result<()> {
         // Validate and reserve provider IDs before delivery: a later explicit
         // ID must not collide with an earlier generated fallback. Each Value
         // is discarded before reading the next, never collected as a corpus.
-        Self::visit_export_values(bytes, &mut |value, index| {
+        input.visit(&mut |value, index| {
             if !value.get("mapping").is_some_and(Value::is_object)
                 && !value.get("messages").is_some_and(Value::is_array)
             {
@@ -1259,13 +1262,15 @@ impl ChatGptConnector {
         })
     }
 
-    fn emit_export(
+    fn emit_export<R: std::io::Read>(
         path: &Path,
-        bytes: &[u8],
+        input: &mut ExportInput<R>,
         reserved_ids: &mut HashSet<String>,
         member: Option<&str>,
+        snapshot: &SourceSnapshot,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
-    ) -> Result<usize> {
+        defer: &mut dyn FnMut(&Path, anyhow::Error),
+    ) -> Result<Option<usize>> {
         let identity = Self::source_identity(path);
         let mut source_key = BASE64_URL_SAFE_NO_PAD.encode(identity.as_os_str().as_encoded_bytes());
         if let Some(member) = member {
@@ -1273,7 +1278,9 @@ impl ChatGptConnector {
             source_key.push_str(member);
         }
         let mut emitted = 0;
-        Self::visit_export_values(bytes, &mut |value, index| {
+        let mut sink_error = None;
+        let streaming = input.streamed();
+        let result = input.visit(&mut |value, index| {
             let Some(mut conversation) = Self::project_conversation(&value, path, false) else {
                 return Ok(());
             };
@@ -1295,11 +1302,35 @@ impl ChatGptConnector {
             if let Some(member) = member {
                 conversation.metadata["export_member"] = Value::from(member);
             }
-            on_conversation(conversation)?;
+            if streaming {
+                snapshot.check(path)?;
+            }
+            if let Err(error) = on_conversation(conversation) {
+                sink_error = Some(error);
+                anyhow::bail!("ChatGPT export consumer stopped");
+            }
             emitted += 1;
             Ok(())
-        })?;
-        Ok(emitted)
+        });
+        if let Some(error) = sink_error {
+            return Err(error);
+        }
+        match result.and_then(|()| {
+            if streaming {
+                snapshot.check(path)
+            } else {
+                Ok(())
+            }
+        }) {
+            Ok(()) => Ok(Some(emitted)),
+            Err(error) => {
+                defer(
+                    path,
+                    error.context(format!("read ChatGPT export {}", path.display())),
+                );
+                Ok(None)
+            }
+        }
     }
 
     fn extract_message_invocations(
@@ -1490,20 +1521,26 @@ impl Connector for ChatGptConnector {
             };
             let emitted = match format {
                 SourceFormat::Export => {
-                    let mut export = match Self::read_export(&path) {
+                    let mut export = match Self::read_export(&path, &snapshot) {
                         Ok(export) => export,
                         Err(error) => {
                             defer(&path, error);
                             return Ok(());
                         }
                     };
-                    Self::emit_export(
+                    let Some(count) = Self::emit_export(
                         &path,
-                        &export.bytes,
+                        &mut export.input,
                         &mut export.reserved_ids,
                         None,
+                        &snapshot,
                         &mut deliver,
+                        &mut defer,
                     )?
+                    else {
+                        return Ok(());
+                    };
+                    count
                 }
                 #[cfg(feature = "chatgpt-zip")]
                 SourceFormat::Archive => {
@@ -1533,8 +1570,7 @@ impl Connector for ChatGptConnector {
                     }
                 }
             };
-            // Delivery uses an in-memory snapshot. Replacing the file with a
-            // same-size copy during a callback must not certify the new file.
+            // A receipt certifies the exact source observed before delivery.
             if snapshot.check(&path).is_ok() {
                 hooks.complete(&SourceCompletion {
                     source: discovered,

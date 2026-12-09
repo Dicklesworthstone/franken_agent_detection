@@ -2,14 +2,14 @@
 //! shards in place and leave account details, attachments and viewers unopened.
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::BufReader;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use zip::ZipArchive;
 
+use super::export_reader::{self, ExportInput};
 use super::{ChatGptConnector, NormalizedConversation, SourceSnapshot};
-use crate::connectors::utils::MAX_SCAN_FILE_BYTES;
 
 type Archive = ZipArchive<BufReader<File>>;
 
@@ -47,7 +47,11 @@ pub(super) fn admitted(path: &Path) -> bool {
     open(path).is_ok_and(|candidate| candidate.is_some())
 }
 
-fn read_member(archive: &mut Archive, name: &str) -> Result<Vec<u8>> {
+fn read_member<'a>(
+    archive: &'a mut Archive,
+    name: &str,
+    limit: u64,
+) -> Result<ExportInput<zip::read::ZipFile<'a, BufReader<File>>>> {
     let options = zip::ZipReadOptions::new().enforce_header_consistency(true);
     let member = archive.by_name_with_options(name, options)?;
     ensure!(
@@ -55,19 +59,7 @@ fn read_member(archive: &mut Archive, name: &str) -> Result<Vec<u8>> {
         "conversation member must be a regular file"
     );
     let size = member.size();
-    ensure!(
-        size <= MAX_SCAN_FILE_BYTES,
-        "conversation member exceeds the 100 MiB read limit"
-    );
-    let mut bytes = Vec::new();
-    member
-        .take(MAX_SCAN_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 == size,
-        "conversation member does not match its declared size"
-    );
-    Ok(bytes)
+    ExportInput::open(member, size, limit)
 }
 
 pub(super) fn scan(
@@ -76,20 +68,22 @@ pub(super) fn scan(
     deliver: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     defer: &mut dyn FnMut(&Path, anyhow::Error),
 ) -> Result<Option<usize>> {
-    // Validate every shard before the first callback. Only one decompressed
-    // shard is resident at a time, including for archives larger than 100 MiB.
+    // Validate every shard before the first callback. Reopening members lets
+    // large shards stream both passes without extracting them to disk.
     let validated = (|| -> Result<_> {
         let (mut archive, members) = open(path)?.context("ChatGPT ZIP contents changed")?;
+        let limit = export_reader::configured_limit()?;
         let mut ids = HashSet::new();
         for name in &members {
-            let bytes = read_member(&mut archive, name).with_context(|| format!("read {name}"))?;
-            ChatGptConnector::validate_export(&bytes, &mut ids)
+            let mut input =
+                read_member(&mut archive, name, limit).with_context(|| format!("read {name}"))?;
+            ChatGptConnector::validate_export(&mut input, &mut ids)
                 .with_context(|| format!("parse {name}"))?;
         }
         snapshot.check(path)?;
-        Ok((archive, members, ids))
+        Ok((archive, members, ids, limit))
     })();
-    let (mut archive, members, mut ids) = match validated {
+    let (mut archive, members, mut ids, limit) = match validated {
         Ok(validated) => validated,
         Err(error) => {
             defer(
@@ -101,11 +95,11 @@ pub(super) fn scan(
     };
     let mut emitted = 0;
     for name in &members {
-        let bytes = match read_member(&mut archive, name).and_then(|bytes| {
+        let mut input = match read_member(&mut archive, name, limit).and_then(|input| {
             snapshot.check(path)?;
-            Ok(bytes)
+            Ok(input)
         }) {
-            Ok(bytes) => bytes,
+            Ok(input) => input,
             Err(error) => {
                 defer(
                     path,
@@ -114,7 +108,19 @@ pub(super) fn scan(
                 return Ok(None);
             }
         };
-        emitted += ChatGptConnector::emit_export(path, &bytes, &mut ids, Some(name), deliver)?;
+        let Some(count) = ChatGptConnector::emit_export(
+            path,
+            &mut input,
+            &mut ids,
+            Some(name),
+            snapshot,
+            deliver,
+            defer,
+        )?
+        else {
+            return Ok(None);
+        };
+        emitted += count;
     }
     Ok(Some(emitted))
 }

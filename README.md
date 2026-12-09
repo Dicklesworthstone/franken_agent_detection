@@ -887,7 +887,7 @@ itself as an exact local or mirrored file. The importer recognizes a root export
 viewer and conversation JSON files, validates every shard before delivery, and
 records one completion for the entire archive. Each conversation records its
 member filename in `metadata.export_member`. Attachments and account files stay
-unopened. Each decompressed conversation shard has its own 100 MiB limit.
+unopened. The export size limit applies separately to each decompressed conversation shard.
 
 Mapping-based ChatGPT histories preserve regenerated replies. Each searchable
 message carries its mapping identity in `extra.cass.node_id` and its parent in
@@ -899,9 +899,11 @@ of order.
 
 Exports use the same message, voice-transcript and tool normalization as native
 history. Provider conversation IDs are retained; missing IDs get deterministic,
-source-qualified fallbacks. The 100 MiB limit applies to the complete raw file.
-The importer validates the array before delivery, then emits one conversation
-at a time without retaining the normalized corpus. One completion receipt covers
+source-qualified fallbacks. The default size limit is 100 MiB per loose file or decompressed ZIP shard.
+For larger account exports, set `CASS_CHATGPT_EXPORT_MAX_BYTES` to a positive byte count
+(for example, `1073741824` for 1 GiB). Files and shards above 100 MiB are streamed
+one conversation at a time, with a 100 MiB limit per conversation. The importer validates
+the complete file or all selected ZIP shards before delivering the first conversation. One completion receipt covers
 the whole unchanged export after all callbacks succeed; valid empty exports
 complete with zero conversations. Malformed exports and callback failures return
 an error without a completion receipt.
