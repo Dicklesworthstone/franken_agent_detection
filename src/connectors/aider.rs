@@ -24,9 +24,10 @@ use super::scan::{
 };
 use super::source_read::{SourceFailures, SourceSnapshot};
 use super::utils::{
-    excluded_scan_paths_from_env, path_is_excluded, read_capped, unwrap_skill_invocations,
+    excluded_scan_paths_from_env, path_is_excluded, read_capped, source_file_modified_since,
+    unwrap_skill_invocations,
 };
-use super::{Connector, file_modified_since, franken_detection_for_connector};
+use super::{Connector, franken_detection_for_connector};
 use crate::types::{
     DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
 };
@@ -293,7 +294,9 @@ impl AiderConnector {
         let mut roots: Vec<ScanRoot> = Vec::new();
 
         let mut add_root = |root: ScanRoot| {
-            if !roots.iter().any(|existing| existing.path == root.path) {
+            if !roots.iter().any(|existing| {
+                existing.path == root.path && existing.origin.source_id == root.origin.source_id
+            }) {
                 roots.push(root);
             }
         };
@@ -357,19 +360,24 @@ impl AiderConnector {
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let configured = crate::aider_env_history_file();
-        let mut roots = Self::source_roots(ctx, configured.as_deref());
-        // A narrower watch (including an exact file) owns its origin and
-        // workspace mapping even when its directory alias is longer.
-        roots.sort_by_cached_key(|root| {
-            let resolved = fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
+        let mut roots: Vec<_> = Self::source_roots(ctx, configured.as_deref())
+            .into_iter()
+            .map(|root| {
+                let scope = fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
+                (scope, root)
+            })
+            .collect();
+        // A narrow watch owns its files ahead of overlapping ancestors. Several
+        // sources can deliberately assign distinct origins to that same mount.
+        roots.sort_by_cached_key(|(scope, root)| {
             (
-                std::cmp::Reverse(resolved.components().count()),
+                std::cmp::Reverse(scope.components().count()),
                 root.path.clone(),
             )
         });
-        let mut seen = std::collections::HashSet::new();
+        let mut owners = std::collections::HashMap::new();
         let mut sources = Vec::new();
-        for root in roots {
+        for (scope, root) in &roots {
             if path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
@@ -380,16 +388,21 @@ impl AiderConnector {
             };
             for path in Self::find_chat_files(&[&root.path], named_file) {
                 if path_is_excluded(&path, &excluded_paths)
-                    || !file_modified_since(&path, ctx.since_ts)
+                    || !source_file_modified_since(&path, ctx.since_ts, &root.origin)
                 {
                     continue;
                 }
                 let identity = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                if seen.insert(identity) {
+                let (owner, origins) = owners
+                    .entry(identity)
+                    .or_insert_with(|| (scope.as_path(), Vec::new()));
+                let source_id = root.origin.source_id.as_str();
+                if *owner == scope.as_path() && !origins.contains(&source_id) {
+                    origins.push(source_id);
                     sources.push(
                         DiscoveredSourceFile::new(
                             "aider",
-                            &root,
+                            root,
                             path,
                             DiscoveredSourceRole::PrimarySessionLog,
                             true,
@@ -399,7 +412,11 @@ impl AiderConnector {
                 }
             }
         }
-        sources.sort_by(|a, b| a.source_path.cmp(&b.source_path));
+        sources.sort_by(|a, b| {
+            a.source_path
+                .cmp(&b.source_path)
+                .then_with(|| a.origin.source_id.cmp(&b.origin.source_id))
+        });
         Ok(sources)
     }
 }
@@ -469,6 +486,9 @@ impl Connector for AiderConnector {
                 continue;
             }
             if let Some((text, mtime)) = parsed {
+                let owner = ctx.scan_roots.iter().find(|root| {
+                    root.path == discovered.scan_root && root.origin == discovered.origin
+                });
                 let mut count = 0;
                 for run in history_runs(text.trim_start_matches('\u{feff}')) {
                     let mut conv = run.conversation(
@@ -477,7 +497,10 @@ impl Connector for AiderConnector {
                         mtime,
                         discovered.origin.is_remote(),
                     );
-                    ctx.apply_workspace_rewrite_for_path(&discovered.scan_root, &mut conv);
+                    conv.metadata["origin"] = json!(discovered.origin);
+                    if let Some(root) = owner {
+                        root.apply_workspace_rewrite(&mut conv);
+                    }
                     on_conversation(conv)?;
                     count += 1;
                     if let Err(error) = snapshot.check(&discovered.source_path) {
