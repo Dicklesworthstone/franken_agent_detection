@@ -25,6 +25,7 @@
 #[cfg(feature = "connectors")]
 pub mod connectors;
 mod copilot_roots;
+mod cursor_roots;
 mod devin_roots;
 mod hermes_roots;
 mod mcode_paths;
@@ -654,11 +655,14 @@ fn env_override_roots(slug: &str) -> Option<Vec<PathBuf>> {
             Some(std::iter::once(global).chain(project).collect())
         }
         "cursor" => {
-            let projects = read_path("CASS_CURSOR_PROJECTS_ROOT")?;
-            let mut roots: Vec<_> = projects.is_dir().then_some(projects).into_iter().collect();
-            // The projects override replaces Agent transcripts, but Composer
-            // remains an independent store. Do not fall back to ~/.cursor
-            // when the configured transcript directory is missing.
+            let projects = read_path("CASS_CURSOR_PROJECTS_ROOT");
+            if projects.is_none() && cursor_roots::cli_config_override().is_none() {
+                return None;
+            }
+            // Replacing the CLI chat store and replacing IDE Agent transcripts
+            // are independent. A broad ~/.cursor probe would revive old chats.
+            let projects = projects.or_else(|| home_join(&[".cursor", "projects"]));
+            let mut roots: Vec<_> = projects.filter(|p| p.is_dir()).into_iter().collect();
             let agent_home = home_join(&[".cursor"]);
             for root in default_probe_roots(slug) {
                 if Some(&root) != agent_home.as_ref() && !roots.contains(&root) {
@@ -1132,6 +1136,11 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
         }
         "cursor" => {
             maybe_push(&mut out, &[".cursor"]);
+            if let Some(chats) = cursor_roots::cli_config_dir().map(|dir| dir.join("chats"))
+                && chats.is_dir()
+            {
+                out.push(chats);
+            }
             maybe_push(&mut out, &[".config", "Cursor"]);
             maybe_push(&mut out, &[".config", "Cursor", "User"]);
             maybe_push(
