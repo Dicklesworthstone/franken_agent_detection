@@ -159,7 +159,7 @@ fn resolve(root: &ScanRoot, source: &str) -> Vec<SessionRoot> {
     roots
 }
 
-fn supported_file(path: &Path) -> bool {
+pub(super) fn supported_file(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| matches!(extension, "jsonl" | "json" | "claude"))

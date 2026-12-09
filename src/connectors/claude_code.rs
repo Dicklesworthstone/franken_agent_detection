@@ -19,6 +19,7 @@ use super::{
 };
 use crate::types::{DetectionResult, NormalizedConversation, NormalizedMessage};
 
+mod headless;
 mod local_sources;
 mod mirror;
 mod server_tools;
@@ -250,6 +251,7 @@ impl ClaudeCodeConnector {
             let path = &ctx.data_dir;
             if profile(path)
                 || projects(path).is_some()
+                || (!path.is_dir() && mirror::supported_file(path))
                 || Self::path_is_desktop_sidecar(path)
                 || path.join("projects").is_dir()
             {
@@ -844,6 +846,7 @@ fn scan_claude_with_readers<R: BufRead>(
             let mut custom_title: Option<String> = None;
             let mut permission_mode: Option<String> = None;
             let mut source_kind = "claude_code";
+            let mut headless_result = None;
 
             if ext == Some("jsonl") {
                 let reader = match open_jsonl(&path) {
@@ -1037,8 +1040,27 @@ fn scan_claude_with_readers<R: BufRead>(
                     .or(sidecar_last_activity_at);
                 ended_at = ended_at.or(sidecar_last_activity_at).or(sidecar_created_at);
 
-                if let Some(arr) = val.get("messages").and_then(|m| m.as_array()) {
+                let output = headless::Output::parse(&val);
+                let items = if let Some(run) = &output {
+                    source_kind = "claude_code_headless";
+                    session_id = Some(run.id.to_owned());
+                    workspace = run.init.and_then(|v| v["cwd"].as_str()).map(PathBuf::from);
+                    permission_mode = run
+                        .init
+                        .and_then(|v| v["permissionMode"].as_str())
+                        .map(str::to_owned);
+                    headless_result = Some(run.metadata());
+                    Some(run.events)
+                } else {
+                    val.get("messages")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                };
+                if let Some(arr) = items {
                     for item in arr {
+                        if output.as_ref().is_some_and(|run| !run.is_message(item)) {
+                            continue;
+                        }
                         let message = item
                             .get("message")
                             .filter(|message| message.is_object())
@@ -1104,6 +1126,18 @@ fn scan_claude_with_readers<R: BufRead>(
                             invocations,
                             snippets: Vec::new(),
                         });
+                    }
+                }
+                if let Some(run) = &output {
+                    run.finish(&mut messages);
+                    if let Some(ts) = val
+                        .as_array()
+                        .and_then(|events| events.last())
+                        .unwrap_or(&val)
+                        .get("timestamp")
+                        .and_then(parse_timestamp)
+                    {
+                        widen_time_bounds(&mut started_at, &mut ended_at, Some(ts));
                     }
                 }
                 if messages.is_empty()
@@ -1184,6 +1218,9 @@ fn scan_claude_with_readers<R: BufRead>(
                 }),
                 messages,
             };
+            if let Some(result) = headless_result {
+                conv.metadata["headless_result"] = result;
+            }
             source.annotate(&mut conv.metadata, agent_metadata.as_ref());
             root.apply_workspace_rewrite(&mut conv);
             on_conversation(conv)?;
