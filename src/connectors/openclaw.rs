@@ -334,13 +334,20 @@ impl OpenClawConnector {
         }
     }
 
-    fn session_files(root: &Path) -> Vec<PathBuf> {
+    fn session_files(root: &ScanRoot) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        if !root.exists() {
+        if !root.path.exists() {
             return out;
         }
 
-        for entry in WalkDir::new(root).into_iter().flatten() {
+        // OpenClaw writes transcripts and their archive generations directly
+        // in sessions/. A copied store may share its transport with other
+        // agent directories, whose transcripts have a different owner.
+        let mut walker = WalkDir::new(&root.path);
+        if root.origin.is_remote() && root.mirrored_source_path.is_some() {
+            walker = walker.max_depth(1);
+        }
+        for entry in walker.into_iter().flatten() {
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -399,7 +406,7 @@ impl OpenClawConnector {
                     .filter(|path| {
                         fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
                     })
-                    .map(|path| root.with_path(path)),
+                    .map(|path| Self::with_mirrored_identity(root, path)),
             );
         }
         let sessions = root
@@ -480,7 +487,7 @@ impl OpenClawConnector {
                 continue;
             }
             let exact_file = root.path.is_file();
-            let files = Self::session_files(&root.path);
+            let files = Self::session_files(&root);
             if root.path.is_file() {
                 let parent = root.path.parent().unwrap_or(&root.path).to_path_buf();
                 root = root.with_path(parent);
@@ -587,7 +594,7 @@ impl OpenClawConnector {
             } else {
                 &root.path
             };
-            if Self::session_files(&root.path).iter().any(|file| {
+            if Self::session_files(&root).iter().any(|file| {
                 !path_is_excluded(file, excluded_paths)
                     && TranscriptName::for_path(file).is_some_and(|name| {
                         name.archive.is_none()
@@ -1448,7 +1455,7 @@ impl Connector for OpenClawConnector {
             }
             let mirrored_agent = Self::mirrored_agent_name(&root);
             let exact_file = root.path.is_file();
-            let files = Self::session_files(&root.path);
+            let files = Self::session_files(&root);
             if root.path.is_file() {
                 let parent = root.path.parent().unwrap_or(&root.path).to_path_buf();
                 root = root.with_path(parent);
@@ -2101,7 +2108,7 @@ mod tests {
             &[r#"{"type":"message","message":{"role":"user","content":"a"}}"#],
         );
 
-        let files = OpenClawConnector::session_files(&sessions);
+        let files = OpenClawConnector::session_files(&ScanRoot::local(sessions));
         let file_names: Vec<String> = files
             .iter()
             .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))

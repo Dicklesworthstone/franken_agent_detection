@@ -213,7 +213,9 @@ fn openclaw_rejects_unresolved_or_foreign_selection_with_native_siblings() {
     let temp = tempfile::tempdir().unwrap();
     let container = temp.path().join("openclaw_transport");
     openclaw_session(&container.join(".openclaw/agents/bob/sessions/decoy.jsonl"));
-    openclaw_session(&container.join("sessions/decoy.jsonl"));
+    // A top-level sessions/ is the valid basename-preserving copy of the
+    // remote sessions directory. Keep the unselected sibling outside it.
+    openclaw_session(&container.join("unrelated/sessions/decoy.jsonl"));
     for source in [
         "~/.openclaw/agents/missing",
         "~/.openclaw/agents/alice/sessions",
@@ -282,6 +284,37 @@ fn openclaw_copied_agent_and_session_scopes_keep_original_agent_identity() {
             "{source}"
         );
         assert_eq!(conversations[0].metadata["agent_directory"], "alice");
+    }
+}
+
+#[test]
+fn mirrored_session_stores_keep_direct_archives_without_adopting_nested_histories() {
+    let archive = "archived.jsonl.reset.2026-08-01T12-30-45.123Z";
+    for (source, directory, expected_agent) in [
+        ("~/.openclaw/agents/alice/sessions/", "", "openclaw/alice"),
+        (
+            "~/.openclaw/agents",
+            "agents/alice/sessions",
+            "openclaw/alice",
+        ),
+        ("~/.openclaw/sessions/", "", "openclaw"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let container = temp.path().join("transport");
+        let sessions = container.join(directory);
+        let archived = sessions.join(archive);
+        openclaw_session(&archived);
+        let active = sessions.join("current.jsonl");
+        openclaw_session(&active);
+        openclaw_session(&sessions.join(".openclaw/agents/bob/sessions/other.jsonl"));
+        openclaw_session(&sessions.join("neighbor/another.jsonl"));
+        let rows = assert_scope(
+            &OpenClawConnector::new(),
+            &context(&container, source),
+            &[archived, active],
+        );
+        assert!(rows.iter().all(|row| row.agent_slug == expected_agent));
+        assert_eq!(rows[0].metadata["archive"]["reason"], "reset");
     }
 }
 
