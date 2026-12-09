@@ -78,6 +78,15 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **Grok: read Grok Build agent-host sessions (`grok-sqlite`).** The Grok
+  Build installed from `x.ai/cli/unified` stores sessions as
+  `agent-host/sessions/<uuid>/{meta.json,session.sqlite}` with the Cursor CLI
+  blob DAG. Read the root's model-context messages (host-native sessions keep
+  assistant steps only there), keep user queries, reasoning, tool calls with
+  arguments and linked tool results, and take title, workspace, times and
+  model from `meta.json` and `ItemTable`. Verify blob digests, bound reads,
+  honor exclusions, exact file roots and incremental `since_ts`.
+
 - **OpenClaw: recover retained reset and deletion histories.** Import native
   archived generations with stable identities and archive metadata, including
   optional zstd compression through `openclaw-zstd` (also enabled by

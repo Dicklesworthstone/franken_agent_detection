@@ -65,6 +65,9 @@ use crate::types::{
 
 /// Normalized agent slug emitted for every Grok Build conversation.
 const AGENT_SLUG: &str = "grok";
+
+#[cfg(feature = "grok-sqlite")]
+mod agent_host;
 const SESSION_STORE: &[&str] = &[".grok", "sessions"];
 
 /// Connector for xAI's Grok Build (`grok`) coding agent.
@@ -110,7 +113,10 @@ impl GrokConnector {
                 || path.join("sessions").is_dir()
                 || path
                     .file_name()
-                    .is_some_and(|name| name == "sessions" || name == ".grok");
+                    .is_some_and(|name| name == "sessions" || name == ".grok")
+                || path
+                    .components()
+                    .any(|part| part.as_os_str() == "agent-host");
             if env_path_nonempty("GROK_HOME").is_none() && scoped {
                 vec![GrokRoot::local(path.clone())]
             } else {
@@ -1079,6 +1085,8 @@ fn scan_grok_with_parser(
             })?;
         }
     }
+    #[cfg(feature = "grok-sqlite")]
+    agent_host::scan(ctx, &mut failures, &mut first_error, on_conversation)?;
     if let Some(error) = first_error {
         let message = format!("grok: {failures} selected session(s) could not be read");
         return Err(error.context(message));
@@ -1091,6 +1099,14 @@ fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
     let mut seen = std::collections::HashSet::new();
     for session in selected_sessions(ctx)? {
         for source in session.files.discovered(&session.root) {
+            if seen.insert(source_identity(&source.source_path)) {
+                sources.push(source);
+            }
+        }
+    }
+    #[cfg(feature = "grok-sqlite")]
+    for session in agent_host::selected(ctx)? {
+        for source in agent_host::discovered(&session) {
             if seen.insert(source_identity(&source.source_path)) {
                 sources.push(source);
             }
