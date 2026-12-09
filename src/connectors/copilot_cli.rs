@@ -44,6 +44,8 @@ use crate::types::{
     DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
 };
 
+mod journal;
+
 pub struct CopilotCliConnector;
 
 #[derive(Default)]
@@ -73,6 +75,14 @@ impl EventProjection {
             .and_then(Value::as_str)
             .filter(|id| !id.trim().is_empty())
             .map(String::from);
+        if event.get("checkpoint").and_then(Value::as_bool) == Some(true) {
+            // Replay records can survive even if an older writer removes the
+            // journal link. Only the root session header provides metadata.
+            if event_type == "session.start" && agent_id.is_none() {
+                self.observe_session(&event, event_type);
+            }
+            return;
+        }
         let native = event_type.contains('.') && event.get("data").is_some();
         if native
             && let Some(id) = event.get("id").and_then(Value::as_str)
@@ -420,7 +430,10 @@ impl CopilotCliConnector {
     }
 
     fn append_explicit_roots(roots: &mut Vec<PathBuf>, base: &Path) {
-        if base.exists() && Self::looks_like_cli_storage(base) {
+        if Self::looks_like_cli_storage(base)
+            && (base.exists()
+                || (journal::is_archive(base) && base.with_file_name("events.jsonl").is_file()))
+        {
             roots.push(base.to_path_buf());
         }
 
@@ -476,6 +489,9 @@ impl CopilotCliConnector {
     fn find_event_files(root: &Path) -> Vec<PathBuf> {
         let mut files = Vec::new();
         if !root.exists() {
+            if journal::is_archive(root) && root.with_file_name("events.jsonl").is_file() {
+                files.push(root.to_path_buf());
+            }
             return files;
         }
 
@@ -577,36 +593,45 @@ impl CopilotCliConnector {
         roots
     }
 
-    fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
-        let excluded_paths = excluded_scan_paths_from_env()?;
-        let mut seen_files = std::collections::HashSet::new();
-        let mut out = Vec::new();
+    fn candidates(
+        ctx: &ScanContext,
+        exclusions: &[PathBuf],
+    ) -> Vec<(ScanRoot, DiscoveredSourceFile)> {
+        let mut candidates = Vec::new();
         for root in Self::source_roots(ctx) {
-            if path_is_excluded(&root.path, &excluded_paths) {
+            if path_is_excluded(&root.path, exclusions) {
                 continue;
             }
-            for file in Self::find_event_files(&root.path) {
-                if path_is_excluded(&file, &excluded_paths)
-                    || !seen_files.insert(super::utils::dedupe_path_key(&file))
-                {
+            for mut path in Self::find_event_files(&root.path) {
+                if journal::is_archive(&path) {
+                    // A direct archive watcher can wake the owning session. In
+                    // a directory scan only the head is a candidate primary.
+                    if path != root.path || root.mirrored_file_parent_name().is_some() {
+                        continue;
+                    }
+                    path.set_file_name("events.jsonl");
+                    if !path
+                        .symlink_metadata()
+                        .is_ok_and(|metadata| metadata.is_file())
+                    {
+                        continue;
+                    }
+                }
+                if path_is_excluded(&path, exclusions) {
                     continue;
                 }
-                if !file_modified_since(&file, ctx.since_ts) {
-                    continue;
-                }
-                out.push(
-                    DiscoveredSourceFile::new(
-                        "copilot_cli",
-                        &root,
-                        file,
-                        DiscoveredSourceRole::PrimarySessionLog,
-                        true,
-                    )
-                    .with_fs_metadata(),
-                );
+                let source = DiscoveredSourceFile::new(
+                    "copilot_cli",
+                    &root,
+                    path,
+                    DiscoveredSourceRole::PrimarySessionLog,
+                    true,
+                )
+                .with_fs_metadata();
+                candidates.push((root.clone(), source));
             }
         }
-        Ok(out)
+        candidates
     }
 
     /// Parse a JSONL event log file into conversations.
@@ -699,6 +724,18 @@ impl CopilotCliConnector {
                 projection.push(event);
             }
         }
+        Ok(Self::finish_event_projection(
+            projection,
+            path,
+            mirror_parent,
+        ))
+    }
+
+    fn finish_event_projection(
+        mut projection: EventProjection,
+        path: &Path,
+        mirror_parent: Option<&str>,
+    ) -> Vec<NormalizedConversation> {
         projection.finish_reasoning();
         let EventProjection {
             messages,
@@ -710,7 +747,7 @@ impl CopilotCliConnector {
         } = projection;
 
         if messages.is_empty() {
-            return Ok(Vec::new());
+            return Vec::new();
         }
 
         // Fall back to parent directory name as session ID.
@@ -744,7 +781,7 @@ impl CopilotCliConnector {
             "source": "copilot-cli",
         });
 
-        Ok(vec![NormalizedConversation {
+        vec![NormalizedConversation {
             agent_slug: "copilot_cli".to_string(),
             external_id: session_id,
             title,
@@ -754,7 +791,7 @@ impl CopilotCliConnector {
             ended_at,
             metadata,
             messages,
-        }])
+        }]
     }
 
     /// Project a single legacy wrapper, retaining only an actual session ID.
@@ -1380,63 +1417,67 @@ impl Connector for CopilotCliConnector {
         hooks: &mut SourceScanHooks<'_>,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
-        let sources = Self::discover_sources(ctx)?;
-        let roots = Self::source_roots(ctx);
+        let exclusions = excluded_scan_paths_from_env()?;
         let mut failures = SourceFailures::default();
-        for source in sources {
-            let snapshot = SourceSnapshot::capture(&source);
+        let mut seen = HashSet::new();
+        for (root, source) in Self::candidates(ctx, &exclusions) {
+            let key = super::utils::dedupe_path_key(&source.source_path);
+            if seen.contains(&key) {
+                continue;
+            }
+            let journal = match journal::Journal::resolve(&source, &root, &exclusions) {
+                Ok(Some(journal)) if journal.selected(&root, ctx.since_ts) => journal,
+                Ok(_) => continue,
+                Err(error) => {
+                    if hooks.should_scan(&source) {
+                        failures.record(&source.source_path, error);
+                    }
+                    continue;
+                }
+            };
+            seen.insert(key);
             if !hooks.should_scan(&source) {
                 continue;
             }
             ctx.tick();
-            let snapshot = match snapshot.and_then(|snapshot| {
-                snapshot.check(&source.source_path)?;
-                Ok(snapshot)
-            }) {
-                Ok(snapshot) => snapshot,
+            let parsed = journal
+                .check()
+                .and_then(|()| {
+                    journal.parse(self, &source.source_path, root.mirrored_file_parent_name())
+                })
+                .and_then(|conversations| {
+                    journal.check()?;
+                    Ok(conversations)
+                });
+            let conversations = match parsed {
+                Ok(conversations) => conversations,
                 Err(error) => {
                     failures.record(&source.source_path, error);
                     continue;
                 }
             };
-            let mirror_parent = roots
-                .iter()
-                .find(|root| root.path == source.scan_root)
-                .and_then(ScanRoot::mirrored_file_parent_name);
-            match self.parse_event_log(&source.source_path, mirror_parent) {
-                Ok(convs) => {
-                    if let Err(error) = snapshot.check(&source.source_path) {
-                        failures.record(&source.source_path, error);
-                        continue;
-                    }
-                    tracing::debug!(
-                        file = %source.source_path.display(),
-                        conversations = convs.len(),
-                        "copilot_cli: parsed event file"
-                    );
-                    let mut conversations_emitted = 0usize;
-                    let mut changed = false;
-                    for mut conv in convs {
-                        ctx.apply_workspace_rewrite_for_path(&source.source_path, &mut conv);
-                        on_conversation(conv)?;
-                        conversations_emitted += 1;
-                        if let Err(error) = snapshot.check(&source.source_path) {
-                            failures.record(&source.source_path, error);
-                            changed = true;
-                            break;
-                        }
-                    }
-                    if conversations_emitted > 0 && !changed {
-                        hooks.complete(&SourceCompletion {
-                            source,
-                            required_sidecars: Vec::new(),
-                            conversations_emitted,
-                        })?;
-                    }
-                }
-                Err(error) => {
+            let mut emitted = 0;
+            for mut conversation in conversations {
+                let rewrite_path = if journal::is_archive(&root.path) {
+                    &root.path
+                } else {
+                    &source.source_path
+                };
+                ctx.apply_workspace_rewrite_for_path(rewrite_path, &mut conversation);
+                on_conversation(conversation)?;
+                if let Err(error) = journal.check() {
                     failures.record(&source.source_path, error);
+                    emitted = 0;
+                    break;
                 }
+                emitted += 1;
+            }
+            if emitted > 0 && journal.can_complete() {
+                hooks.complete(&SourceCompletion {
+                    source,
+                    required_sidecars: journal.sidecars(),
+                    conversations_emitted: emitted,
+                })?;
             }
         }
         failures.finish("copilot_cli")
@@ -1452,7 +1493,21 @@ impl Connector for CopilotCliConnector {
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
-        Self::discover_sources(ctx)
+        let exclusions = excluded_scan_paths_from_env()?;
+        let mut seen = HashSet::new();
+        let mut files = Vec::new();
+        for (root, source) in Self::candidates(ctx, &exclusions) {
+            let key = super::utils::dedupe_path_key(&source.source_path);
+            if !seen.contains(&key)
+                && let Some(journal) = journal::Journal::resolve(&source, &root, &exclusions)?
+                && journal.selected(&root, ctx.since_ts)
+            {
+                seen.insert(key);
+                files.push(source);
+                files.extend(journal.sidecars());
+            }
+        }
+        Ok(files)
     }
 }
 
