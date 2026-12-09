@@ -743,3 +743,63 @@ fn continue_factory_is_registered_once_with_base_connector_features() {
     assert!(matched[0].1().supports_streaming_scan());
     assert!(matched[0].1().supports_source_boundaries());
 }
+
+#[test]
+fn historical_ide_prompt_logs_and_single_tool_states_recover_the_whole_session() {
+    // core/index.d.ts at 298181a5 (prompt/completion pairs) and 38fd078a
+    // (modelTitle-only PromptLog and the original singular toolCallState).
+    let fixture = TempDir::new().unwrap();
+    let file = write_session(
+        fixture.path(),
+        "archived-ide",
+        json!([
+            {"message":{"role":"user","content":"Read my file"}},
+            {"message":{"role":"assistant","content":"I will read it"},
+             "promptLogs":[["private expanded prompt","private raw completion"]]},
+            {"message":{"role":"assistant","content":"","toolCalls":[tool_call("a")]},
+             "toolCallState":tool_state("a","recorded output"),
+             "promptLogs":[{"modelTitle":"Local model","prompt":"private diagnostic","completion":"private completion"}]},
+            {"message":{"role":"assistant","content":"Second action"},
+             "toolCallState":tool_state("b","duplicate native output")},
+            {"message":{"role":"tool","content":"canonical result","toolCallId":"b"}},
+            {"message":{"role":"assistant","content":"Finished"}}
+        ]),
+    );
+    let session = one(&file);
+    assert_eq!(
+        session
+            .messages
+            .iter()
+            .map(|m| m.role.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "user",
+            "assistant",
+            "assistant",
+            "tool",
+            "assistant",
+            "tool",
+            "assistant"
+        ]
+    );
+    assert!(
+        session.messages[1].extra["cass"]
+            .get("prompt_models")
+            .is_none()
+    );
+    assert_eq!(
+        session.messages[2].extra["cass"]["prompt_models"],
+        json!([{"modelTitle":"Local model"}])
+    );
+    assert_eq!(session.messages[2].invocations.len(), 1);
+    assert_eq!(session.messages[3].content, "recorded output");
+    assert_eq!(session.messages[3].extra["message"]["toolCallId"], "a");
+    assert_eq!(
+        session.messages[4].invocations[0].call_id.as_deref(),
+        Some("b")
+    );
+    assert_eq!(session.messages[5].content, "canonical result");
+    let retained = serde_json::to_string(&session).unwrap();
+    assert!(!retained.contains("private"));
+    assert!(!retained.contains("duplicate native output"));
+}

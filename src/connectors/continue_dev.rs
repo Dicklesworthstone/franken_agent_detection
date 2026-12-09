@@ -12,7 +12,7 @@ use std::io::{BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde::de::{SeqAccess, Visitor};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
@@ -408,10 +408,10 @@ struct SavedSession {
 #[serde(rename_all = "camelCase")]
 struct HistoryItem {
     message: Message,
+    tool_call_states: Option<Vec<ToolState>>,
+    tool_call_state: Option<ToolState>,
     #[serde(default)]
-    tool_call_states: Vec<ToolState>,
-    #[serde(default)]
-    prompt_logs: Vec<PromptModel>,
+    prompt_logs: Vec<SavedPromptLog>,
     reasoning: Option<Reasoning>,
 }
 
@@ -449,7 +449,38 @@ struct Reasoning {
 #[serde(rename_all = "camelCase")]
 struct PromptModel {
     model_title: String,
-    model_provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_provider: Option<String>,
+}
+
+// Early IDE snapshots stored the complete prompt and reply as a positional
+// pair. A derived struct would accept those strings as its two model fields.
+struct SavedPromptLog(Option<PromptModel>);
+
+impl<'de> Deserialize<'de> for SavedPromptLog {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LogVisitor;
+
+        impl<'de> Visitor<'de> for LogVisitor {
+            type Value = SavedPromptLog;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Continue prompt log or original prompt/completion pair")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                PromptModel::deserialize(MapAccessDeserializer::new(map))
+                    .map(|model| SavedPromptLog(Some(model)))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(SavedPromptLog(None))
+            }
+        }
+
+        deserializer.deserialize_any(LogVisitor)
+    }
 }
 
 #[derive(Deserialize)]
@@ -751,7 +782,10 @@ fn parse_session_reader(path: &Path, reader: impl Read) -> Result<Option<Normali
         let mut tool_results = Vec::new();
         let mut statuses = Vec::new();
         if role == "assistant" {
-            for mut state in item.tool_call_states {
+            let states = item
+                .tool_call_states
+                .unwrap_or_else(|| item.tool_call_state.into_iter().collect());
+            for mut state in states {
                 let id = state
                     .tool_call_id
                     .take()
@@ -783,7 +817,7 @@ fn parse_session_reader(path: &Path, reader: impl Read) -> Result<Option<Normali
         }
         unwrap_skill_invocations(&mut invocations);
         let mut models = Vec::new();
-        for model in item.prompt_logs {
+        for model in item.prompt_logs.into_iter().filter_map(|log| log.0) {
             if !models.contains(&model) {
                 models.push(model);
             }
