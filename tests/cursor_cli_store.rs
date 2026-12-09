@@ -397,9 +397,126 @@ fn shell_mode_only_sessions_keep_commands_both_output_streams_and_exit_codes() {
     );
     assert_eq!(conversation.messages[1].extra["exit_code"], 101);
     assert_eq!(conversation.messages[3].extra["exit_code"], 0);
-    assert!(conversation.messages.iter().all(|m| m.invocations.is_empty()));
+    assert!(
+        conversation
+            .messages
+            .iter()
+            .all(|m| m.invocations.is_empty())
+    );
 
     db.execute_compat("DELETE FROM blobs WHERE id=?1", params![hex(&output)])
+        .unwrap();
+    let error = CursorConnector::new().scan(&ctx(&path)).unwrap_err();
+    assert!(format!("{error:#}").contains("missing selected Cursor history blob"));
+}
+
+fn tool_step(db: &Connection, tag: u64, args: &[u8], result: Option<Vec<u8>>, id: &str) -> Vec<u8> {
+    let mut call = field(1, args);
+    if let Some(result) = result {
+        call.extend(field(2, &result));
+    }
+    let envelope = [
+        field(tag, &call),
+        field(57, id.as_bytes()),
+        stamp(59, 1_700_000_001_000),
+        stamp(60, 1_700_000_002_000),
+        field(54, b"HIDDEN_HOOK"),
+    ]
+    .concat();
+    field(2, &insert(db, &field(2, &envelope)))
+}
+
+#[test]
+fn agent_tool_steps_keep_arguments_linked_results_and_pending_calls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = path(tmp.path());
+    let db = fixture(&path);
+    let read_content = insert(&db, b"referenced read result");
+    let read = tool_step(
+        &db,
+        8,
+        &[field(1, b"src/lib.rs"), stamp(2, 2), stamp(3, 4)].concat(),
+        Some(field(1, &field(10, &read_content))),
+        "read-id",
+    );
+    let shell = tool_step(
+        &db,
+        1,
+        &[field(1, b"cargo test"), field(2, b"/work")].concat(),
+        Some(field(
+            2,
+            &[
+                stamp(3, 9),
+                field(5, b"old output"),
+                field(9, b"combined failure"),
+            ]
+            .concat(),
+        )),
+        "shell-id",
+    );
+    let edit = tool_step(
+        &db,
+        12,
+        &field(1, b"src/lib.rs"),
+        Some(field(
+            1,
+            &[
+                field(5, b"visible diff"),
+                field(6, b"HIDDEN_BEFORE"),
+                field(7, b"HIDDEN_AFTER"),
+            ]
+            .concat(),
+        )),
+        "edit-id",
+    );
+    let pending = tool_step(&db, 1, &field(1, b"cargo build"), None, "pending-id");
+    let unknown = tool_step(&db, 99, &field(1, b"HIDDEN_UNKNOWN"), None, "unknown-id");
+    let turn = insert(
+        &db,
+        &field(1, &[read, shell, edit, pending, unknown].concat()),
+    );
+    select_turns(&db, &[field(8, &turn)]);
+
+    let conv = CursorConnector::new()
+        .scan(&ctx(&path))
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(conv.messages.len(), 7);
+    for (call_index, name, id, text) in [
+        (0, "Read", "read-id", "referenced read result"),
+        (2, "Shell", "shell-id", "combined failure"),
+        (4, "Edit", "edit-id", "visible diff"),
+    ] {
+        let call = &conv.messages[call_index];
+        let result = &conv.messages[call_index + 1];
+        assert_eq!(call.role, "assistant");
+        assert_eq!(call.invocations[0].name, name);
+        assert_eq!(call.invocations[0].call_id.as_deref(), Some(id));
+        assert_eq!(call.created_at, Some(1_700_000_001_000));
+        assert_eq!(result.role, "tool");
+        assert_eq!(result.author.as_deref(), Some(name));
+        assert_eq!(result.extra["tool_call_id"], id);
+        assert_eq!(result.content, text);
+        assert_eq!(result.created_at, Some(1_700_000_002_000));
+    }
+    assert_eq!(
+        conv.messages[0].invocations[0].arguments.as_ref().unwrap()["limit"],
+        4
+    );
+    assert_eq!(
+        conv.messages[2].invocations[0].arguments.as_ref().unwrap()["command"],
+        "cargo test"
+    );
+    assert_eq!(conv.messages[3].extra["exit_code"], 9);
+    assert_eq!(conv.messages[3].extra["status"], "failure");
+    assert_eq!(
+        conv.messages[6].invocations[0].call_id.as_deref(),
+        Some("pending-id")
+    );
+    assert!(!serde_json::to_string(&conv).unwrap().contains("HIDDEN_"));
+
+    db.execute_compat("DELETE FROM blobs WHERE id=?1", params![hex(&read_content)])
         .unwrap();
     let error = CursorConnector::new().scan(&ctx(&path)).unwrap_err();
     assert!(format!("{error:#}").contains("missing selected Cursor history blob"));

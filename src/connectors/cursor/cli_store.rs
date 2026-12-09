@@ -6,6 +6,7 @@
 
 mod paths;
 mod shell;
+mod tools;
 mod twins;
 pub(super) use twins::TranscriptTwins;
 mod wire;
@@ -128,12 +129,17 @@ fn agent_turn(
     }
     for step in fields.all(2) {
         let node = read.node(step, |f| {
-            [1, 3].iter().any(|&tag| {
-                f.all(tag)
-                    .any(|v| Fields::parse(v).is_ok_and(|b| b.text(1).is_some()))
-            })
+            f.all(2)
+                .any(|v| Fields::parse(v).is_ok_and(|b| tools::recognized(&b)))
+                || [1, 3].iter().any(|&tag| {
+                    f.all(tag)
+                        .any(|v| Fields::parse(v).is_ok_and(|b| b.text(1).is_some()))
+                })
         })?;
         let step = Fields::parse(&node)?;
+        for call in step.all(2) {
+            tools::append(read, &Fields::parse(call)?, messages)?;
+        }
         for (tag, author) in [(1, None), (3, Some("reasoning"))] {
             for nested in step.all(tag) {
                 let block = Fields::parse(nested)?;
