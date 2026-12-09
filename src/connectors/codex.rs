@@ -1,5 +1,6 @@
 mod assistant_replies;
 mod completed_items;
+mod historical;
 mod reader;
 mod realtime;
 mod response_items;
@@ -799,6 +800,8 @@ fn scan_codex_with_hooks(
                 }
                 .with_incomplete_tail_recovery(incomplete_tail_recovery);
 
+                let mut first_record = true;
+                let mut historical_records = false;
                 // Accumulate privately until the complete opened snapshot is validated.
                 loop {
                     let (line_idx, val) = match reader.next_record() {
@@ -811,6 +814,24 @@ fn scan_codex_with_hooks(
                             continue 'sources;
                         }
                     };
+                    if std::mem::take(&mut first_record) && historical::is_header(&val) {
+                        historical_records = true;
+                        native_thread = thread_metadata(&val);
+                        session_cwd = val.get("cwd").and_then(Value::as_str).map(PathBuf::from);
+                        update_time_bounds(
+                            &mut started_at,
+                            &mut ended_at,
+                            val.get("timestamp").and_then(parse_timestamp),
+                        );
+                        continue;
+                    }
+                    if historical_records && historical::is_response(&val) {
+                        if let Some(message) = historical::message(val, compact_message_extra) {
+                            update_time_bounds(&mut started_at, &mut ended_at, message.created_at);
+                            messages.push(message);
+                        }
+                        continue;
+                    }
                     let entry_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let created = val.get("timestamp").and_then(parse_timestamp);
                     // Mail metadata applies only to the immediately following delivery.
@@ -844,7 +865,9 @@ fn scan_codex_with_hooks(
                                 .map(|flag| (line_idx, flag));
                         }
                         "inter_agent_communication" => {
-                            if let Some(mail) = response_items::standalone_mail(&val["payload"], created) {
+                            if let Some(mail) =
+                                response_items::standalone_mail(&val["payload"], created)
+                            {
                                 update_time_bounds(&mut started_at, &mut ended_at, created);
                                 messages.push(mail);
                             }
@@ -911,79 +934,24 @@ fn scan_codex_with_hooks(
                                             messages.push(message);
                                         }
                                     }
-                                    // Modern Codex encodes tool calls as
-                                    // `response_item` entries rather than
-                                    // `event_msg`/`tool_call`. `function_call`
-                                    // is a structured tool (e.g. `exec_command`);
-                                    // `custom_tool_call` is a freeform tool
-                                    // (e.g. `apply_patch`). Both lack a `content`
-                                    // field, so without explicit handling they
-                                    // flatten to empty and get dropped.
-                                    Some("function_call" | "custom_tool_call") => {
-                                        let tool_name = payload
-                                            .get("name")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("unknown")
-                                            .to_string();
-                                        let arguments = parse_tool_call_arguments(payload);
-                                        let call_id = payload
-                                            .get("call_id")
-                                            .or_else(|| payload.get("id"))
-                                            .and_then(|v| v.as_str())
-                                            .map(String::from);
-
-                                        let content_text = format!("[Tool: {tool_name}]");
-                                        update_time_bounds(&mut started_at, &mut ended_at, created);
-                                        let mut invocations = vec![NormalizedInvocation {
-                                            kind: "tool".to_string(),
-                                            name: tool_name,
-                                            raw_name: None,
-                                            call_id,
-                                            arguments,
-                                        }];
-                                        unwrap_skill_invocations(&mut invocations);
-                                        messages.push(NormalizedMessage {
-                                            idx: 0,
-                                            role: "assistant".to_string(),
-                                            author: None,
-                                            created_at: created,
-                                            content: content_text,
-                                            extra: if compact_message_extra {
-                                                CodexConnector::compact_message_extra(&val)
-                                            } else {
-                                                val
-                                            },
-                                            invocations,
-                                            snippets: Vec::new(),
-                                        });
-                                    }
-                                    // Tool results: `output` carries the captured
-                                    // stdout / patch summary. Emit as a
-                                    // first-class `tool` timeline entry; the
-                                    // linking `call_id` is preserved in `extra`.
-                                    Some("function_call_output" | "custom_tool_call_output") => {
-                                        let output = &payload["output"];
-                                        let (output_text, media_only) = response_content(
-                                            output.get("content").unwrap_or(output),
-                                        );
-                                        if output_text.trim().is_empty() {
-                                            continue;
+                                    Some(
+                                        "function_call"
+                                        | "custom_tool_call"
+                                        | "function_call_output"
+                                        | "custom_tool_call_output",
+                                    ) => {
+                                        if let Some(message) = response_items::function(
+                                            val,
+                                            created,
+                                            compact_message_extra,
+                                        ) {
+                                            update_time_bounds(
+                                                &mut started_at,
+                                                &mut ended_at,
+                                                created,
+                                            );
+                                            messages.push(message);
                                         }
-                                        update_time_bounds(&mut started_at, &mut ended_at, created);
-                                        messages.push(NormalizedMessage {
-                                            idx: 0,
-                                            role: "tool".to_string(),
-                                            author: None,
-                                            created_at: created,
-                                            content: output_text,
-                                            extra: if compact_message_extra || media_only {
-                                                CodexConnector::compact_message_extra(&val)
-                                            } else {
-                                                val
-                                            },
-                                            invocations: Vec::new(),
-                                            snippets: Vec::new(),
-                                        });
                                     }
                                     // Plain messages: assistant `output_text`,
                                     // user/developer `input_text`, or legacy
@@ -1297,7 +1265,7 @@ fn scan_codex_with_hooks(
                 };
                 ctx.tick();
                 let content = content.trim_start_matches('\u{feff}');
-                let val: Value = match serde_json::from_str(content) {
+                let mut val: Value = match serde_json::from_str(content) {
                     Ok(v) => v,
                     Err(_) => {
                         // Malformed historical JSON stays skippable, but a
@@ -1310,44 +1278,20 @@ fn scan_codex_with_hooks(
                     }
                 };
 
-                session_cwd = val
-                    .get("session")
-                    .and_then(|s| s.get("cwd"))
-                    .and_then(|v| v.as_str())
-                    .map(PathBuf::from);
-
-                if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+                let meta = &val["session"];
+                native_thread = thread_metadata(meta);
+                session_cwd = meta.get("cwd").and_then(Value::as_str).map(PathBuf::from);
+                update_time_bounds(
+                    &mut started_at,
+                    &mut ended_at,
+                    meta.get("timestamp").and_then(parse_timestamp),
+                );
+                if let Some(Value::Array(items)) = val.get_mut("items").map(Value::take) {
                     for item in items {
-                        let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("agent");
-                        let content_str =
-                            item.get("content").map(flatten_content).unwrap_or_default();
-
-                        if content_str.trim().is_empty() {
-                            continue;
+                        if let Some(message) = historical::message(item, compact_message_extra) {
+                            update_time_bounds(&mut started_at, &mut ended_at, message.created_at);
+                            messages.push(message);
                         }
-
-                        let created = item.get("timestamp").and_then(parse_timestamp);
-                        update_time_bounds(&mut started_at, &mut ended_at, created);
-
-                        let mut invocations = item
-                            .get("content")
-                            .map_or_else(Vec::new, extract_invocations_from_content_blocks);
-                        unwrap_skill_invocations(&mut invocations);
-
-                        messages.push(NormalizedMessage {
-                            idx: 0,
-                            role: role.to_string(),
-                            author: None,
-                            created_at: created,
-                            content: content_str,
-                            extra: if compact_message_extra {
-                                CodexConnector::compact_message_extra(item)
-                            } else {
-                                item.clone()
-                            },
-                            invocations,
-                            snippets: Vec::new(),
-                        });
                     }
                 }
                 crate::types::reindex_messages(&mut messages);

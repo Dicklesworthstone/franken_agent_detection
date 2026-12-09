@@ -167,7 +167,9 @@ pub(super) fn standalone_mail(
     let content = if encrypted {
         "[Encrypted agent message content]"
     } else {
-        payload["content"].as_str().filter(|s| !s.trim().is_empty())?
+        payload["content"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())?
     };
     let mut delivery = json!({
         "author": sender, "recipient": recipient, "content_complete": !encrypted,
@@ -317,4 +319,59 @@ pub(super) fn parse(
         _ => return None,
     };
     Some(message)
+}
+
+/// Raw Responses function calls and their results are shared by the original
+/// rollout writers and the later timestamped response_item envelopes.
+pub(super) fn function(
+    record: Value,
+    created_at: Option<i64>,
+    compact: bool,
+) -> Option<NormalizedMessage> {
+    let payload = &record["payload"];
+    let (role, content, invocations, compact) = match label(payload, "type")? {
+        "function_call" | "custom_tool_call" => {
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let mut calls = vec![NormalizedInvocation {
+                kind: "tool".into(),
+                name: name.to_owned(),
+                raw_name: None,
+                call_id: payload
+                    .get("call_id")
+                    .or_else(|| payload.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                arguments: super::parse_tool_call_arguments(payload),
+            }];
+            super::unwrap_skill_invocations(&mut calls);
+            ("assistant", format!("[Tool: {name}]"), calls, compact)
+        }
+        "function_call_output" | "custom_tool_call_output" => {
+            let output = &payload["output"];
+            let (text, media_only) =
+                super::response_content(output.get("content").unwrap_or(output));
+            if text.trim().is_empty() {
+                return None;
+            }
+            ("tool", text, Vec::new(), compact || media_only)
+        }
+        _ => return None,
+    };
+    Some(NormalizedMessage {
+        idx: 0,
+        role: role.to_owned(),
+        author: None,
+        created_at,
+        content,
+        extra: if compact {
+            super::CodexConnector::compact_message_extra(&record)
+        } else {
+            record
+        },
+        invocations,
+        snippets: Vec::new(),
+    })
 }
