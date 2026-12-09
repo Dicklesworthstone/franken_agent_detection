@@ -521,3 +521,61 @@ fn agent_tool_steps_keep_arguments_linked_results_and_pending_calls() {
     let error = CursorConnector::new().scan(&ctx(&path)).unwrap_err();
     assert!(format!("{error:#}").contains("missing selected Cursor history blob"));
 }
+
+#[test]
+fn large_native_prompts_follow_only_their_plain_text_and_keep_sender_provenance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = path(tmp.path());
+    let db = fixture(&path);
+    let simulated = insert(
+        &db,
+        &[
+            field(1, b"Background task completed"),
+            stamp(5, 1),
+            stamp(9, 10),
+        ]
+        .concat(),
+    );
+    let first = insert(&db, &field(1, &field(1, &simulated)));
+    let long = format!(
+        "Review the full change\n{}",
+        "native prompt data ".repeat(1200)
+    );
+    let plain = insert(&db, long.as_bytes());
+    let unrelated = [0xa5; 32];
+    let user = insert(
+        &db,
+        &[
+            field(18, &plain),
+            field(19, &unrelated),
+            field(10, &unrelated),
+            field(3, b"PRIVATE_ATTACHMENT"),
+            stamp(25, 1_700_000_010_000),
+        ]
+        .concat(),
+    );
+    let second = insert(&db, &field(1, &field(1, &user)));
+    select_turns(&db, &[field(8, &first), field(8, &second)]);
+
+    let conv = CursorConnector::new()
+        .scan(&ctx(&path))
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(conv.messages.len(), 2);
+    assert_eq!(conv.messages[0].extra["is_simulated_msg"], true);
+    assert_eq!(conv.messages[0].extra["simulated_msg_reason"], 10);
+    assert_eq!(conv.messages[1].content, long);
+    assert_eq!(conv.messages[1].created_at, Some(1_700_000_010_000));
+    assert_eq!(conv.title.as_deref(), Some("Review the full change"));
+    assert!(
+        !serde_json::to_string(&conv)
+            .unwrap()
+            .contains("PRIVATE_ATTACHMENT")
+    );
+
+    db.execute_compat("DELETE FROM blobs WHERE id=?1", params![hex(&plain)])
+        .unwrap();
+    let error = CursorConnector::new().scan(&ctx(&path)).unwrap_err();
+    assert!(format!("{error:#}").contains("missing selected Cursor history blob"));
+}

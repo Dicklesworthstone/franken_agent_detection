@@ -68,6 +68,27 @@ impl Read<'_> {
         Ok(Some(data))
     }
 
+    /// The schema distinguishes a raw text payload from attachments, binary
+    /// data and nested messages. Only call this for known text/blob field pairs.
+    fn text<'a>(
+        &mut self,
+        fields: &Fields<'a>,
+        inline_tag: u64,
+        blob_tag: u64,
+    ) -> Result<Option<Cow<'a, str>>> {
+        if let Some(text) = fields.text(inline_tag) {
+            return Ok(Some(Cow::Borrowed(text)));
+        }
+        let Some(id) = fields.all(blob_tag).next().filter(|id| !id.is_empty()) else {
+            return Ok(None);
+        };
+        ensure!(id.len() == 32, "invalid Cursor text blob ID");
+        let bytes = self.node(id, |_| false)?.into_owned();
+        let text =
+            String::from_utf8(bytes).context("invalid UTF-8 in selected Cursor text blob")?;
+        Ok((!text.trim().is_empty() && !text.contains('\0')).then_some(Cow::Owned(text)))
+    }
+
     fn node<'a>(
         &mut self,
         field: &'a [u8],
@@ -121,10 +142,18 @@ fn agent_turn(
     for user in fields.all(1) {
         let node = read.node(user, |f| f.text(1).is_some())?;
         let user = Fields::parse(&node)?;
-        if let Some(raw) = user.text(1) {
+        if let Some(raw) = read.text(&user, 1, 18)? {
+            let raw = raw.as_ref();
             let (text, stamp) = super::prompt::unwrap(raw).unwrap_or((raw, None));
             let time = user.timestamp(25).or_else(|| user.timestamp(26)).or(stamp);
-            messages.push(message("user", None, text, time));
+            let mut prompt = message("user", None, text, time);
+            if user.int(5).is_some_and(|flag| flag != 0) {
+                prompt.extra["is_simulated_msg"] = json!(true);
+                if let Some(reason) = user.int(9) {
+                    prompt.extra["simulated_msg_reason"] = json!(reason);
+                }
+            }
+            messages.push(prompt);
         }
     }
     for step in fields.all(2) {
@@ -293,7 +322,7 @@ pub(super) fn conversation(
         .or_else(|| {
             messages
                 .iter()
-                .find(|m| m.role == "user")?
+                .find(|m| m.role == "user" && m.extra["is_simulated_msg"] != true)?
                 .content
                 .lines()
                 .next()

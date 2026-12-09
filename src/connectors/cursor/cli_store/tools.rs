@@ -2,7 +2,6 @@
 //! Numeric fields come from agent.v1 ToolCall, ShellToolCall, ReadToolCall
 //! and EditToolCall in the published Cursor wire schema.
 
-use anyhow::ensure;
 use serde_json::Value;
 
 use super::{Fields, NormalizedMessage, Read, Result, json, message};
@@ -143,7 +142,8 @@ fn outcome(read: &mut Read<'_>, tool: u64, result: &Fields<'_>) -> Result<Option
                 None
             }
             (1, _) => details.text(3).map(str::to_owned),
-            (8, 1) => read_text(read, &details)?,
+            // A read's ContentBlobId (10) is plain text. DataBlobId (9) is binary.
+            (8, 1) => read.text(&details, 1, 10)?.map(|text| text.into_owned()),
             (8, 2) => details.text(1).map(str::to_owned),
             // An EditSuccess can also carry before/after copies of the whole file.
             // Only project the edit's diff or user-facing message.
@@ -158,22 +158,6 @@ fn outcome(read: &mut Read<'_>, tool: u64, result: &Fields<'_>) -> Result<Option
             _ => None,
         };
         return Ok(Some((status, content, extra)));
-    }
-    Ok(None)
-}
-
-fn read_text(read: &mut Read<'_>, success: &Fields<'_>) -> Result<Option<String>> {
-    if let Some(text) = success.text(1) {
-        return Ok(Some(text.to_owned()));
-    }
-    // DataBlobId (9) denotes binary content. Only ContentBlobId (10) is
-    // the textual result returned to the agent.
-    if let Some(id) = success.all(10).next() {
-        ensure!(id.len() == 32, "invalid Cursor read result blob ID");
-        let bytes = read.node(id, |_| false)?.into_owned();
-        return Ok(String::from_utf8(bytes)
-            .ok()
-            .filter(|text| !text.contains('\0')));
     }
     Ok(None)
 }
