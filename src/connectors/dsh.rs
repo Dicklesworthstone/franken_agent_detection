@@ -2,6 +2,7 @@
 mod discovery;
 mod reader;
 mod records;
+mod v0;
 
 use anyhow::Result;
 

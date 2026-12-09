@@ -982,7 +982,7 @@ scan reports the source failure.
 | `openclaw-sqlite` | OpenClaw 2 per-agent SQLite transcripts (zstd events included) |
 | `openclaw-zstd` | Compressed OpenClaw reset/deletion archives, without SQLite |
 | `codex-zstd` | Codex rollouts compressed to `rollout-*.jsonl.zst` (Codex's `local_thread_store_compression`) |
-| `dsh` | DeepSeek Harness version 1–4 session logs, including concatenated zstd frames |
+| `dsh` | DeepSeek Harness version 0–4 session logs, including concatenated zstd frames |
 | `copilot-vscdb` | Legacy VS Code Copilot chat sessions in `state.vscdb` |
 | `pi-sqlite` | `pi_agent_rust` SQLite sessions for the Pi family |
 | `pi-durable` | SQLite stores of Pi's experimental durable harness |
@@ -990,6 +990,9 @@ scan reports the source failure.
 | `all-connectors` | All of the above |
 
 DeepSeek Harness selects the latest session generation and reads each complete append.
+Unversioned `session.jsonl` and `session.jsonl.zstd` files with a V0 header
+preserve authored prompts (including steering messages), finalized assistant
+replies, and linked tool results. Packed streaming deltas do not duplicate replies.
 A torn final frame still yields the earlier conversation. The scanner withholds source
 completion so the next scan can pick up the finished append. A corrupt frame or
 an unsupported required record prevents that session from being emitted.
@@ -1120,7 +1123,7 @@ selected owner's metadata scope and exclusion policy.
 | `opencode` | OpenCode | Legacy JSON directories, selected 1.x and 2.x session export JSON, and `opencode.db` |
 | `openhands` | OpenHands | conversation event JSON |
 | `pi_agent` | pi-mono and `pi_agent_rust` | session JSONL; SQLite sessions with `pi-sqlite` |
-| `dsh` | DeepSeek Harness | Version 1–4 session logs under `$DSH_HOME/sessions` (default `~/.dsh/sessions`), with the `dsh` feature |
+| `dsh` | DeepSeek Harness | Version 0–4 session logs under `$DSH_HOME/sessions` (default `~/.dsh/sessions`), with the `dsh` feature |
 | `bonsai` | Bonsai desktop | Pi v4 JSONL archives with `connectors`; migrated SQLite stores with `pi-durable` |
 | `pi_durable` | Pi durable harness | `main.jsonl` commit logs; `session.sqlite` with `pi-durable` |
 | `prime_agent` | Prime Agent | session JSONL |

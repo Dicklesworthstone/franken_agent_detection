@@ -1,6 +1,6 @@
 //! Human transcript projection for the DeepSeek Harness session log.
 //! Format sources at deepseek-ai/deepseek-harness@841f76d3 include
-//! core/session/{types,surface,known-event-types}.ts and the historical V1–V3 schemas.
+//! core/session/{types,surface,known-event-types}.ts and the historical V0–V3 schemas.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -34,10 +34,13 @@ pub(super) fn header_version(header: &Value) -> Result<u64> {
     let version = header["version"]
         .as_u64()
         .context("missing DSH format version")?;
-    ensure!(
-        (1..=4).contains(&version),
-        "unsupported DSH format version {version}"
-    );
+    ensure!(version <= 4, "unsupported DSH format version {version}");
+    if version == 0 {
+        ensure!(
+            header["delegationDepth"].is_u64(),
+            "invalid DSH v0 delegation depth"
+        );
+    }
     Ok(version)
 }
 
@@ -105,7 +108,7 @@ fn known_bookkeeping(kind: &str, version: u64) -> bool {
             | "workspace-root/change"
             | "workspace/changes"
     ) || (version <= 2 && matches!(kind, "tool/code-dispatch" | "tool/code-dispatch-start"))
-        || (version == 1
+        || (version <= 1
             && matches!(
                 kind,
                 "assistant/chunk" | "text-chunks" | "reasoning-chunks" | "tool-call-chunks"
@@ -254,7 +257,17 @@ impl Session {
         })
     }
 
-    pub(super) fn record(&mut self, event: Value) -> Result<()> {
+    pub(super) fn record(&mut self, mut event: Value) -> Result<()> {
+        if self.version == 0 {
+            super::v0::normalize(
+                &mut event,
+                self.conversation
+                    .external_id
+                    .as_deref()
+                    .expect("validated DSH session id"),
+            )?;
+        }
+
         let kind = field(&event, "type").context("DSH event without a type")?;
         let data = &event["data"];
         if let Some(time) = event["time"].as_i64() {
@@ -363,7 +376,7 @@ impl Session {
             "tool_call_id":content.result_id, "is_error":content.is_error, "interrupted":data["interrupted"].as_bool(),
             "cass":{"tool_call_count":content.calls.len()}
         });
-        if self.version == 1 && seq.is_some_and(|seq| seq < self.legacy_seed_length) {
+        if self.version <= 1 && seq.is_some_and(|seq| seq < self.legacy_seed_length) {
             extra["cass"]["inherited"] = true.into();
         }
         if role == "assistant" {
@@ -438,7 +451,7 @@ mod tests {
     use super::*;
 
     fn header(version: u64) -> Value {
-        json!({"type":"session","version":version,"id":"demo","createdAt":10})
+        json!({"type":"session","version":version,"id":"demo","createdAt":10,"delegationDepth":0})
     }
 
     fn session(version: u64) -> Session {
@@ -499,7 +512,7 @@ mod tests {
 
     #[test]
     fn legacy_nested_tool_results_keep_role_text_and_join_id() {
-        for version in 1..=3 {
+        for version in 0..=3 {
             let mut s = session(version);
             s.record(
                 json!({"type":"tool/result","surfaceOp":"append","data":{"message":{
