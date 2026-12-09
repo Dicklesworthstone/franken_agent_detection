@@ -395,8 +395,24 @@ fn group_rows_into_conversations(rows: &[CrushRow], db_path: &Path) -> Vec<Norma
             }
         }
 
-        let role = row.role.clone().unwrap_or_else(|| "assistant".to_string());
+        let native_role = row.role.as_deref().unwrap_or("assistant");
+        // Crush delivers job/subagent reports as user-role envelopes, even
+        // though their output was not typed by the user. A row containing
+        // authored content as well retains its native role.
+        let report_only = native_role == "user"
+            && !parts.reports.is_empty()
+            && !parts.has_nonreport_content
+            && invocations.is_empty();
+        let role = if report_only { "tool" } else { native_role }.to_string();
         let author = match role.as_str() {
+            "tool" if report_only && parts.reports.len() == 1 => Some(
+                if parts.reports[0].get("job").is_some() {
+                    "background_job"
+                } else {
+                    "subagent"
+                }
+                .to_string(),
+            ),
             "assistant" => row.model.clone(),
             "tool" if parts.tool_results.len() == 1 => parts.tool_results[0]
                 .get("name")
@@ -411,6 +427,15 @@ fn group_rows_into_conversations(rows: &[CrushRow], db_path: &Path) -> Vec<Norma
             "provider": row.provider,
         });
         extra["cass"] = serde_json::json!({ "tool_call_count": invocations.len() });
+        if !parts.shell_commands.is_empty() {
+            extra["cass"]["shell_commands"] = Value::Array(parts.shell_commands);
+        }
+        if !parts.reports.is_empty() {
+            extra["cass"]["subagent_reports"] = Value::Array(parts.reports);
+        }
+        if report_only {
+            extra["cass"]["native_role"] = Value::String(native_role.to_owned());
+        }
         if parts.has_reasoning {
             extra["cass"]["has_reasoning"] = Value::Bool(true);
         }
@@ -464,11 +489,75 @@ struct ProjectedParts {
     content: String,
     invocations: Vec<NormalizedInvocation>,
     tool_results: Vec<Value>,
+    shell_commands: Vec<Value>,
+    reports: Vec<Value>,
+    has_nonreport_content: bool,
     has_reasoning: bool,
     finish_reason: Option<String>,
 }
 
 impl ProjectedParts {
+    /// Store the persisted command and its output in transcript order. The
+    /// command was run by the user, so it is not an assistant invocation.
+    fn push_shell_command(&mut self, payload: &Value) {
+        let command = payload.get("command").and_then(Value::as_str);
+        let output = payload.get("output").and_then(Value::as_str);
+        if command.is_none_or(|s| s.trim().is_empty()) && output.is_none_or(|s| s.trim().is_empty())
+        {
+            return;
+        }
+        if let Some(command) = command.filter(|s| !s.trim().is_empty()) {
+            self.push_text(Some(&format!("$ {command}")));
+        }
+        self.push_text(output);
+        let mut metadata = serde_json::Map::new();
+        if let Some(code) = payload.get("exit_code").and_then(Value::as_i64) {
+            metadata.insert("exit_code".into(), code.into());
+        }
+        self.shell_commands.push(Value::Object(metadata));
+    }
+
+    /// These are reports delivered to the parent conversation. Preserve the
+    /// visible result once, with only attribution/status fields in metadata.
+    fn push_report(&mut self, payload: &Value) {
+        let label = payload
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let job = payload
+            .get("job")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let output = payload.get("output").and_then(Value::as_str);
+        if label.is_none() && job.is_none() && output.is_none_or(|s| s.trim().is_empty()) {
+            return;
+        }
+        let heading = match (job, label) {
+            (Some(job), Some(label)) => format!("[Background job {job}: {label}]"),
+            (Some(job), None) => format!("[Background job {job}]"),
+            (None, Some(label)) => format!("[Subagent: {label}]"),
+            (None, None) => "[Subagent report]".to_string(),
+        };
+        self.push_text(Some(&heading));
+        self.push_text(output);
+        let mut metadata = serde_json::Map::new();
+        let model = payload
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        for (key, text) in [("label", label), ("job", job), ("model", model)] {
+            if let Some(text) = text {
+                metadata.insert(key.into(), text.into());
+            }
+        }
+        for key in ["failed", "mid_turn"] {
+            if let Some(flag) = payload.get(key).and_then(Value::as_bool) {
+                metadata.insert(key.into(), Value::Bool(flag));
+            }
+        }
+        self.reports.push(Value::Object(metadata));
+    }
+
     fn push_text(&mut self, text: Option<&str>) {
         if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
             if !self.content.is_empty() {
@@ -513,7 +602,9 @@ fn project_parts(parts_json: Option<&str>) -> ProjectedParts {
         if !payload.is_object() {
             continue;
         }
-        match object.get("type").and_then(Value::as_str).unwrap_or("text") {
+        let kind = object.get("type").and_then(Value::as_str).unwrap_or("text");
+        let content_before = out.content.len();
+        match kind {
             "text" => {
                 if payload.get("hidden").and_then(Value::as_bool) != Some(true) {
                     out.push_text(payload.get("text").and_then(Value::as_str));
@@ -551,6 +642,8 @@ fn project_parts(parts_json: Option<&str>) -> ProjectedParts {
                 }
                 out.tool_results.push(Value::Object(result));
             }
+            "shell_command" => out.push_shell_command(payload),
+            "sub_agent_report" => out.push_report(payload),
             "finish" => {
                 out.finish_reason = payload
                     .get("reason")
@@ -560,6 +653,9 @@ fn project_parts(parts_json: Option<&str>) -> ProjectedParts {
                 out.push_text(payload.get("details").and_then(Value::as_str));
             }
             _ => {}
+        }
+        if kind != "sub_agent_report" && out.content.len() != content_before {
+            out.has_nonreport_content = true;
         }
     }
     out

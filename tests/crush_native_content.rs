@@ -423,3 +423,123 @@ fn original_native_database_without_provider_column_still_delivers_history() {
     assert_eq!(answer.created_at, Some(1_733_000_001_000));
     assert_eq!(before, fs::read(path).unwrap());
 }
+
+#[test]
+fn native_bang_shells_and_delivered_reports_survive_with_distinct_authorship() {
+    // charmbracelet/crush 6db1e6d3: internal/message/{message,content}.go
+    // encodes both part types. internal/shell/persist_message.go writes bang
+    // commands with role=user. Detached reports also use user-role envelopes.
+    let (_directory, path) = store(&[
+        (
+            "user",
+            json!([
+                {"type":"shell_command","data":{"command":"cargo test","output":"2 tests failed","exit_code":101}},
+                {"type":"finish","data":{"reason":"stop"}}
+            ]),
+            1_733_000_000,
+        ),
+        (
+            "user",
+            json!([
+                {"type":"sub_agent_report","data":{
+                    "label":"parser review","output":"Two checks are missing",
+                    "failed":false,"model":"anthropic/claude","mid_turn":true
+                }},
+                {"type":"finish","data":{"reason":"stop"}}
+            ]),
+            1_733_000_001,
+        ),
+        (
+            "user",
+            json!([{"type":"sub_agent_report","data":{
+                "job":"07A","label":"integration tests","output":"fixture missing","failed":true
+            }}]),
+            1_733_000_002,
+        ),
+    ]);
+    let connector = CrushConnector::new();
+    let conversations = connector.scan(&context(path)).unwrap();
+    let messages = &conversations[0].messages;
+    assert_eq!(messages.len(), 3);
+    let shell = &messages[0];
+    assert_eq!(shell.role, "user");
+    assert_eq!(shell.author.as_deref(), Some("user"));
+    assert_eq!(shell.content, "$ cargo test\n2 tests failed");
+    assert_eq!(
+        shell.extra["cass"]["shell_commands"],
+        json!([{"exit_code":101}])
+    );
+    let child = &messages[1];
+    assert_eq!(child.role, "tool");
+    assert_eq!(child.author.as_deref(), Some("subagent"));
+    assert_eq!(
+        child.content,
+        "[Subagent: parser review]\nTwo checks are missing"
+    );
+    assert_eq!(child.extra["cass"]["native_role"], "user");
+    assert_eq!(
+        child.extra["cass"]["subagent_reports"],
+        json!([{"label":"parser review","failed":false,"model":"anthropic/claude","mid_turn":true}])
+    );
+    let job = &messages[2];
+    assert_eq!(job.role, "tool");
+    assert_eq!(job.author.as_deref(), Some("background_job"));
+    assert_eq!(
+        job.content,
+        "[Background job 07A: integration tests]\nfixture missing"
+    );
+    assert_eq!(job.extra["cass"]["subagent_reports"][0]["job"], "07A");
+    assert_eq!(job.extra["cass"]["subagent_reports"][0]["failed"], true);
+    for message in messages {
+        assert!(message.invocations.is_empty());
+        assert_eq!(message.extra["cass"]["tool_call_count"], 0);
+    }
+}
+
+#[test]
+fn mixed_native_parts_preserve_order_and_keep_authored_text_attributed_to_the_user() {
+    let (_directory, path) = store(&[
+        (
+            "user",
+            json!([
+                {"type":"text","data":{"text":"Inspect these results"}},
+                {"type":"sub_agent_report","data":{"label":"review","output":"done"}},
+                {"type":"shell_command","data":{"command":"pwd","output":"/project","exit_code":0}},
+                {"type":"text","data":{"text":"What next?"}},
+                {"type":"text","data":{"hidden":true,"text":"hidden continuation"}}
+            ]),
+            1_733_000_000,
+        ),
+        (
+            "user",
+            json!([
+                {"type":"sub_agent_report","data":{"job":"job-1","label":"build","output":""}},
+                {"type":"sub_agent_report","data":{"label":"review","output":"second result"}}
+            ]),
+            1_733_000_001,
+        ),
+    ]);
+    let conversations = CrushConnector::new().scan(&context(path)).unwrap();
+    let mixed = &conversations[0].messages[0];
+    assert_eq!(mixed.role, "user");
+    assert_eq!(
+        mixed.content,
+        "Inspect these results\n[Subagent: review]\ndone\n$ pwd\n/project\nWhat next?"
+    );
+    assert!(mixed.extra["cass"]["native_role"].is_null());
+    assert_eq!(mixed.extra["cass"]["shell_commands"][0]["exit_code"], 0);
+    let reports = &conversations[0].messages[1];
+    assert_eq!(reports.role, "tool");
+    assert_eq!(reports.author.as_deref(), Some("tool"));
+    assert_eq!(
+        reports.content,
+        "[Background job job-1: build]\n[Subagent: review]\nsecond result"
+    );
+    assert_eq!(
+        reports.extra["cass"]["subagent_reports"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
