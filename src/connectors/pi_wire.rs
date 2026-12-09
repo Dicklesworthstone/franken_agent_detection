@@ -1629,8 +1629,8 @@ fn home_sources(
     excluded_paths: &[PathBuf],
     seen_session_paths: &mut HashSet<PathBuf>,
 ) -> Vec<HomeSource> {
+    use super::utils::source_file_modified_since;
     use super::{DiscoveredSourceFile, DiscoveredSourceRole};
-    use crate::connectors::file_modified_since;
 
     let home = &root.path;
     let mut out = Vec::new();
@@ -1690,7 +1690,7 @@ fn home_sources(
             || super::pi_durable::is_bonsai_source(&file)
             || path_is_excluded(&file, excluded_paths)
             || !seen_session_paths.insert(dedupe_path_key(&file))
-            || !file_modified_since(&file, ctx.since_ts)
+            || !source_file_modified_since(&file, ctx.since_ts, &root.origin)
         {
             continue;
         }

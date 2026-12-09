@@ -315,17 +315,58 @@ pub fn percent_decode_utf8(input: &str) -> String {
 /// Check if a file was modified since the given timestamp.
 /// Returns true if the file should be processed (modified since timestamp or no timestamp given).
 #[must_use]
-pub fn file_modified_since(path: &std::path::Path, since_ts: Option<i64>) -> bool {
+pub fn file_modified_since(path: &Path, since_ts: Option<i64>) -> bool {
+    file_changed_since(path, since_ts, false)
+}
+
+/// A named local source can receive copies from another machine with their
+/// original mtimes intact. Consider the local arrival/change clock as well
+/// as mtime, leaving the on-disk mtime in discovery and resume identities.
+pub(super) fn source_file_modified_since(
+    path: &Path,
+    since_ts: Option<i64>,
+    origin: &crate::types::Origin,
+) -> bool {
+    let named_local = origin.is_local() && origin.source_id != crate::types::LOCAL_SOURCE_ID;
+    file_changed_since(path, since_ts, named_local)
+}
+
+fn file_changed_since(path: &Path, since_ts: Option<i64>, include_arrivals: bool) -> bool {
     since_ts.is_none_or(|ts| {
         let threshold = ts.saturating_sub(1_000);
-        std::fs::metadata(path)
-            .and_then(|m| m.modified())
-            .map_or(true, |mt| {
-                mt.duration_since(std::time::UNIX_EPOCH).map_or(true, |d| {
-                    i64::try_from(d.as_millis()).unwrap_or(i64::MAX) >= threshold
-                })
-            })
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return true;
+        };
+        metadata
+            .modified()
+            .ok()
+            .and_then(time_millis)
+            .is_none_or(|mtime| mtime >= threshold)
+            || (include_arrivals
+                && local_change_millis(&metadata).is_some_and(|time| time >= threshold))
     })
+}
+
+fn time_millis(time: std::time::SystemTime) -> Option<i64> {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+}
+
+#[cfg(unix)]
+fn local_change_millis(metadata: &std::fs::Metadata) -> Option<i64> {
+    use std::os::unix::fs::MetadataExt;
+    // Copying with preserved mtime and renaming a file into the store both
+    // update inode change time. Reading the file only updates atime.
+    metadata
+        .ctime()
+        .checked_mul(1_000)?
+        .checked_add(metadata.ctime_nsec() / 1_000_000)
+}
+
+#[cfg(not(unix))]
+fn local_change_millis(metadata: &std::fs::Metadata) -> Option<i64> {
+    metadata.created().ok().and_then(time_millis)
 }
 
 /// Parse a timestamp from either i64 milliseconds or ISO-8601 string.

@@ -69,7 +69,7 @@ use super::utils::{
     MAX_SCAN_FILE_BYTES, dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded,
     read_capped_bytes, unwrap_skill_invocations,
 };
-use super::{Connector, file_modified_since, franken_detection_for_connector};
+use super::{Connector, franken_detection_for_connector};
 use crate::types::{
     DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
 };
@@ -1640,11 +1640,14 @@ fn store_modified_since(
     ctx: &ScanContext,
     excluded: &[PathBuf],
 ) -> bool {
+    let changed = |path: &Path| {
+        super::utils::source_file_modified_since(path, ctx.since_ts, &candidate.root.origin)
+    };
     if candidate.backend == DurableBackend::Sqlite {
         return sqlite_source(candidate, excluded).is_none_or(|source| source.modified_since(ctx));
     }
     if candidate.slug == "bonsai" {
-        return file_modified_since(&candidate.path, ctx.since_ts);
+        return changed(&candidate.path);
     }
     // A document event belongs only to its adjacent main log, even after the
     // document has been deleted or a copied repair retained its old mtime.
@@ -1655,7 +1658,7 @@ fn store_modified_since(
     {
         return true;
     }
-    if file_modified_since(&candidate.path, ctx.since_ts) {
+    if changed(&candidate.path) {
         return true;
     }
     // Metadata repairs and delayed copies do not append a new main marker.
@@ -1666,7 +1669,7 @@ fn store_modified_since(
             entries.flatten().any(|entry| {
                 document_id(&entry.path()).is_some()
                     && !path_is_excluded(&entry.path(), excluded)
-                    && file_modified_since(&entry.path(), ctx.since_ts)
+                    && changed(&entry.path())
             })
         })
     })

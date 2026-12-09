@@ -74,6 +74,56 @@ fn store(directory: &Path) -> (PathBuf, PathBuf) {
     (main, doc)
 }
 
+#[cfg(unix)]
+#[test]
+fn backdated_local_archives_refresh_jsonl_and_sqlite_discovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let (main, doc) = store(temp.path());
+    modified(&main, OLD);
+    modified(&doc, OLD);
+    let named = |path: &Path| {
+        let mut ctx = context(path, Some(SINCE));
+        ctx.scan_roots[0].origin.source_id = "backup".into();
+        ctx
+    };
+    let connector = PiDurableConnector::new();
+    assert!(
+        connector
+            .scan(&context(&main, Some(SINCE)))
+            .unwrap()
+            .is_empty()
+    );
+    let conversation = connector.scan(&named(&main)).unwrap().remove(0);
+    assert_eq!(
+        conversation.workspace.as_deref(),
+        Some(Path::new("/remote/original"))
+    );
+    assert_eq!(conversation.messages[0].content, "durable question");
+
+    // SQLite discovery consults filesystem metadata before schema admission.
+    let db = temp.path().join("session.sqlite");
+    let wal = temp.path().join("session.sqlite-wal");
+    fs::write(&db, b"database").unwrap();
+    fs::write(&wal, b"wal").unwrap();
+    modified(&db, OLD);
+    modified(&wal, OLD);
+    assert!(
+        connector
+            .discover_source_files(&context(&db, Some(SINCE)))
+            .unwrap()
+            .is_empty()
+    );
+    let sources = connector.discover_source_files(&named(&db)).unwrap();
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0].source_path, db);
+    assert_eq!(sources[1].source_path, wal);
+    assert!(
+        sources
+            .iter()
+            .all(|source| source.modified_at_ms == Some(i64::try_from(OLD).unwrap()))
+    );
+}
+
 #[test]
 fn discovery_includes_only_committed_active_agent_documents() {
     let temp = tempfile::tempdir().unwrap();
