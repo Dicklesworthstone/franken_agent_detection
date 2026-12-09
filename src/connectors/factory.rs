@@ -10,6 +10,7 @@
 //! The workspace path slug encodes the original working directory path,
 //! e.g., `-Users-alice-Dev-myproject` for `/Users/alice/Dev/myproject`.
 
+mod message;
 mod mirror;
 
 use std::collections::HashSet;
@@ -24,15 +25,9 @@ use walkdir::WalkDir;
 use super::jsonl::JsonlLines;
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
 use super::source_read::{SourceFailures, SourceSnapshot};
-use super::utils::{
-    dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, read_capped,
-    unwrap_skill_invocations,
-};
-use super::{
-    Connector, extract_invocations_from_content_blocks, file_modified_since, flatten_content,
-    franken_detection_for_connector, parse_timestamp,
-};
-use crate::types::{DetectionResult, NormalizedConversation, NormalizedMessage};
+use super::utils::{dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, read_capped};
+use super::{Connector, file_modified_since, franken_detection_for_connector, parse_timestamp};
+use crate::types::{DetectionResult, NormalizedConversation};
 
 pub struct FactoryConnector;
 
@@ -471,54 +466,7 @@ fn parse_factory_session_reader(
                 // Track session bounds robustly even if events are out of order.
                 update_time_bounds(&mut started_at, &mut ended_at, created);
 
-                // Extract role from message.role. Role-less entries default
-                // to assistant (model-side), matching qwen's normalization;
-                // "unknown" is outside the conformance contract's role set.
-                let role = val
-                    .get("message")
-                    .and_then(|m| m.get("role"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("assistant");
-
-                // Extract content from message.content
-                let content_val = val.get("message").and_then(|m| m.get("content"));
-                let content_str = content_val.map(flatten_content).unwrap_or_default();
-
-                // Skip entries with empty content
-                if content_str.trim().is_empty() {
-                    continue;
-                }
-
-                // Extract model for author field (from message if present)
-                let author = val
-                    .get("message")
-                    .and_then(|m| m.get("model"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-
-                let mut invocations =
-                    content_val.map_or_else(Vec::new, extract_invocations_from_content_blocks);
-                unwrap_skill_invocations(&mut invocations);
-                let role = role.to_string();
-                let mut extra = val;
-                if !invocations.is_empty()
-                    && let Some(obj) = extra.as_object_mut()
-                {
-                    obj.insert(
-                        "cass".to_string(),
-                        serde_json::json!({ "tool_call_count": invocations.len() }),
-                    );
-                }
-                messages.push(NormalizedMessage {
-                    idx: 0, // Will be reassigned after collection
-                    role,
-                    author,
-                    created_at: created,
-                    content: content_str,
-                    extra,
-                    invocations,
-                    snippets: Vec::new(),
-                });
+                message::append(val, created, &mut messages);
             }
             // Skip other types: todo_state, tool_result, etc.
             _ => {}
