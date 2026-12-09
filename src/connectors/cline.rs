@@ -481,12 +481,12 @@ impl ClineConnector {
             }
         } else {
             let mut explicit = Vec::new();
+            let server_stores =
+                crate::CLINE_SERVER_FOLDERS.map(|server| [server, "data", "User", "globalStorage"]);
             for root in &ctx.scan_roots {
                 let mut paths = Vec::new();
                 for store in [
                     &[".cline", "data", "sessions"][..],
-                    &[".vscode-server", "data", "User", "globalStorage"][..],
-                    &[".vscode-server-insiders", "data", "User", "globalStorage"][..],
                     &[".config", "Code", "User", "globalStorage"][..],
                     &[".config", "Code - Insiders", "User", "globalStorage"][..],
                     &[".config", "VSCodium", "User", "globalStorage"][..],
@@ -529,7 +529,10 @@ impl ClineConnector {
                     ][..],
                     &["AppData", "Roaming", "VSCodium", "User", "globalStorage"][..],
                     &["AppData", "Roaming", "Cursor", "User", "globalStorage"][..],
-                ] {
+                ]
+                .into_iter()
+                .chain(server_stores.iter().map(<[_; 4]>::as_slice))
+                {
                     if store == [".cline", "data", "sessions"] {
                         if let Some(file) = root.mirrored_file_in_store(store)
                             && (Self::sdk_message_id(&file.path).is_some()

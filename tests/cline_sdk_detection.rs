@@ -509,7 +509,10 @@ fn remote_cline_probes_include_sdk_and_legacy_stores() {
 #[cfg(unix)]
 fn remote_extension_hosts_detect_and_scan_only_the_owning_extension() {
     // Cline #4359 (dev containers) and Roo-Code #4174 (VS Code Server)
-    // report these extension-owned task stores. The server itself is common
+    // report these stores. Roo-Code #1409 exercises Cursor's Remote SSH
+    // host. Cline #886 records VSCodium Remote SSH, and VSCodium's
+    // prepare_vscode.sh sets serverDataFolderName for stable and insiders.
+    // The server itself is common
     // to many unrelated extensions and cannot establish a Cline installation.
     for (folder, extension, store) in [
         (
@@ -521,6 +524,21 @@ fn remote_extension_hosts_detect_and_scan_only_the_owning_extension() {
             ".vscode-server-insiders",
             "rooveterinaryinc.roo-cline",
             "home/.vscode-server-insiders/data/User/globalStorage/rooveterinaryinc.roo-cline",
+        ),
+        (
+            ".cursor-server",
+            "rooveterinaryinc.roo-cline",
+            "home/.cursor-server/data/User/globalStorage/rooveterinaryinc.roo-cline",
+        ),
+        (
+            ".vscodium-server",
+            "saoudrizwan.claude-dev",
+            "home/.vscodium-server/data/User/globalStorage/saoudrizwan.claude-dev",
+        ),
+        (
+            ".vscodium-server-insiders",
+            "rooveterinaryinc.roo-cline",
+            "home/.vscodium-server-insiders/data/User/globalStorage/rooveterinaryinc.roo-cline",
         ),
     ] {
         let mut fixture = Fixture {

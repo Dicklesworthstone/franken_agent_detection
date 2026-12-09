@@ -709,7 +709,10 @@ fn sdk_copied_exact_files_use_adjacent_manifest_instead_of_recorded_absolute_pat
 #[test]
 fn legacy_exact_transcripts_and_tasks_under_a_sessions_archive_remain_readable() {
     let root = TempDir::new().unwrap();
-    for filename in ["ui_messages.json", "api_conversation_history.json"] {
+    for (filename, format) in [
+        ("ui_messages.json", "ui"),
+        ("api_conversation_history.json", "api"),
+    ] {
         let task = root.path().join("backup/sessions").join(filename);
         let file = task.join(filename);
         write_json(
@@ -733,7 +736,7 @@ fn legacy_exact_transcripts_and_tasks_under_a_sessions_archive_remain_readable()
                     .map_or_else(Origin::local, |root| root.origin.clone());
                 assert_eq!(
                     conversation.metadata,
-                    json!({"source":"cline", "origin":origin})
+                    json!({"source":"cline", "origin":origin, "history_format":format})
                 );
             }
         }

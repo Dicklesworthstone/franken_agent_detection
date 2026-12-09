@@ -478,7 +478,13 @@ pub(crate) fn cline_sdk_sessions_root() -> Option<PathBuf> {
 }
 
 // VS Code's server.main.ts places User data under <server folder>/data.
-const CLINE_SERVER_FOLDERS: [&str; 2] = [".vscode-server", ".vscode-server-insiders"];
+const CLINE_SERVER_FOLDERS: [&str; 5] = [
+    ".vscode-server",
+    ".vscode-server-insiders",
+    ".cursor-server",
+    ".vscodium-server",
+    ".vscodium-server-insiders",
+];
 
 fn cline_storage_probe_roots_from_home(home: &std::path::Path) -> Vec<PathBuf> {
     let mut roots = Vec::new();

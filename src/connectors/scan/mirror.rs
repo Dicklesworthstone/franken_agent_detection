@@ -74,19 +74,22 @@ pub(super) fn file_source_parent(source: &str) -> Option<&str> {
 }
 
 fn is_amp_or_cline_store(store: &[&str]) -> bool {
+    if let [
+        server,
+        "data",
+        "User",
+        "globalStorage",
+        "saoudrizwan.claude-dev" | "rooveterinaryinc.roo-cline",
+    ] = store
+    {
+        return crate::CLINE_SERVER_FOLDERS.contains(server);
+    }
     matches!(
         store,
         [".local", "share", "amp"]
             | ["Library", "Application Support", "amp"]
             | ["AppData", "Roaming", "amp"]
             | [".cline", "data", "sessions"]
-            | [
-                ".vscode-server" | ".vscode-server-insiders",
-                "data",
-                "User",
-                "globalStorage",
-                "saoudrizwan.claude-dev" | "rooveterinaryinc.roo-cline",
-            ]
             | [
                 ".config",
                 "Code" | "Code - Insiders" | "VSCodium" | "Cursor",

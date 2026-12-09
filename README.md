@@ -301,8 +301,19 @@ added. Mixed-model turns retain their individual model labels without being
 attributed to the selected model alone. Invalid or overflowing totals do not
 fall back to an older saved count.
 
-Cline reads extension task stores at `tasks/<taskId>/ui_messages.json`, with
-`api_conversation_history.json` as the fallback when UI history is absent.
+Cline and Roo Code read tasks from their own extension stores. On a remote
+development host, look under `~/<server>/data/User/globalStorage`. The supported
+server directories are `.vscode-server`, `.vscode-server-insiders`,
+`.cursor-server`, `.vscodium-server`, and `.vscodium-server-insiders`.
+The extension directories are `saoudrizwan.claude-dev` for Cline and `rooveterinaryinc.roo-cline` for
+Roo Code. A copied remote home can contain both extensions. A selected copy of
+an individual task or tasks directory keeps that narrower scope.
+
+Both extensions prefer `tasks/<taskId>/ui_messages.json`. In a named Cline
+store the next choices are `claude_messages.json` and then
+`api_conversation_history.json`. In a named Roo Code store the API history takes
+precedence over `claude_messages.json`. The normalized `history_format` field
+records whether the selected transcript uses the UI or API format.
 Legacy direct `<store>/<taskId>` layouts remain supported. Exact transcript
 files, task directories, `tasks` directories and extension roots keep their
 scope, and overlapping roots share one task selection. Native `ask` / `say`
