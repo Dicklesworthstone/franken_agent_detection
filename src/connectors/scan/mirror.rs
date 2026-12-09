@@ -81,6 +81,13 @@ fn is_amp_or_cline_store(store: &[&str]) -> bool {
             | ["AppData", "Roaming", "amp"]
             | [".cline", "data", "sessions"]
             | [
+                ".vscode-server" | ".vscode-server-insiders",
+                "data",
+                "User",
+                "globalStorage",
+                "saoudrizwan.claude-dev" | "rooveterinaryinc.roo-cline",
+            ]
+            | [
                 ".config",
                 "Code" | "Code - Insiders" | "VSCodium" | "Cursor",
                 "User",

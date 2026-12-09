@@ -562,6 +562,19 @@ fn remote_extension_hosts_detect_and_scan_only_the_owning_extension() {
                 container.join("tasks/legacy-task/ui_messages.json")
             );
 
+            // A copied remote home expands to the provider-owned store,
+            // while a sibling extension with an identical task stays out.
+            let home = ScanRoot::remote(
+                fixture.directory.path().to_path_buf(),
+                Origin::remote("linux-server"),
+                None,
+            )
+            .with_mirrored_source_path("/home/home");
+            let ctx = ScanContext::with_roots(PathBuf::new(), vec![home], None);
+            let files = ClineConnector::new().discover_source_files(&ctx).unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].source_path, fixture.path(&relative));
+
             for scope in [
                 "home".to_string(),
                 format!("home/{folder}"),
