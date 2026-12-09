@@ -426,6 +426,16 @@ Child conversations use `<parent>/subagents/<child>` identities and retain the
 native child and parent IDs, so a divergent top-level copy or a same-named child
 under another parent stays independent. Exact files, selected subtrees, and
 copied remote histories keep their scope, origin, and workspace mappings.
+With the `cursor` feature, the connector also reads Cursor CLI's resumable
+`chats/<workspace-hash>/<session-uuid>/store.db` when a readable transcript
+for that native ID is absent from the selected origin. It follows the active
+turn index in one read transaction and checks referenced SHA-256 digests.
+User prompts, assistant replies and visible reasoning retain their recorded
+order and available timestamps. Model-context snapshots and unreferenced
+blobs stay outside the conversation. The raw database can hold file contents
+and an encryption key. A pre-copied database can be selected explicitly;
+use readable transcripts for remote file collection.
+
 Project metadata changes and deletion watches refresh their owning transcripts;
 `CASS_SKIP_SUBAGENTS` excludes delegated histories before reading transcripts.
 

@@ -111,6 +111,7 @@ struct Scope {
 fn scopes(ctx: &ScanContext, excluded: &[PathBuf]) -> Vec<Scope> {
     let roots = if ctx.use_default_detection() {
         if selected_scope(&ctx.data_dir)
+            || CursorConnector::selected_cli_scope(&ctx.data_dir)
             || CursorConnector::selected_database(&ctx.data_dir).is_some()
             || (CursorConnector::looks_like_base(&ctx.data_dir)
                 && env_path_nonempty("CASS_CURSOR_PROJECTS_ROOT").is_none())

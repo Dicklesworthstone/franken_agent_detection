@@ -29,6 +29,8 @@
 )]
 
 mod agent_transcripts;
+#[cfg(feature = "cursor")]
+mod cli_store;
 mod prompt;
 mod storage_roots;
 mod text_transcript;
@@ -154,6 +156,18 @@ impl CursorConnector {
     }
 
     /// A watcher can select a WAL after a checkpoint has removed it.
+    fn selected_cli_scope(path: &Path) -> bool {
+        #[cfg(feature = "cursor")]
+        {
+            cli_store::selected(path)
+        }
+        #[cfg(not(feature = "cursor"))]
+        {
+            path.file_name()
+                .is_some_and(|s| s == "store.db" || s == "store.db-wal")
+        }
+    }
+
     fn selected_database(path: &Path) -> Option<PathBuf> {
         if path.is_dir() {
             return None;
@@ -296,10 +310,14 @@ impl CursorConnector {
         let path = std::fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
         (
             Self::selected_database(&root.path).is_some()
+                || matches!(
+                    root.path.file_name().and_then(|s| s.to_str()),
+                    Some("store.db" | "store.db-wal")
+                )
                 || root.mirrored_source_path.as_deref().is_some_and(|source| {
                     matches!(
                         source.rsplit(['/', '\\']).next(),
-                        Some("state.vscdb" | "state.vscdb-wal")
+                        Some("state.vscdb" | "state.vscdb-wal" | "store.db" | "store.db-wal")
                     )
                 }),
             path.components().count(),
@@ -311,12 +329,14 @@ impl CursorConnector {
         let roots = if ctx.use_default_detection() {
             if Self::looks_like_base(&ctx.data_dir)
                 || agent_transcripts::selected_scope(&ctx.data_dir)
+                || Self::selected_cli_scope(&ctx.data_dir)
             {
                 vec![ScanRoot::local(ctx.data_dir.clone())]
             } else {
                 Self::app_support_dir()
-                    .map(ScanRoot::local)
                     .into_iter()
+                    .chain(crate::cursor_roots::cli_config_dir().map(|home| home.join("chats")))
+                    .map(ScanRoot::local)
                     .collect()
             }
         } else {
@@ -328,7 +348,7 @@ impl CursorConnector {
             if path_is_excluded(&root.path, excluded) {
                 continue;
             }
-            let mut databases = Vec::new();
+            let mut databases = cli_store::candidates(&root);
             if let Some(db) = Self::selected_database(&root.path) {
                 // Watchers can retain the directory's mirror metadata while
                 // replacing its physical selection with an exact file event.
@@ -406,7 +426,11 @@ impl CursorConnector {
             if root.origin.is_remote() && root.mirrored_source_path.is_some() {
                 // Exact file copies need their SQLite sibling bundle. Other
                 // mirrors must stay below the supplied transport container.
-                let boundary = if Self::selected_database(&root.path).is_some() {
+                let boundary = if Self::selected_database(&root.path).is_some()
+                    || matches!(
+                        root.path.file_name().and_then(|s| s.to_str()),
+                        Some("store.db" | "store.db-wal")
+                    ) {
                     root.path.parent().unwrap_or(&root.path)
                 } else {
                     &root.path
@@ -454,11 +478,27 @@ impl CursorConnector {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut out = Vec::new();
         #[cfg(feature = "cursor")]
-        out.extend(
-            Self::database_sources(ctx, &excluded_paths)
-                .iter()
-                .flat_map(|source| source.files().cloned()),
-        );
+        {
+            let databases = Self::database_sources(ctx, &excluded_paths);
+            let mut twins = cli_store::TranscriptTwins::inventory(ctx, &databases, &excluded_paths);
+            for source in databases {
+                let path = &source.database.source_path;
+                if twins.shadows(&source, &excluded_paths) {
+                    continue;
+                }
+                if !path.ends_with("store.db")
+                    || cli_store::with_session(
+                        path,
+                        cli_store::remote_id(&source.root),
+                        |id| twins.owns(&source.root, id, &excluded_paths),
+                        |_, _| Ok(()),
+                    )?
+                    .is_some()
+                {
+                    out.extend(source.files().cloned());
+                }
+            }
+        }
         Self::discover_agent_sources(ctx, &excluded_paths, &mut out);
         Ok(out)
     }
@@ -1708,32 +1748,45 @@ impl CursorConnector {
             let mut first_error = None;
             let mut failures = 0usize;
 
-            for source in Self::database_sources(ctx, &excluded_paths) {
+            let databases = Self::database_sources(ctx, &excluded_paths);
+            let mut twins = cli_store::TranscriptTwins::inventory(ctx, &databases, &excluded_paths);
+            for source in databases {
                 let db = &source.database.source_path;
                 ctx.tick();
+                if twins.shadows(&source, &excluded_paths) {
+                    continue;
+                }
                 let mut callback_failed = false;
-                let result = Self::stream_from_db(
-                    db,
-                    // Database/WAL freshness selected this store. Provider
-                    // activity timestamps cannot detect edits to old history.
-                    None,
-                    &excluded_paths,
-                    ctx.progress_tick.as_deref(),
-                    &mut |mut conversation| {
-                        if conversation.external_id.as_ref().is_some_and(|id| {
-                            !seen_db_session_ids
-                                .insert((source.root.origin.source_id.clone(), id.clone()))
-                        }) {
-                            return Ok(());
-                        }
-                        conversation.metadata["origin"] =
-                            serde_json::to_value(&source.root.origin)?;
-                        source.root.apply_workspace_rewrite(&mut conversation);
-                        let result = on_conversation(conversation);
-                        callback_failed = result.is_err();
-                        result
-                    },
-                );
+                let mut deliver = |mut conversation: NormalizedConversation| {
+                    if conversation.external_id.as_ref().is_some_and(|id| {
+                        !seen_db_session_ids
+                            .insert((source.root.origin.source_id.clone(), id.clone()))
+                    }) {
+                        return Ok(());
+                    }
+                    conversation.metadata["origin"] = serde_json::to_value(&source.root.origin)?;
+                    source.root.apply_workspace_rewrite(&mut conversation);
+                    let result = on_conversation(conversation);
+                    callback_failed = result.is_err();
+                    result
+                };
+                let result = if db.ends_with("store.db") {
+                    cli_store::with_session(
+                        db,
+                        cli_store::remote_id(&source.root),
+                        |id| twins.owns(&source.root, id, &excluded_paths),
+                        |connection, meta| cli_store::conversation(connection, db, meta),
+                    )
+                    .and_then(|session| session.flatten().map_or(Ok(()), &mut deliver))
+                } else {
+                    Self::stream_from_db(
+                        db,
+                        None,
+                        &excluded_paths,
+                        ctx.progress_tick.as_deref(),
+                        &mut deliver,
+                    )
+                };
                 if callback_failed {
                     return result;
                 }

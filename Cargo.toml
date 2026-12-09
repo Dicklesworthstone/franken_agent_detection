@@ -83,7 +83,7 @@ chatgpt-zip = ["connectors", "dep:zip"]
 antigravity-sqlite = ["connectors", "dep:frankensqlite", "dep:asupersync"]
 # Cursor: optional Composer/legacy state.vscdb access.
 # Native Agent JSONL transcripts remain available with `connectors`.
-cursor = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
+cursor = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync", "dep:sha2"]
 # OpenCode: SQLite database access for v1.2+ opencode.db
 opencode = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
 # Alma desktop 0.4.977: local-only, schema-checked chat history.

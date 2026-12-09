@@ -109,3 +109,17 @@ fn cli_stores_follow_native_precedence_and_coexist_with_project_transcripts() {
         &["home/.cursor/projects"],
     );
 }
+
+#[test]
+fn remote_cursor_probes_only_offer_the_readable_agent_project_tree() {
+    let (_, roots) = franken_agent_detection::default_probe_paths_tilde()
+        .into_iter()
+        .find(|(slug, _)| *slug == "cursor")
+        .unwrap();
+    assert!(roots.iter().any(|p| p == "~/.cursor/projects"));
+    assert!(
+        !roots
+            .iter()
+            .any(|p| p == "~/.cursor" || p.starts_with("~/.cursor/chats"))
+    );
+}

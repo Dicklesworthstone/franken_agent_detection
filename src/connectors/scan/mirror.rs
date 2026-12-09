@@ -133,7 +133,8 @@ fn is_cursor_store(store: &[&str]) -> bool {
         [".config", "Cursor", "User"]
             | ["Library", "Application Support", "Cursor", "User"]
             | ["AppData", "Roaming", "Cursor", "User"]
-            | [".cursor", "projects"]
+            | [".cursor", "projects" | "chats"]
+            | ["cursor", "chats"]
     )
 }
 

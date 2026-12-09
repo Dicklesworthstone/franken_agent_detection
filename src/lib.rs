@@ -2052,7 +2052,9 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
                 ],
                 "crush" => vec![tilde(&[".crush", "crush.db"]), tilde(&[".crush"])],
                 "cursor" => vec![
-                    tilde(&[".cursor"]),
+                    // The CLI chats store can contain encryption keys and opaque
+                    // model snapshots. Select the readable Agent transcripts.
+                    tilde(&[".cursor", "projects"]),
                     tilde(&[".config", "Cursor"]),
                     tilde(&[".config", "Cursor", "User"]),
                     tilde(&["Library", "Application Support", "Cursor", "User"]),
@@ -2412,7 +2414,12 @@ mod tests {
         // XDG is additive: the legacy home roots survive a globally exported
         // XDG_CONFIG_HOME.
         let without_xdg = claude_default_probe_roots(None, Some(&home));
-        assert_eq!(&roots[1..], &without_xdg[..]);
+        assert!(without_xdg.iter().all(|root| roots.contains(root)));
+        for name in ["claude-code-sessions", "local-agent-mode-sessions"] {
+            let redirected = xdg.join("Claude").join(name);
+            assert!(roots.contains(&redirected));
+            assert!(!without_xdg.contains(&redirected));
+        }
         assert_eq!(without_xdg[0], PathBuf::from("/home/u/.claude"));
     }
 

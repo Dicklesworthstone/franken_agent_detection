@@ -1,0 +1,334 @@
+//! The CLI resumes this content-addressed store without any Agent transcript.
+//! Native text DAG from xhluca/cursor-session-interoperability/docs/format.md.
+#![cfg(feature = "cursor")]
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use franken_agent_detection::connectors::sqlite_sync::{Connection, ConnectionExt};
+use franken_agent_detection::{
+    Connector, CursorConnector, DiscoveredSourceRole, Origin, ScanContext, ScanRoot,
+};
+use frankensqlite::params;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+const SESSION: &str = "00000000-1111-4222-8333-444444444444";
+const BUCKET: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn varint(mut value: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while value >= 128 {
+        bytes.push((value as u8 & 127) | 128);
+        value >>= 7;
+    }
+    bytes.push(value as u8);
+    bytes
+}
+fn field(tag: u64, value: &[u8]) -> Vec<u8> {
+    [
+        varint(tag * 8 + 2),
+        varint(value.len() as u64),
+        value.to_vec(),
+    ]
+    .concat()
+}
+fn stamp(tag: u64, ms: u64) -> Vec<u8> {
+    [varint(tag * 8), varint(ms)].concat()
+}
+fn hex(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for byte in bytes {
+        write!(text, "{byte:02x}").unwrap();
+    }
+    text
+}
+fn insert(db: &Connection, bytes: &[u8]) -> [u8; 32] {
+    let id: [u8; 32] = Sha256::digest(bytes).into();
+    db.execute_compat(
+        "INSERT INTO blobs (id,data) VALUES (?1,?2)",
+        params![hex(&id), bytes],
+    )
+    .unwrap();
+    id
+}
+fn fixture(path: &Path) -> Connection {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = Connection::open(path.to_str().unwrap()).unwrap();
+    db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        .unwrap();
+    db.execute("CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB)")
+        .unwrap();
+    let user = insert(
+        &db,
+        &[
+            field(1, b"Recover this question"),
+            stamp(25, 1_700_000_000_000),
+        ]
+        .concat(),
+    );
+    let reasoning = insert(
+        &db,
+        &field(
+            3,
+            &[
+                field(1, b"Inspect the history"),
+                stamp(4, 1_700_000_001_000),
+            ]
+            .concat(),
+        ),
+    );
+    let answer = insert(&db, &answer());
+    let agent = [field(1, &user), field(2, &reasoning), field(2, &answer)].concat();
+    let turn = insert(&db, &agent);
+    let index = insert(&db, &field(1, &turn));
+    let context = insert(&db, br#"{"role":"user","content":"PRIVATE_CONTEXT"}"#);
+    let root = insert(
+        &db,
+        &[
+            field(1, &context),
+            field(8, &index),
+            field(9, b"file:///original/work%20tree"),
+        ]
+        .concat(),
+    );
+    let meta=json!({"agentId":SESSION,"name":"Resume this work","latestRootBlobId":hex(&root),"blobEncryptionKey":"NEVER_INDEX_KEYS"}).to_string();
+    db.execute_compat(
+        "INSERT INTO meta VALUES ('0',?1)",
+        params![hex(meta.as_bytes())],
+    )
+    .unwrap();
+    insert(
+        &db,
+        br#"{"role":"assistant","content":"UNREFERENCED_BLOB"}"#,
+    );
+    db
+}
+fn answer() -> Vec<u8> {
+    field(
+        1,
+        &[
+            field(1, b"The original answer"),
+            stamp(2, 1_700_000_002_000),
+        ]
+        .concat(),
+    )
+}
+fn path(root: &Path) -> PathBuf {
+    root.join(".cursor/chats")
+        .join(BUCKET)
+        .join(SESSION)
+        .join("store.db")
+}
+fn ctx(path: &Path) -> ScanContext {
+    ScanContext::with_roots(
+        path.join("unused"),
+        vec![ScanRoot::local(path.to_owned())],
+        None,
+    )
+}
+
+#[test]
+fn store_only_sessions_follow_the_active_root_and_preserve_original_order_and_times() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = path(temp.path());
+    drop(fixture(&db));
+    for selected in [
+        temp.path().to_owned(),
+        db.clone(),
+        db.with_file_name("store.db-wal"),
+        db.parent().unwrap().to_owned(),
+    ] {
+        let ctx = ctx(&selected);
+        let files = CursorConnector::new().discover_source_files(&ctx).unwrap();
+        assert!(
+            files
+                .iter()
+                .any(|f| f.role == DiscoveredSourceRole::SqliteDatabase && f.source_path == db)
+        );
+        let conv = CursorConnector::new().scan(&ctx).unwrap().pop().unwrap();
+        assert_eq!(conv.external_id.as_deref(), Some(SESSION));
+        assert_eq!(conv.title.as_deref(), Some("Resume this work"));
+        assert_eq!(
+            conv.workspace.as_deref(),
+            Some(Path::new("/original/work tree"))
+        );
+        assert_eq!(
+            conv.messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Recover this question",
+                "Inspect the history",
+                "The original answer"
+            ]
+        );
+        assert_eq!(conv.messages[1].author.as_deref(), Some("reasoning"));
+        assert_eq!(conv.started_at, Some(1_700_000_000_000));
+        assert_eq!(conv.ended_at, Some(1_700_000_002_000));
+        assert!(
+            !serde_json::to_string(&conv)
+                .unwrap()
+                .contains("NEVER_INDEX_KEYS")
+        );
+    }
+}
+
+#[test]
+fn native_transcripts_own_matching_sessions_and_broken_selected_blobs_require_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = path(temp.path());
+    let writer = fixture(&db);
+    let transcripts = temp
+        .path()
+        .join(".cursor/projects/project/agent-transcripts");
+    fs::create_dir_all(&transcripts).unwrap();
+    let file = transcripts.join(format!("{SESSION}.jsonl"));
+    fs::write(&file, r#"{"role":"user","content":"Readable export"}"#).unwrap();
+    let connector = CursorConnector::new();
+    let conversations = connector.scan(&ctx(temp.path())).unwrap();
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].source_path, file);
+    writer
+        .execute_compat(
+            "DELETE FROM blobs WHERE id=?1",
+            params![hex(&Sha256::digest(answer()))],
+        )
+        .unwrap();
+    let mut count = 0;
+    let error = connector
+        .scan_with_callback(&ctx(&db), &mut |_| {
+            count += 1;
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(count, 0);
+    assert!(format!("{error:#}").contains("selected Cursor history blob"));
+}
+
+#[test]
+fn copied_cli_sessions_retain_origin_and_do_not_import_siblings() {
+    let temp = tempfile::tempdir().unwrap();
+    let transport = temp.path().join("copy");
+    let db = transport.join("store.db");
+    drop(fixture(&db));
+    let root = ScanRoot::remote(transport.clone(), Origin::remote("laptop"), None)
+        .with_mirrored_source_path(format!(
+            "/Users/me/.cursor/chats/{BUCKET}/{SESSION}/store.db"
+        ));
+    let ctx = ScanContext::with_roots(temp.path().to_owned(), vec![root], None);
+    let conversations = CursorConnector::new().scan(&ctx).unwrap();
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].metadata["origin"]["source_id"], "laptop");
+    assert_eq!(conversations[0].source_path, db);
+}
+
+#[test]
+fn damaged_digests_and_foreign_stores_do_not_produce_conversations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = path(tmp.path());
+    let writer = fixture(&path);
+    writer
+        .execute_compat(
+            "UPDATE blobs SET data=?1 WHERE id=?2",
+            params![
+                field(1, &field(1, b"incorrect replacement")),
+                hex(&Sha256::digest(answer()))
+            ],
+        )
+        .unwrap();
+    let error = CursorConnector::new().scan(&ctx(&path)).unwrap_err();
+    assert!(format!("{error:#}").contains("digest mismatch"));
+    let foreign = tmp.path().join("store.db");
+    let db = Connection::open(foreign.to_str().unwrap()).unwrap();
+    db.execute_batch(
+        "CREATE TABLE meta(name TEXT, description TEXT);
+         CREATE TABLE blobs(key TEXT, contents BLOB);",
+    )
+    .unwrap();
+    assert!(
+        CursorConnector::new()
+            .scan(&ctx(&foreign))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        CursorConnector::new()
+            .scan(&ctx(&foreign))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        CursorConnector::new()
+            .discover_source_files(&ctx(&foreign))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn empty_and_malformed_twin_transcripts_fall_back_to_the_native_db_even_when_old() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = path(tmp.path());
+    drop(fixture(&db));
+    let dir = tmp
+        .path()
+        .join(".cursor/projects/project/agent-transcripts");
+    fs::create_dir_all(&dir).unwrap();
+    let twin = dir.join(format!("{SESSION}.jsonl"));
+    for contents in ["", "torn metadata\n", "{\"type\":\"turn_ended\"}\n"] {
+        fs::write(&twin, contents).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_650_000_000);
+        fs::File::open(&twin).unwrap().set_modified(old).unwrap();
+        for since in [None, Some(1_650_000_100_000)] {
+            let mut context = ctx(tmp.path());
+            context.since_ts = since;
+            let connector = CursorConnector::new();
+            let conversations = connector.scan(&context).unwrap();
+            assert_eq!(conversations.len(), 1);
+            assert_eq!(conversations[0].source_path, db);
+            assert!(
+                connector
+                    .discover_source_files(&context)
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.source_path == db)
+            );
+        }
+    }
+    fs::write(&twin, r#"{"role":"user","content":"Real export"}"#).unwrap();
+    fs::write(&db, b"corrupt secondary database").unwrap();
+    let connector = CursorConnector::new();
+    let all = ctx(tmp.path());
+    assert_eq!(connector.scan(&all).unwrap()[0].source_path, twin);
+    assert!(
+        !connector
+            .discover_source_files(&all)
+            .unwrap()
+            .iter()
+            .any(|s| s.source_path == db)
+    );
+}
+
+#[test]
+fn thirty_two_byte_inline_user_messages_are_not_mistaken_for_missing_digests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = path(tmp.path());
+    let writer = fixture(&db);
+    let text = "A thirty byte inline question!";
+    let user = field(1, text.as_bytes());
+    assert_eq!(user.len(), 32);
+    let turn = field(1, &user);
+    let root = insert(&writer, &field(8, &field(1, &turn)));
+    let meta = json!({"agentId":SESSION,"latestRootBlobId":hex(&root)}).to_string();
+    writer
+        .execute_compat(
+            "UPDATE meta SET value=?1 WHERE key='0'",
+            params![hex(meta.as_bytes())],
+        )
+        .unwrap();
+    let result = CursorConnector::new().scan(&ctx(&db)).unwrap();
+    assert_eq!(result[0].messages[0].content, text);
+}

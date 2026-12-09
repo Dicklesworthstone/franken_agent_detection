@@ -1,0 +1,300 @@
+//! Read the active Cursor CLI session DAG. Native format and CLI resume proof:
+//! https://github.com/xhluca/cursor-session-interoperability/blob/main/docs/format.md
+//! The selected root's field 8 contains the user-facing turn projection.
+//! Root field 1 also references model context, system prompts and environment
+//! snapshots, and is deliberately not treated as a transcript.
+
+mod paths;
+mod twins;
+pub(super) use twins::TranscriptTwins;
+mod wire;
+
+use std::borrow::Cow;
+use std::path::Path;
+
+use anyhow::{Context, Result, ensure};
+use frankensqlite::compat::RowExt;
+use frankensqlite::params;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::{
+    Connection, ConnectionExt, CursorConnector, MAX_SCAN_FILE_BYTES, NormalizedConversation,
+    NormalizedMessage, parse_timestamp, reindex_messages,
+};
+pub(super) use paths::{candidates, remote_id, selected};
+use wire::Fields;
+
+fn unhex(text: &str) -> Result<Vec<u8>> {
+    ensure!(
+        text.len().is_multiple_of(2) && text.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid Cursor metadata encoding"
+    );
+    (0..text.len())
+        .step_by(2)
+        .map(|i| Ok(u8::from_str_radix(&text[i..i + 2], 16)?))
+        .collect()
+}
+
+struct Read<'a> {
+    db: &'a Connection,
+    remaining: u64,
+}
+
+impl Read<'_> {
+    fn blob(&mut self, id: &str) -> Result<Option<Vec<u8>>> {
+        ensure!(
+            id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid Cursor blob reference"
+        );
+        // Avoid loading an oversized blob while distinguishing it from an
+        // absent hash (an exact 32-byte inline message can have that shape).
+        let blobs: Vec<Option<Vec<u8>>> = self.db.query_map_collect(
+            "SELECT CASE WHEN length(data) <= ?2 THEN data ELSE NULL END FROM blobs WHERE id = ?1",
+            params![id, i64::try_from(self.remaining)?],
+            |row| row.get_typed(0),
+        )?;
+        let Some(data) = blobs.into_iter().next() else {
+            return Ok(None);
+        };
+        let data = data.context("oversized selected Cursor history blob")?;
+        ensure!(
+            Sha256::digest(&data).as_slice() == unhex(id)?,
+            "selected Cursor history blob digest mismatch"
+        );
+        self.remaining -= u64::try_from(data.len())?;
+        Ok(Some(data))
+    }
+
+    fn node<'a>(
+        &mut self,
+        field: &'a [u8],
+        inline: impl FnOnce(&Fields<'_>) -> bool,
+    ) -> Result<Cow<'a, [u8]>> {
+        if field.len() != 32 {
+            return Ok(Cow::Borrowed(field));
+        }
+        use std::fmt::Write as _;
+        let mut id = String::with_capacity(64);
+        for byte in field {
+            write!(id, "{byte:02x}")?;
+        }
+        if let Some(blob) = self.blob(&id)? {
+            return Ok(Cow::Owned(blob));
+        }
+        // Length alone cannot distinguish a digest from a short embedded
+        // protobuf. Only allow a missing candidate hash as a complete node
+        // with the expected native field shape at this exact edge.
+        ensure!(
+            Fields::parse(field).is_ok_and(|f| inline(&f)),
+            "missing selected Cursor history blob"
+        );
+        Ok(Cow::Borrowed(field))
+    }
+}
+
+fn message(
+    role: &str,
+    author: Option<&str>,
+    content: &str,
+    created_at: Option<i64>,
+) -> NormalizedMessage {
+    NormalizedMessage {
+        idx: 0,
+        role: role.to_owned(),
+        author: author.map(str::to_owned),
+        created_at,
+        content: content.to_owned(),
+        extra: json!({}),
+        invocations: Vec::new(),
+        snippets: Vec::new(),
+    }
+}
+
+fn turn(
+    read: &mut Read<'_>,
+    fields: &Fields<'_>,
+    messages: &mut Vec<NormalizedMessage>,
+) -> Result<()> {
+    for user in fields.all(1) {
+        let node = read.node(user, |f| f.text(1).is_some())?;
+        let user = Fields::parse(&node)?;
+        if let Some(raw) = user.text(1) {
+            let (text, stamp) = super::prompt::unwrap(raw).unwrap_or((raw, None));
+            let time = user.timestamp(25).or_else(|| user.timestamp(26)).or(stamp);
+            messages.push(message("user", None, text, time));
+        }
+    }
+    for step in fields.all(2) {
+        let node = read.node(step, |f| {
+            [1, 3].iter().any(|&tag| {
+                f.all(tag)
+                    .any(|v| Fields::parse(v).is_ok_and(|b| b.text(1).is_some()))
+            })
+        })?;
+        let step = Fields::parse(&node)?;
+        for (tag, author) in [(1, None), (3, Some("reasoning"))] {
+            for nested in step.all(tag) {
+                let block = Fields::parse(nested)?;
+                if let Some(text) = block.text(1) {
+                    let time = if tag == 1 {
+                        block.timestamp(2)
+                    } else {
+                        block.timestamp(4).or_else(|| block.timestamp(3))
+                    };
+                    messages.push(message("assistant", author, text, time));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn metadata(db: &Connection, path: &Path, tables: &[String]) -> Result<Option<Value>> {
+    if !["meta", "blobs"]
+        .iter()
+        .all(|required| tables.iter().any(|table| table == required))
+    {
+        return Ok(None);
+    }
+    // The filename and both table names are generic. Check the columns before
+    // applying Cursor's key and blob queries to an explicitly selected file.
+    for (sql, required) in [
+        ("PRAGMA table_info(meta)", ["key", "value"]),
+        ("PRAGMA table_info(blobs)", ["id", "data"]),
+    ] {
+        let columns: Vec<String> = db.query_map_collect(sql, &[], |row| row.get_typed(1))?;
+        if !required
+            .iter()
+            .all(|name| columns.iter().any(|column| column == name))
+        {
+            return Ok(None);
+        }
+    }
+    let records: Vec<String> = db.query_map_collect(
+        "SELECT value FROM meta WHERE key = '0' AND length(value) <= 2097152",
+        &[],
+        |row| row.get_typed(0),
+    )?;
+    let Some(encoded) = records.first() else {
+        return Ok(None);
+    };
+    let meta: Value =
+        serde_json::from_slice(&unhex(encoded)?).context("invalid Cursor session metadata")?;
+    let Some(id) = meta["agentId"].as_str().filter(|id| paths::uuid(id)) else {
+        return Ok(None);
+    };
+    if path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .is_some_and(|dir| paths::uuid(dir) && dir != id)
+    {
+        return Ok(None);
+    }
+    if !meta["latestRootBlobId"]
+        .as_str()
+        .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Ok(None);
+    }
+    Ok(Some(meta))
+}
+
+/// Admit identity and payload in the same SQLite snapshot. An anonymously
+/// copied DB may first reveal its transcript twin through the meta row.
+pub(super) fn with_session<T>(
+    path: &Path,
+    expected: Option<&str>,
+    owns: impl FnOnce(&str) -> bool,
+    load: impl FnOnce(&Connection, &Value) -> Result<T>,
+) -> Result<Option<T>> {
+    let db = super::open_with_flags(
+        path.to_string_lossy().as_ref(),
+        super::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    db.read_transaction(|db| {
+        let tables: Vec<String> = db.query_map_collect(
+            "SELECT name FROM sqlite_master WHERE type='table'",
+            &[],
+            |row| row.get_typed(0),
+        )?;
+        let Some(meta) = metadata(db, path, &tables)? else {
+            return Ok(None);
+        };
+        let id = meta["agentId"].as_str().expect("verified session ID");
+        if expected.is_some_and(|other| other != id) || owns(id) {
+            return Ok(None);
+        }
+        load(db, &meta).map(Some)
+    })
+}
+
+pub(super) fn conversation(
+    db: &Connection,
+    path: &Path,
+    meta: &Value,
+) -> Result<Option<NormalizedConversation>> {
+    let id = meta["agentId"].as_str().expect("verified session ID");
+    let root_id = meta["latestRootBlobId"].as_str().expect("verified root ID");
+    let mut read = Read {
+        db,
+        remaining: MAX_SCAN_FILE_BYTES,
+    };
+    let root_data = read
+        .blob(root_id)?
+        .context("missing selected Cursor history blob (root)")?;
+    let root = Fields::parse(&root_data)?;
+    let mut messages = Vec::new();
+    for index in root.all(8) {
+        let node = read.node(index, |f| f.all(1).next().is_some())?;
+        let index = Fields::parse(&node)?;
+        for reference in index.all(1) {
+            let node = read.node(reference, |f| {
+                f.all(1).next().is_some() || f.all(2).next().is_some()
+            })?;
+            turn(&mut read, &Fields::parse(&node)?, &mut messages)?;
+        }
+    }
+    if messages.is_empty() {
+        return Ok(None);
+    }
+    let workspace = root.text(9).and_then(CursorConnector::parse_workspace_uri);
+    let created = meta.get("createdAt").and_then(parse_timestamp);
+    let started_at = messages
+        .iter()
+        .filter_map(|m| m.created_at)
+        .chain(created)
+        .min();
+    let ended_at = messages
+        .iter()
+        .filter_map(|m| m.created_at)
+        .max()
+        .or(created);
+    let title = meta["name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            messages
+                .iter()
+                .find(|m| m.role == "user")?
+                .content
+                .lines()
+                .next()
+                .map(|s| s.chars().take(100).collect())
+        });
+    reindex_messages(&mut messages);
+    Ok(Some(NormalizedConversation {
+        agent_slug: "cursor".to_owned(),
+        external_id: Some(id.to_owned()),
+        title,
+        workspace,
+        source_path: path.to_owned(),
+        started_at,
+        ended_at,
+        // Metadata may contain a blob encryption key. Only project an allowlist.
+        metadata: json!({"source":"cursor","cursor_format":"cli_store","session_id":id}),
+        messages,
+    }))
+}
