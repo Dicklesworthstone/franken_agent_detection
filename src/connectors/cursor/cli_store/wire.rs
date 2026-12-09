@@ -10,7 +10,7 @@ enum Value<'a> {
     Other,
 }
 
-pub(super) struct Fields<'a>(Vec<(u64, Value<'a>)>);
+pub struct Fields<'a>(Vec<(u64, Value<'a>)>);
 
 fn integer(bytes: &mut &[u8]) -> Result<u64> {
     let mut n = 0;
@@ -35,7 +35,7 @@ fn take<'a>(bytes: &mut &'a [u8], count: usize) -> Result<&'a [u8]> {
     Ok(value)
 }
 impl<'a> Fields<'a> {
-    pub(super) fn parse(mut data: &'a [u8]) -> Result<Self> {
+    pub fn parse(mut data: &'a [u8]) -> Result<Self> {
         let mut fields = Vec::new();
         while !data.is_empty() {
             ensure!(
@@ -67,24 +67,24 @@ impl<'a> Fields<'a> {
         }
         Ok(Self(fields))
     }
-    pub(super) fn all(&self, tag: u64) -> impl Iterator<Item = &'a [u8]> + '_ {
+    pub fn all(&self, tag: u64) -> impl Iterator<Item = &'a [u8]> + '_ {
         self.0.iter().filter_map(move |&(n, v)| match v {
             Value::Bytes(bytes) if n == tag => Some(bytes),
             _ => None,
         })
     }
-    pub(super) fn text(&self, tag: u64) -> Option<&'a str> {
+    pub fn text(&self, tag: u64) -> Option<&'a str> {
         std::str::from_utf8(self.all(tag).next()?)
             .ok()
             .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
     }
-    pub(super) fn int(&self, tag: u64) -> Option<u64> {
+    pub fn int(&self, tag: u64) -> Option<u64> {
         self.0.iter().find_map(|&(n, v)| match v {
             Value::Int(value) if n == tag => Some(value),
             _ => None,
         })
     }
-    pub(super) fn timestamp(&self, tag: u64) -> Option<i64> {
+    pub fn timestamp(&self, tag: u64) -> Option<i64> {
         self.0.iter().find_map(|&(n, v)| match v {
             Value::Int(t @ 1_000_000_000_000..=99_999_999_999_999) if n == tag => {
                 i64::try_from(t).ok()

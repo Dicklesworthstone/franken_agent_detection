@@ -885,6 +885,23 @@ sessions, then return the original error with a failure count. Callback errors
 stop immediately. Grok uses the conservative streaming boundary fallback
 because optional source files can appear after indexing.
 
+With the `grok-sqlite` feature, Grok also reads the agent-host store of the
+Grok Build installed from `x.ai/cli/unified`:
+`$GROK_HOME/agent-host/sessions/<uuid>/{meta.json,session.sqlite}`. The
+database holds the Cursor CLI's SHA-256-verified blob DAG in `cursorDiskKV`
+(`agentKv:blob:<hex>`); the root comes from `ItemTable`'s
+`agentHost:sessionManifest`, read in the same snapshot as the blobs. Host-native
+sessions record assistant steps only in the root's model-context list (field 1,
+JSON `{role, content}` messages with `text`, `reasoning`, `tool-call` and
+`tool-result` parts), so that list is the transcript. System prompts, the
+`<user_info>` environment snapshot and harness reminders around a
+`<user_query>` are dropped; user messages without a query (compaction
+summaries, background-task notices) are kept and marked `is_simulated_msg`.
+`meta.json` supplies the title, workspace and time bounds, and
+`agentHost:turnModel` the model. A compacted session's list starts at its
+summary, so earlier turns are not indexed. Local roots only; mirrored remote
+copies of this store are not read yet.
+
 ChatGPT accepts exact `.json` and `.data` files inside native
 `conversations-*` directories as scan roots, retaining the owning directory's
 plaintext or encrypted storage version. Overlapping app, profile and exact-file
@@ -1068,6 +1085,7 @@ scan reports the source failure.
 | `pi-sqlite` | `pi_agent_rust` SQLite sessions for the Pi family |
 | `pi-durable` | SQLite stores of Pi's experimental durable harness |
 | `codebuff`, `grok-bot` | Codebuff / Freebuff shared history; Grok Bot desktop replicas |
+| `grok-sqlite` | Grok Build agent-host `session.sqlite` stores (implies `cursor`) |
 | `all-connectors` | All of the above |
 
 DeepSeek Harness selects the latest session generation and reads each complete append.

@@ -30,8 +30,8 @@
 
 mod agent_transcripts;
 #[cfg(feature = "cursor")]
-mod cli_store;
-mod prompt;
+pub(crate) mod cli_store;
+pub(crate) mod prompt;
 mod storage_roots;
 mod text_transcript;
 
