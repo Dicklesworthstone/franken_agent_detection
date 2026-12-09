@@ -76,9 +76,9 @@ impl CrushConnector {
             .context("failed to set busy_timeout")?;
 
         conn.read_transaction(|conn| {
-            if !Self::supports_schema(conn)? {
+            let Some(message_query) = Self::message_query(conn)? else {
                 return Ok(());
-            }
+            };
             let session_ids: Vec<String> = conn
                 .query_map_collect("SELECT id FROM sessions ORDER BY id", &[], |row| {
                     row.get_typed(0)
@@ -90,27 +90,20 @@ impl CrushConnector {
                     continue;
                 }
                 let rows: Vec<CrushRow> = conn
-                    .query_map_collect(
-                        "SELECT s.id, s.title, s.prompt_tokens, s.completion_tokens, s.cost, \
-                         m.role, m.parts, m.created_at, m.model, m.provider \
-                         FROM sessions s JOIN messages m ON m.session_id = s.id \
-                         WHERE s.id = ?1 ORDER BY m.created_at",
-                        params![session_id.as_str()],
-                        |row| {
-                            Ok(CrushRow {
-                                session_id: row.get_typed(0)?,
-                                title: row.get_typed(1)?,
-                                prompt_tokens: row.get_typed(2)?,
-                                completion_tokens: row.get_typed(3)?,
-                                cost: row.get_typed(4)?,
-                                role: row.get_typed(5)?,
-                                parts_json: row.get_typed(6)?,
-                                created_at: row.get_typed(7)?,
-                                model: row.get_typed(8)?,
-                                provider: row.get_typed(9)?,
-                            })
-                        },
-                    )
+                    .query_map_collect(&message_query, params![session_id.as_str()], |row| {
+                        Ok(CrushRow {
+                            session_id: row.get_typed(0)?,
+                            title: row.get_typed(1)?,
+                            prompt_tokens: row.get_typed(2)?,
+                            completion_tokens: row.get_typed(3)?,
+                            cost: row.get_typed(4)?,
+                            role: row.get_typed(5)?,
+                            parts_json: row.get_typed(6)?,
+                            created_at: row.get_typed(7)?,
+                            model: row.get_typed(8)?,
+                            provider: row.get_typed(9)?,
+                        })
+                    })
                     .with_context(|| format!("failed to query Crush session {session_id}"))?;
                 let conversations = group_rows_into_conversations(&rows, db_path);
                 drop(rows);
@@ -124,7 +117,7 @@ impl CrushConnector {
 
     /// Foreign and unsupported schemas are intentional skips; failures to
     /// inspect or read an admitted database must reach the caller.
-    fn supports_schema(conn: &Connection) -> Result<bool> {
+    fn message_query(conn: &Connection) -> Result<Option<String>> {
         const TABLES: &[(&str, &str, &[&str])] = &[
             (
                 "sessions",
@@ -134,14 +127,7 @@ impl CrushConnector {
             (
                 "messages",
                 "PRAGMA table_info(messages)",
-                &[
-                    "session_id",
-                    "role",
-                    "parts",
-                    "created_at",
-                    "model",
-                    "provider",
-                ],
+                &["session_id", "role", "parts", "created_at", "model"],
             ),
         ];
         let tables: Vec<(String, String)> = conn
@@ -149,12 +135,15 @@ impl CrushConnector {
                 Ok((row.get_typed(0)?, row.get_typed(1)?))
             })
             .context("failed to inspect Crush SQLite schema")?;
+        // Crush added messages.provider in migration 20250627000000.
+        // Select a NULL in its place for the original native schema.
+        let mut provider = "NULL";
         for &(table, pragma, required) in TABLES {
             if !tables
                 .iter()
                 .any(|(name, kind)| name.eq_ignore_ascii_case(table) && kind == "table")
             {
-                return Ok(false);
+                return Ok(None);
             }
             let columns: Vec<String> = conn
                 .query_map_collect(pragma, &[], |row| row.get_typed(1))
@@ -164,10 +153,22 @@ impl CrushConnector {
                     .iter()
                     .any(|column| column.eq_ignore_ascii_case(name))
             }) {
-                return Ok(false);
+                return Ok(None);
+            }
+            if table == "messages"
+                && columns
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case("provider"))
+            {
+                provider = "m.provider";
             }
         }
-        Ok(true)
+        Ok(Some(format!(
+            "SELECT s.id, s.title, s.prompt_tokens, s.completion_tokens, s.cost, \
+             m.role, m.parts, m.created_at, m.model, {provider} \
+             FROM sessions s JOIN messages m ON m.session_id = s.id \
+             WHERE s.id = ?1 ORDER BY m.created_at"
+        )))
     }
 
     fn database_sources(ctx: &ScanContext) -> Result<Vec<SqliteSource>> {

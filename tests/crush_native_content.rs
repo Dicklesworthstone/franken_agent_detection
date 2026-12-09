@@ -376,3 +376,50 @@ fn oversized_native_arguments_are_omitted_without_losing_the_tool_call() {
     );
     assert_eq!(message.extra["cass"]["tool_call_count"], 5);
 }
+
+#[test]
+fn original_native_database_without_provider_column_still_delivers_history() {
+    // charmbracelet/crush 6db1e6d3, initial migration 20250424200609.
+    // The provider migration (20250627000000) is optional for read-only replay.
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("crush.db");
+    let writer = Connection::open(path.to_str().unwrap()).unwrap();
+    writer
+        .execute_batch(
+            "CREATE TABLE sessions (
+                 id TEXT PRIMARY KEY, parent_session_id TEXT, title TEXT NOT NULL,
+                 message_count INTEGER NOT NULL DEFAULT 0, prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                 completion_tokens INTEGER NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0.0,
+                 updated_at INTEGER NOT NULL, created_at INTEGER NOT NULL
+             );
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL,
+                 parts TEXT NOT NULL DEFAULT '[]', model TEXT, created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL, finished_at INTEGER
+             );
+             INSERT INTO sessions (id, title, updated_at, created_at)
+                 VALUES ('old-session', 'Original history', 1733000001, 1733000000);
+             INSERT INTO messages VALUES
+                 ('m1', 'old-session', 'user', '[{\"type\":\"text\",\"data\":{\"text\":\"Question\"}}]',
+                  NULL, 1733000000, 1733000000, NULL),
+                 ('m2', 'old-session', 'assistant', '[{\"type\":\"text\",\"data\":{\"text\":\"Answer\"}}]',
+                  'saved-model', 1733000001, 1733000001, 1733000001);",
+        )
+        .unwrap();
+    drop(writer);
+
+    let before = fs::read(&path).unwrap();
+    let conversations = CrushConnector::new().scan(&context(path.clone())).unwrap();
+    assert_eq!(conversations.len(), 1);
+    let conversation = &conversations[0];
+    assert_eq!(conversation.external_id.as_deref(), Some("old-session"));
+    assert_eq!(conversation.messages.len(), 2);
+    assert_eq!(conversation.messages[0].content, "Question");
+    let answer = &conversation.messages[1];
+    assert_eq!(answer.content, "Answer");
+    assert_eq!(answer.author.as_deref(), Some("saved-model"));
+    assert_eq!(answer.extra["model"], "saved-model");
+    assert!(answer.extra["provider"].is_null());
+    assert_eq!(answer.created_at, Some(1_733_000_001_000));
+    assert_eq!(before, fs::read(path).unwrap());
+}
