@@ -852,6 +852,7 @@ impl OpenCodeConnector {
                 (
                     Self::load_sqlite_messages_by_session(
                         conn,
+                        schema.v1_part_ids,
                         Some(&session_ids),
                         options.progress_tick,
                     )?
@@ -1089,6 +1090,7 @@ impl OpenCodeConnector {
 
     fn load_sqlite_messages_by_session(
         conn: &Connection,
+        has_part_ids: bool,
         keep_session_ids: Option<&HashSet<String>>,
         progress_tick: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<HashMap<String, Vec<NormalizedMessage>>> {
@@ -1138,8 +1140,12 @@ impl OpenCodeConnector {
         // Decode only the parts belonging to the messages we actually loaded.
         let kept_message_ids: Option<HashSet<String>> =
             keep_session_ids.map(|_| rows.iter().map(|row| row.id.clone()).collect());
-        let mut parts_by_message =
-            Self::load_sqlite_parts_by_message(conn, kept_message_ids.as_ref(), progress_tick)?;
+        let mut parts_by_message = Self::load_sqlite_parts_by_message(
+            conn,
+            has_part_ids,
+            kept_message_ids.as_ref(),
+            progress_tick,
+        )?;
 
         let mut pending_by_session: HashMap<String, Vec<PendingSqliteMessage>> = HashMap::new();
 
@@ -1242,55 +1248,51 @@ impl OpenCodeConnector {
 
     fn load_sqlite_parts_by_message(
         conn: &Connection,
+        has_part_ids: bool,
         message_ids: Option<&HashSet<String>>,
         progress_tick: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<HashMap<String, Vec<PartInfo>>> {
         // Only the current conversation's messages need parts. Chunk their
         // indexed IDs within SQLite's parameter limit, then restore part order.
-        let rows: Vec<(String, String)> = match message_ids {
+        // OpenCode splits each part's ID out of the JSON at write time. The
+        // column is its playback order and identifies calls that omit callID.
+        // Some older compatible stores carry IDs only inside the payload.
+        let id_column = if has_part_ids { "id" } else { "NULL" };
+        let select = format!(
+            "SELECT message_id, data, {id_column} FROM part WHERE data IS NOT NULL AND message_id IS NOT NULL"
+        );
+        let decode = |row: &Row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?));
+        let rows: Vec<(String, String, Option<String>)> = match message_ids {
             None => conn.query_map_collect(
-                    "SELECT message_id, data FROM part WHERE data IS NOT NULL AND message_id IS NOT NULL",
+                &select,
                 params![],
-                |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+                decode,
             )?,
             Some(ids) => {
                 let id_list: Vec<&String> = ids.iter().collect();
-                let mut rows: Vec<(String, String)> = Vec::new();
+                let mut rows = Vec::new();
                 for chunk in id_list.chunks(OPENCODE_SQL_IN_CHUNK) {
                     let placeholders = vec!["?"; chunk.len()].join(",");
                     let sql = format!(
-                        "SELECT message_id, data FROM part WHERE data IS NOT NULL AND message_id IS NOT NULL AND message_id IN ({placeholders})"
+                        "{select} AND message_id IN ({placeholders})"
                     );
                     let bind: Vec<ParamValue> = chunk
                         .iter()
                         .map(|id| ParamValue::from(id.as_str()))
                         .collect();
-                    rows.extend(conn.query_map_collect(&sql, &bind, |row| {
-                        Ok((row.get_typed(0)?, row.get_typed(1)?))
-                    })?);
+                    rows.extend(conn.query_map_collect(&sql, &bind, decode)?);
                 }
                 rows
             }
         };
 
         let mut parts_by_message: HashMap<String, Vec<PartInfo>> = HashMap::new();
-        for (row_index, (message_id, row)) in rows.into_iter().enumerate() {
+        for (row_index, (message_id, row, part_id)) in rows.into_iter().enumerate() {
             opencode_scan_tick(progress_tick, row_index);
-            match serde_json::from_str::<SqlitePartData>(&row) {
-                Ok(part_data) => {
-                    parts_by_message
-                        .entry(message_id)
-                        .or_default()
-                        .push(PartInfo {
-                            id: part_data.id,
-                            index: part_data.index,
-                            message_id: None,
-                            part_type: part_data.part_type,
-                            text: part_data.text,
-                            tool: part_data.tool,
-                            call_id: part_data.call_id,
-                            state: part_data.state,
-                        });
+            match serde_json::from_str::<PartInfo>(&row) {
+                Ok(mut part) => {
+                    part.id = part_id.or(part.id);
+                    parts_by_message.entry(message_id).or_default().push(part);
                 }
                 Err(e) => {
                     tracing::debug!("opencode sqlite: failed to parse part data: {e}");
@@ -1361,26 +1363,6 @@ struct SqliteMessageData {
     model: Option<serde_json::Value>,
     #[serde(default)]
     tokens: Option<serde_json::Value>,
-}
-
-/// Deserialized part.data JSON from SQLite.
-#[derive(Debug, Default, Deserialize)]
-#[cfg(feature = "opencode")]
-struct SqlitePartData {
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default, alias = "order", alias = "sequence")]
-    index: Option<i64>,
-    #[serde(rename = "type", default)]
-    part_type: Option<String>,
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(default, alias = "name", alias = "toolName")]
-    tool: Option<String>,
-    #[serde(default, rename = "callID", alias = "callId", alias = "call_id")]
-    call_id: Option<String>,
-    #[serde(default)]
-    state: Option<ToolState>,
 }
 
 // ============================================================================
@@ -1794,6 +1776,7 @@ fn normalize_opencode_timestamp(ts: Option<i64>) -> Option<i64> {
 struct OpenCodeSchema {
     session_tables: Vec<&'static str>,
     v1_messages: bool,
+    v1_part_ids: bool,
     v2_messages: bool,
     v2_parts: bool,
 }
@@ -1840,10 +1823,11 @@ impl OpenCodeSchema {
         if session_tables.is_empty() {
             return Ok(None);
         }
+        let part_columns = columns(conn, "part")?;
         let v1_messages = contains(
             &columns(conn, "message")?,
             &["id", "session_id", "data", "time_created"],
-        ) && contains(&columns(conn, "part")?, &["message_id", "data"]);
+        ) && contains(&part_columns, &["message_id", "data"]);
         let v2_messages = contains(
             &columns(conn, "session_message")?,
             &["id", "session_id", "type", "seq", "data", "time_created"],
@@ -1856,6 +1840,7 @@ impl OpenCodeSchema {
         Ok((v1_messages || v2_messages).then_some(Self {
             session_tables,
             v1_messages,
+            v1_part_ids: contains(&part_columns, &["id"]),
             v2_messages,
             v2_parts,
         }))

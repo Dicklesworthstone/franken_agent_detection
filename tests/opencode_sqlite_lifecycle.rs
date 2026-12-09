@@ -846,3 +846,40 @@ fn boundary_fallback_streams_without_certifying_a_database_only_receipt() {
         serde_json::to_value(delivered).unwrap()
     );
 }
+
+#[test]
+fn v1_sqlite_replays_column_only_part_ids_in_native_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("opencode.db");
+    let writer = create_database(&db, Schema::V1, false);
+    insert_session(&writer, Schema::V1, "ses_one");
+    writer
+        .execute_batch(
+            r#"INSERT INTO message (id,session_id,data,time_created)
+        VALUES ('msg_one','ses_one','{"role":"assistant"}',100)"#,
+        )
+        .unwrap();
+    // Real 1.x message parts have neither an ID nor an index inside data.
+    // Insertion order and lexical text order both disagree with their IDs.
+    for (id, data) in [
+        ("prt_03", json!({"type":"text","text":"A last answer"})),
+        ("prt_01", json!({"type":"text","text":"Z first preamble"})),
+        (
+            "prt_02",
+            json!({"type":"tool","tool":"read","state":{"output":"middle result"}}),
+        ),
+    ] {
+        writer.execute_compat(
+            "INSERT INTO part (id,message_id,session_id,data) VALUES (?1,'msg_one','ses_one',?2)",
+            params![id, data.to_string()],
+        ).unwrap();
+    }
+    drop(writer);
+    let conversations = OpenCodeConnector::new().scan(&context(&db, None)).unwrap();
+    let msg = &conversations[0].messages[0];
+    assert_eq!(
+        msg.content,
+        "Z first preamble\n\n[Tool Output]\nmiddle result\n\nA last answer"
+    );
+    assert_eq!(msg.invocations[0].call_id.as_deref(), Some("prt_02"));
+}
