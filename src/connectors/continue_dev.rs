@@ -5,6 +5,8 @@
 //! `extensions/cli/src/{session,services/ChatHistoryService}.ts`.
 //! Each file is the current ordered history, not a stream of additive updates.
 
+mod python;
+
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
@@ -393,10 +395,19 @@ impl Connector for ContinueConnector {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SavedSession {
-    session_id: String,
-    title: String,
-    workspace_directory: String,
-    history: Vec<HistoryItem>,
+    session_id: Option<String>,
+    title: Option<String>,
+    workspace_directory: Option<String>,
+    history: Option<python::History>,
+    #[serde(rename = "session_state")]
+    step_state: Option<python::StepState>,
+    #[serde(rename = "session_id")]
+    step_session_id: Option<String>,
+    #[serde(rename = "workspace_directory")]
+    step_workspace: Option<String>,
+    #[serde(rename = "session_info")]
+    timeline_info: Option<python::SessionInfo>,
+    active: Option<bool>,
     mode: Option<String>,
     chat_model_title: Option<String>,
     #[serde(default, deserialize_with = "read_usage")]
@@ -724,6 +735,14 @@ fn add_invocation(
     });
 }
 
+fn check_session_id(path: &Path, id: &str) -> Result<()> {
+    anyhow::ensure!(
+        !id.trim().is_empty() && path.file_stem().and_then(|name| name.to_str()) == Some(id),
+        "Continue session identity does not match its file"
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 fn parse_session_reader(path: &Path, reader: impl Read) -> Result<Option<NormalizedConversation>> {
     let session: SavedSession = serde_json::from_reader(BufReader::new(BudgetReader::new(
@@ -735,15 +754,36 @@ fn parse_session_reader(path: &Path, reader: impl Read) -> Result<Option<Normali
     if session.version.is_some() {
         bail!("unsupported versioned Continue snapshot");
     }
-    if session.session_id.trim().is_empty()
-        || path.file_stem().and_then(|name| name.to_str()) != Some(session.session_id.as_str())
-    {
-        bail!("Continue session identity does not match its file");
-    }
+    let history = match (session.history, session.step_state) {
+        (Some(python::History::Messages(history)), None) => history,
+        (None, Some(state)) => {
+            let info = python::SessionInfo {
+                session_id: session
+                    .step_session_id
+                    .context("missing Python session ID")?,
+                title: session.title.context("missing Python session title")?,
+                workspace_directory: session.step_workspace,
+                date_created: None,
+            };
+            return python::conversation(path, info, state.history.into_iter().map(Some));
+        }
+        (Some(python::History::Timeline(timeline)), None) if session.active.is_some() => {
+            let info = session
+                .timeline_info
+                .context("missing Python timeline identity")?;
+            return python::conversation(path, info, timeline.steps());
+        }
+        _ => bail!("unsupported Continue history layout"),
+    };
+    let session_id = session.session_id.context("missing Continue session ID")?;
+    check_session_id(path, &session_id)?;
+    let title = session.title.context("missing Continue session title")?;
+    let workspace = session
+        .workspace_directory
+        .context("missing Continue workspace directory")?;
     // IDE stores explicit tool rows as well as toolCallStates.output. CLI
     // stores only the latter. Prefer each actual tool row when both exist.
-    let native_results: HashSet<_> = session
-        .history
+    let native_results: HashSet<_> = history
         .iter()
         .filter(|item| item.message.role == "tool")
         .filter_map(|item| item.message.tool_call_id.as_ref())
@@ -751,7 +791,7 @@ fn parse_session_reader(path: &Path, reader: impl Read) -> Result<Option<Normali
         .cloned()
         .collect();
     let mut messages = Vec::new();
-    for (history_index, item) in session.history.into_iter().enumerate() {
+    for (history_index, item) in history.into_iter().enumerate() {
         let message = item.message;
         let role = match message.role.as_str() {
             "assistant" | "thinking" => "assistant",
@@ -890,10 +930,9 @@ fn parse_session_reader(path: &Path, reader: impl Read) -> Result<Option<Normali
     }
     Ok(Some(NormalizedConversation {
         agent_slug: "continue".into(),
-        external_id: Some(session.session_id),
-        title: (!session.title.trim().is_empty()).then_some(session.title),
-        workspace: (!session.workspace_directory.trim().is_empty())
-            .then(|| PathBuf::from(session.workspace_directory)),
+        external_id: Some(session_id),
+        title: (!title.trim().is_empty()).then_some(title),
+        workspace: (!workspace.trim().is_empty()).then(|| PathBuf::from(workspace)),
         source_path: path.to_path_buf(),
         started_at: None,
         ended_at: None,

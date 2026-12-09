@@ -601,6 +601,11 @@ no completion receipt. Skipped sources remain no-ops, and consumer errors stop
 traversal immediately. Malformed or unsupported formats retain their tolerant
 skip behavior.
 
+Continue also reads archived Python IDE sessions. It reconstructs visible prompts,
+replies and step errors from `session_state.history` and earlier
+`history.timeline` files. When a timeline includes `session_info.date_created`,
+the importer preserves its original session start time.
+
 Continue preserves ordered text, reasoning, tool calls, tool results and message
 IDs. IDE tool-result rows take precedence over their duplicate copies in
 `toolCallStates.output`; CLI inline results are emitted as tool messages. Typed

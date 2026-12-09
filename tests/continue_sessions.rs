@@ -803,3 +803,112 @@ fn historical_ide_prompt_logs_and_single_tool_states_recover_the_whole_session()
     assert!(!retained.contains("private"));
     assert!(!retained.contains("duplicate native output"));
 }
+
+#[test]
+fn python_step_snapshots_recover_visible_turns_errors_and_origin() {
+    // PersistedSessionInfo and StepDescription at continuedev/continue 47e390d2.
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("old.json");
+    let snapshot = json!({
+        "session_id":"old","workspace_directory":"/srv/project","title":"Investigate sorting",
+        "session_state":{"context_items":[{"content":"private source file"}],"history":[
+            {"step_type":"UserInputStep","name":"User Input","description":"","hide":false,"depth":0,
+             "params":{"user_input":"Sort the list","context_items":[{"content":"private source file"}]}},
+            {"step_type":"SimpleChatStep","name":"Internal","description":"private helper","hide":true,"depth":1},
+            {"step_type":"SimpleChatStep","name":"Sorted","description":"Use stable sort","hide":false,"depth":0,
+             "logs":["private provider log"],"observations":[{"text":"private observation"}]},
+            {"step_type":"RunStep","name":"Run","description":"","hide":false,"depth":0,
+             "error":{"title":"Command failed","message":"Missing input"}}
+        ]}
+    });
+    fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    let ctx = ScanContext::with_roots(
+        PathBuf::new(),
+        vec![
+            ScanRoot::remote(path.clone(), Origin::remote("host"), None)
+                .with_rewrite("/srv/project", "/archive/project"),
+        ],
+        None,
+    );
+    let mut rows = Vec::new();
+    let mut receipts = Vec::new();
+    ContinueConnector::new()
+        .scan_with_source_boundaries(
+            &ctx,
+            &mut SourceScanHooks {
+                should_scan_source: None,
+                on_source_complete: Some(&mut |c| {
+                    receipts.push((c.source.source_path.clone(), c.conversations_emitted));
+                    Ok(())
+                }),
+            },
+            &mut |c| {
+                rows.push(c);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(receipts, [(path.clone(), 1)]);
+    let session = &rows[0];
+    assert_eq!(
+        session.workspace.as_deref(),
+        Some(Path::new("/archive/project"))
+    );
+    assert_eq!(session.metadata["origin"]["source_id"], "host");
+    assert_eq!(session.external_id.as_deref(), Some("old"));
+    assert_eq!(session.title.as_deref(), Some("Investigate sorting"));
+    assert_eq!(
+        session
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.content.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("user", "Sort the list"),
+            ("assistant", "Use stable sort"),
+            ("assistant", "Command failed\nMissing input")
+        ]
+    );
+    assert_eq!(session.messages[1].extra["cass"]["history_index"], 2);
+    assert!(!serde_json::to_string(session).unwrap().contains("private"));
+    assert!(session.started_at.is_none());
+    fs::write(
+        path.with_file_name("wrong-id.json"),
+        serde_json::to_vec(&snapshot).unwrap(),
+    )
+    .unwrap();
+    assert!(scan(&[path.with_file_name("wrong-id.json")]).is_empty());
+}
+
+#[test]
+fn python_timeline_recovers_creation_time_and_omits_removed_steps() {
+    // FullState, HistoryNode and SessionManager.persist_session at b2d81516.
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("early.json");
+    let mut snapshot = json!({
+        "active":false,"session_info":{"session_id":"early","title":"Old timeline","date_created":"1697000000.125","workspace_directory":"/early"},
+        "history":{"current_index":3,"timeline":[
+            {"depth":0,"step":{"name":"UserInputStep","description":"Explain","hide":false}},
+            {"depth":1,"step":{"class_name":"SimpleChatStep","name":"Discarded","description":"private deleted text","hide":false},"deleted":true},
+            {"depth":1,"step":{"class_name":"SimpleChatStep","name":"Hidden","description":"private hidden text","hide":true}},
+            {"depth":0,"step":{"class_name":"SimpleChatStep","name":"Answer","description":"Explanation","hide":false,
+                "chat_context":[{"role":"user","content":"private duplicate prompt"}]},"logs":["private log"]}
+        ]},"config":{"system_message":"private config"},"selected_context_items":[{"content":"private context"}]
+    });
+    fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    let session = one(&path);
+    assert_eq!(session.started_at, Some(1_697_000_000_125));
+    assert_eq!(
+        session
+            .messages
+            .iter()
+            .map(|m| (m.idx, m.role.as_str(), m.content.as_str()))
+            .collect::<Vec<_>>(),
+        [(0, "user", "Explain"), (1, "assistant", "Explanation")]
+    );
+    assert_eq!(session.messages[1].extra["cass"]["history_index"], 3);
+    assert!(!serde_json::to_string(&session).unwrap().contains("private"));
+    snapshot["session_info"]["session_id"] = json!("another");
+    fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    assert!(scan(&[path]).is_empty());
+}
