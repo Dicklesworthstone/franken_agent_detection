@@ -5,6 +5,7 @@
 //! snapshots, and is deliberately not treated as a transcript.
 
 mod paths;
+mod shell;
 mod twins;
 pub(super) use twins::TranscriptTwins;
 mod wire;
@@ -96,7 +97,7 @@ impl Read<'_> {
 fn message(
     role: &str,
     author: Option<&str>,
-    content: &str,
+    content: impl Into<String>,
     created_at: Option<i64>,
 ) -> NormalizedMessage {
     NormalizedMessage {
@@ -104,14 +105,14 @@ fn message(
         role: role.to_owned(),
         author: author.map(str::to_owned),
         created_at,
-        content: content.to_owned(),
+        content: content.into(),
         extra: json!({}),
         invocations: Vec::new(),
         snippets: Vec::new(),
     }
 }
 
-fn turn(
+fn agent_turn(
     read: &mut Read<'_>,
     fields: &Fields<'_>,
     messages: &mut Vec<NormalizedMessage>,
@@ -247,13 +248,21 @@ pub(super) fn conversation(
     let root = Fields::parse(&root_data)?;
     let mut messages = Vec::new();
     for index in root.all(8) {
-        let node = read.node(index, |f| f.all(1).next().is_some())?;
+        let node = read.node(index, |f| {
+            f.all(1).next().is_some() || f.all(2).next().is_some()
+        })?;
         let index = Fields::parse(&node)?;
-        for reference in index.all(1) {
-            let node = read.node(reference, |f| {
-                f.all(1).next().is_some() || f.all(2).next().is_some()
-            })?;
-            turn(&mut read, &Fields::parse(&node)?, &mut messages)?;
+        for tag in [1, 2] {
+            for reference in index.all(tag) {
+                let node = read.node(reference, |f| {
+                    f.all(1).next().is_some() || f.all(2).next().is_some()
+                })?;
+                let turn = Fields::parse(&node)?;
+                match tag {
+                    1 => agent_turn(&mut read, &turn, &mut messages)?,
+                    _ => shell::turn(&mut read, &turn, &mut messages)?,
+                }
+            }
         }
     }
     if messages.is_empty() {

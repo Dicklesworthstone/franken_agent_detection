@@ -332,3 +332,75 @@ fn thirty_two_byte_inline_user_messages_are_not_mistaken_for_missing_digests() {
     let result = CursorConnector::new().scan(&ctx(&db)).unwrap();
     assert_eq!(result[0].messages[0].content, text);
 }
+
+fn select_turns(db: &Connection, turns: &[Vec<u8>]) {
+    let root = insert(db, &turns.concat());
+    let meta = json!({"agentId":SESSION, "latestRootBlobId":hex(&root)}).to_string();
+    db.execute_compat(
+        "UPDATE meta SET value=?1 WHERE key='0'",
+        params![hex(meta.as_bytes())],
+    )
+    .unwrap();
+}
+
+#[test]
+fn shell_mode_only_sessions_keep_commands_both_output_streams_and_exit_codes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = path(tmp.path());
+    let db = fixture(&path);
+    let command = insert(&db, &field(1, b"cargo check"));
+    let output = insert(
+        &db,
+        &[
+            field(1, b"checking crate"),
+            field(2, b"compile error"),
+            stamp(3, 101),
+        ]
+        .concat(),
+    );
+    let turn = insert(
+        &db,
+        &field(2, &[field(1, &command), field(2, &output)].concat()),
+    );
+    let cmd2 = insert(&db, &field(1, b"true"));
+    let silent = insert(&db, &[]);
+    let turn2 = insert(
+        &db,
+        &field(2, &[field(1, &cmd2), field(2, &silent)].concat()),
+    );
+    let cmd3 = insert(&db, &field(1, b"build in progress"));
+    let pending = insert(&db, &field(2, &field(1, &cmd3)));
+    select_turns(
+        &db,
+        &[field(8, &turn), field(8, &turn2), field(8, &pending)],
+    );
+
+    let conversation = CursorConnector::new()
+        .scan(&ctx(&path))
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(conversation.title.as_deref(), Some("cargo check"));
+    assert_eq!(
+        conversation
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.content.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("user", "cargo check"),
+            ("tool", "checking crate\ncompile error"),
+            ("user", "true"),
+            ("tool", "Shell exited with code 0"),
+            ("user", "build in progress")
+        ]
+    );
+    assert_eq!(conversation.messages[1].extra["exit_code"], 101);
+    assert_eq!(conversation.messages[3].extra["exit_code"], 0);
+    assert!(conversation.messages.iter().all(|m| m.invocations.is_empty()));
+
+    db.execute_compat("DELETE FROM blobs WHERE id=?1", params![hex(&output)])
+        .unwrap();
+    let error = CursorConnector::new().scan(&ctx(&path)).unwrap_err();
+    assert!(format!("{error:#}").contains("missing selected Cursor history blob"));
+}

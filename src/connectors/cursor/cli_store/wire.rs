@@ -78,6 +78,12 @@ impl<'a> Fields<'a> {
             .ok()
             .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
     }
+    pub(super) fn int(&self, tag: u64) -> Option<u64> {
+        self.0.iter().find_map(|&(n, v)| match v {
+            Value::Int(value) if n == tag => Some(value),
+            _ => None,
+        })
+    }
     pub(super) fn timestamp(&self, tag: u64) -> Option<i64> {
         self.0.iter().find_map(|&(n, v)| match v {
             Value::Int(t @ 1_000_000_000_000..=99_999_999_999_999) if n == tag => {
