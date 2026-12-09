@@ -195,3 +195,91 @@ fn legacy_parts_and_messages_keep_their_native_parent() {
     assert_eq!(session.messages.len(), 1);
     assert_eq!(session.messages[0].content, "Retained");
 }
+
+#[test]
+fn native_v1_subtasks_attachments_tool_errors_and_changed_paths_remain_searchable() {
+    use franken_agent_detection::{Connector, OpenCodeConnector};
+
+    let temp = tempdir().unwrap();
+    let file = temp.path().join("session.json");
+    let info = json!({"id":"ses_parts","projectID":"global","time":{"created":1}});
+    let storage = temp.path().join("storage");
+    write(&storage.join("session/global/ses_parts.json"), info.clone());
+    let mut rows = Vec::new();
+    for (id, role, parts) in [
+        (
+            "msg_01",
+            "user",
+            vec![
+                json!({"type":"subtask","agent":"explore","description":"Trace the parser","prompt":"Where is the grammar loaded?"}),
+            ],
+        ),
+        (
+            "msg_02",
+            "user",
+            vec![
+                json!({"type":"file","mime":"image/png","url":"data:image/png;base64,PRIVATE_IMAGE_BYTES"}),
+            ],
+        ),
+        (
+            "msg_03",
+            "assistant",
+            vec![
+                json!({"type":"tool","tool":"read","callID":"call_read","state":{"status":"error","input":{"path":"missing"},"error":"No such fixture"}}),
+                json!({"type":"tool","tool":"render","callID":"call_render","state":{"status":"completed","input":{},"output":"","attachments":[{"type":"file","filename":"preview.png","mime":"image/png","url":"data:image/png;base64,PRIVATE_TOOL_BYTES"}]}}),
+                json!({"type":"patch","hash":"native-hash","files":["src/parser.rs","tests/grammar.rs"]}),
+            ],
+        ),
+    ] {
+        let message = json!({"id":id,"sessionID":"ses_parts","role":role});
+        write(
+            &storage.join(format!("message/ses_parts/{id}.json")),
+            message.clone(),
+        );
+        let mut native_parts = Vec::new();
+        for (i, mut part) in parts.into_iter().enumerate() {
+            part["id"] = json!(format!("prt_{i}"));
+            part["messageID"] = json!(id);
+            part["sessionID"] = json!("ses_parts");
+            write(
+                &storage.join(format!("part/{id}/prt_{i}.json")),
+                part.clone(),
+            );
+            native_parts.push(part);
+        }
+        rows.push(json!({"info":message,"parts":native_parts}));
+    }
+    write(&file, json!({"info":info,"messages":rows}));
+    for path in [&file, &storage] {
+        let ctx = ScanContext::with_roots(
+            temp.path().to_owned(),
+            vec![ScanRoot::local(path.clone())],
+            None,
+        );
+        let conversations = OpenCodeConnector::new().scan(&ctx).unwrap();
+        let messages = &conversations
+            .iter()
+            .find(|c| c.external_id.as_deref() == Some("ses_parts"))
+            .unwrap()
+            .messages;
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].role, "user");
+        assert!(messages[0].content.contains("Where is the grammar loaded?"));
+        assert!(messages[0].content.contains("Trace the parser"));
+        assert_eq!(messages[1].content, "[File: image/png]");
+        assert_eq!(messages[2].invocations.len(), 2);
+        assert_eq!(
+            messages[2].invocations[0].call_id.as_deref(),
+            Some("call_read")
+        );
+        assert_eq!(
+            messages[2].content,
+            "[Tool Error]\nNo such fixture\n\n[File: preview.png]\n\n[Patch]\nsrc/parser.rs\ntests/grammar.rs"
+        );
+        assert!(
+            !serde_json::to_string(messages)
+                .unwrap()
+                .contains("PRIVATE_")
+        );
+    }
+}

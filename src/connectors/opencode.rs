@@ -1439,6 +1439,19 @@ struct PartInfo {
     tool: Option<String>,
     #[serde(default, rename = "callID", alias = "callId", alias = "call_id")]
     call_id: Option<String>,
+    // File and subtask prompts may be the only part of a user message.
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    mime: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    files: Vec<String>,
     // Tool state for tool parts
     #[serde(default)]
     state: Option<ToolState>,
@@ -1450,6 +1463,23 @@ struct ToolState {
     input: Option<serde_json::Value>,
     #[serde(default)]
     output: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    attachments: Vec<ToolAttachment>,
+}
+
+/// OpenCode stores base64 file bytes in `url`. Only labels are searchable.
+#[derive(Debug, Clone, Deserialize)]
+struct ToolAttachment {
+    filename: Option<String>,
+    mime: Option<String>,
+}
+
+fn file_label(filename: Option<&str>, mime: Option<&str>) -> Option<String> {
+    let filename = filename.map(str::trim).filter(|name| !name.is_empty());
+    let mime = mime.map(str::trim).filter(|mime| !mime.is_empty());
+    filename.or(mime).map(|label| format!("[File: {label}]"))
 }
 
 impl Connector for OpenCodeConnector {
@@ -2575,13 +2605,32 @@ fn assemble_content_from_parts(parts: &[PartInfo]) -> String {
                     content_pieces.push(text.clone());
                 }
             }
+            Some("file") => {
+                content_pieces.extend(file_label(part.filename.as_deref(), part.mime.as_deref()));
+            }
+            Some("subtask") => {
+                let prompt = part.prompt.as_deref().unwrap_or("").trim();
+                let description = part.description.as_deref().unwrap_or("").trim();
+                if !prompt.is_empty() || !description.is_empty() {
+                    let mut lines = vec![part.agent.as_deref().map(str::trim)
+                        .filter(|s| !s.is_empty()).map_or_else(
+                            || "[Subtask]".to_owned(), |agent| format!("[Subtask: {agent}]"))];
+                    if !description.is_empty() && description != prompt { lines.push(description.to_owned()); }
+                    if !prompt.is_empty() { lines.push(prompt.to_owned()); }
+                    content_pieces.push(lines.join("\n"));
+                }
+            }
             Some("tool") => {
-                // Include tool output if available
-                if let Some(state) = &part.state
-                    && let Some(output) = &state.output
-                    && !output.trim().is_empty()
-                {
-                    content_pieces.push(format!("[Tool Output]\n{}", output));
+                if let Some(state) = &part.state {
+                    if let Some(output) = state.output.as_deref().filter(|s| !s.trim().is_empty()) {
+                        content_pieces.push(format!("[Tool Output]\n{output}"));
+                    }
+                    if let Some(error) = state.error.as_deref().filter(|s| !s.trim().is_empty()) {
+                        content_pieces.push(format!("[Tool Error]\n{error}"));
+                    }
+                    for file in &state.attachments {
+                        content_pieces.extend(file_label(file.filename.as_deref(), file.mime.as_deref()));
+                    }
                 }
             }
             Some("reasoning") => {
@@ -2592,10 +2641,11 @@ fn assemble_content_from_parts(parts: &[PartInfo]) -> String {
                 }
             }
             Some("patch") => {
-                if let Some(text) = &part.text
-                    && !text.trim().is_empty()
-                {
-                    content_pieces.push(format!("[Patch]\n{}", text));
+                let manifest = part.files.iter().map(String::as_str)
+                    .filter(|path| !path.trim().is_empty()).collect::<Vec<_>>().join("\n");
+                let text = part.text.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&manifest);
+                if !text.is_empty() {
+                    content_pieces.push(format!("[Patch]\n{text}"));
                 }
             }
             // Ignore step-start, step-finish, and other control parts
@@ -2843,6 +2893,7 @@ mod tests {
             state: Some(ToolState {
                 input: None,
                 output: Some("Tool executed successfully".into()),
+                ..ToolState::default()
             }),
             ..PartInfo::default()
         }];
@@ -2965,6 +3016,7 @@ mod tests {
                 state: Some(ToolState {
                     input: None,
                     output: Some("Result: 42".into()),
+                    ..ToolState::default()
                 }),
                 ..PartInfo::default()
             },
