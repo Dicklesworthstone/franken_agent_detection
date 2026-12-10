@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use franken_agent_detection::connectors::sqlite_sync::{Connection, ConnectionExt};
@@ -182,6 +182,16 @@ fn legacy_session(home: &Path) -> PathBuf {
     fs::create_dir_all(&directory).unwrap();
     fs::write(directory.join("updates.jsonl"), format!("{}\n", json!({"params":{"update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Legacy question"}}}}))).unwrap();
     directory
+}
+
+fn unlistable_native_store(home: &Path) -> PathBuf {
+    let store = home.join("agent-host/sessions");
+    fs::create_dir_all(store.parent().unwrap()).unwrap();
+    // A damaged store produces a real enumeration error even when tests run
+    // as root, where chmod-based permission fixtures remain readable.
+    fs::write(&store, b"not a session directory").unwrap();
+    assert!(fs::read_dir(&store).is_err());
+    store
 }
 
 fn native_messages() -> Vec<Value> {
@@ -625,6 +635,110 @@ fn corrupt_or_missing_referenced_blobs_fail_after_healthy_siblings_stream() {
         );
         assert!(GrokConnector::new().scan(&ctx).is_err());
     }
+}
+
+#[test]
+fn native_store_listing_failure_streams_healthy_stores_without_partial_success() {
+    let temp = tempfile::tempdir().unwrap();
+    let failed_home = temp.path().join("failed");
+    let healthy_home = temp.path().join("healthy");
+    let failed_store = unlistable_native_store(&failed_home);
+    session(&healthy_home, SECOND, &minimal_messages());
+    let connector = GrokConnector::new();
+    for roots in [[&failed_home, &healthy_home], [&healthy_home, &failed_home]] {
+        let ctx = ScanContext::with_roots(
+            PathBuf::new(),
+            roots
+                .into_iter()
+                .map(|path| ScanRoot::local(path.to_path_buf()))
+                .collect(),
+            None,
+        );
+        let mut delivered = Vec::new();
+        let error = connector
+            .scan_with_callback(&ctx, &mut |conversation| {
+                delivered.push(conversation.external_id.unwrap());
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(delivered, [SECOND]);
+        assert!(error.to_string().contains("1 selected session"));
+        assert!(error.downcast_ref::<std::io::Error>().is_some());
+        assert!(format!("{error:#}").contains(failed_store.to_str().unwrap()));
+        assert!(connector.scan(&ctx).is_err());
+        assert!(connector.discover_source_files(&ctx).is_err());
+    }
+}
+
+#[test]
+fn native_selection_failures_preserve_an_earlier_legacy_source_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let failed_home = temp.path().join("failed");
+    let healthy_home = temp.path().join("healthy");
+    unlistable_native_store(&failed_home);
+    let legacy = legacy_session(&failed_home).join("updates.jsonl");
+    session(&healthy_home, SECOND, &minimal_messages());
+    let removed = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&removed);
+    let to_remove = legacy.clone();
+    let ctx = ScanContext::with_roots(
+        PathBuf::new(),
+        vec![ScanRoot::local(failed_home), ScanRoot::local(healthy_home)],
+        None,
+    )
+    .with_progress_tick(Arc::new(move || {
+        // The selected legacy file disappears before it can be opened.
+        if !observed.swap(true, Ordering::SeqCst) {
+            fs::remove_file(&to_remove).unwrap();
+        }
+    }));
+    let mut delivered = Vec::new();
+    let error = GrokConnector::new()
+        .scan_with_callback(&ctx, &mut |conversation| {
+            delivered.push(conversation.external_id.unwrap());
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(removed.load(Ordering::SeqCst));
+    assert_eq!(delivered, [SECOND]);
+    assert!(error.to_string().contains("2 selected session"));
+    assert!(format!("{error:#}").contains(legacy.to_str().unwrap()));
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn callback_cancellation_remains_immediate_with_pending_selection_failures() {
+    let temp = tempfile::tempdir().unwrap();
+    let failed_home = temp.path().join("failed");
+    let healthy_home = temp.path().join("healthy");
+    unlistable_native_store(&failed_home);
+    for id in [SECOND, THIRD] {
+        session(&healthy_home, id, &minimal_messages());
+    }
+    let parsed = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&parsed);
+    let ctx = ScanContext::with_roots(
+        PathBuf::new(),
+        vec![ScanRoot::local(failed_home), ScanRoot::local(healthy_home)],
+        None,
+    )
+    .with_progress_tick(Arc::new(move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+    }));
+    let mut delivered = 0;
+    let error = GrokConnector::new()
+        .scan_with_callback(&ctx, &mut |_| {
+            delivered += 1;
+            anyhow::bail!("host cancelled the scan")
+        })
+        .unwrap_err();
+    assert_eq!(delivered, 1);
+    assert_eq!(parsed.load(Ordering::SeqCst), 1);
+    assert!(format!("{error:#}").contains("host cancelled the scan"));
+    assert!(!error.to_string().contains("could not be read"));
 }
 
 #[test]

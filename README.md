@@ -906,7 +906,10 @@ changes refresh the conversation; an exact file event also refreshes old data.
 Excluding the database, metadata, WAL, SHM or rollback journal skips the native
 session before parsing. Remote SQLite copies remain unread. Missing or corrupt
 message blobs, unsupported metadata and metadata changed during reading or
-delivery require a retry after healthy sessions stream. Native scans use the
+delivery require a retry after healthy sessions stream. Unreadable native
+stores and session-selection failures likewise preserve healthy delivery,
+then report the first source error and total failure count. Collecting scans
+and discovery never return a successful partial result. Native scans use the
 same conservative boundary fallback without completion receipts.
 
 ChatGPT accepts exact `.json` and `.data` files inside native

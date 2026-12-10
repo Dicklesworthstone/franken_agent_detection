@@ -24,7 +24,7 @@ use super::{AGENT_SLUG, source_identity};
 use crate::connectors::cursor::cli_store::wire::Fields;
 use crate::connectors::parse_timestamp;
 use crate::connectors::scan::{DiscoveredSourceFile, ScanContext};
-use crate::connectors::source_read::{BudgetReader, SourceSnapshot};
+use crate::connectors::source_read::{BudgetReader, SourceFailures, SourceSnapshot};
 use crate::connectors::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
 use crate::connectors::utils::MAX_SCAN_FILE_BYTES;
 use crate::types::{NormalizedConversation, NormalizedMessage, reindex_messages};
@@ -36,7 +36,14 @@ pub(super) fn is_scoped_path(path: &std::path::Path) -> bool {
 }
 
 pub(super) fn discover(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
-    Ok(selected(ctx)?
+    let selection = selected(ctx)?;
+    let mut failures = SourceFailures::default();
+    for (path, error) in selection.failures {
+        failures.record(&path, error);
+    }
+    failures.finish("grok native selection")?;
+    Ok(selection
+        .sessions
         .iter()
         .flat_map(Session::discovered)
         .collect())
@@ -319,7 +326,13 @@ pub(super) fn scan(
     first_error: &mut Option<anyhow::Error>,
     on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
 ) -> Result<()> {
-    for session in selected(ctx)? {
+    let selection = selected(ctx)?;
+    for (path, error) in selection.failures {
+        tracing::warn!(path = %path.display(), %error, "grok: agent-host selection needs retry");
+        *failures += 1;
+        first_error.get_or_insert_with(|| error.context(format!("Grok source {}", path.display())));
+    }
+    for session in selection.sessions {
         let outcome = parse(&session, ctx);
         let error = match outcome {
             Ok((conversation, snapshot)) => {

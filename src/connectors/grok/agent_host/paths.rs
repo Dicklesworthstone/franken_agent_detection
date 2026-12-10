@@ -23,6 +23,14 @@ pub(super) struct Session {
     database: SqliteSource,
 }
 
+/// Selection is incomplete when an individual root or session cannot be read.
+/// Keep its diagnostic separate so healthy sources can still stream; invalid
+/// global policy remains a fatal error before any source is inspected.
+pub(super) struct Selection {
+    pub(super) sessions: Vec<Session>,
+    pub(super) failures: Vec<(PathBuf, anyhow::Error)>,
+}
+
 impl Session {
     pub(super) fn discovered(&self) -> Vec<DiscoveredSourceFile> {
         self.database
@@ -136,7 +144,11 @@ fn roots(ctx: &ScanContext) -> Vec<ScanRoot> {
 
 /// An exact file or UUID directory is terminal, including a missing event.
 /// Only provider/home directory selections can enumerate sibling sessions.
-fn directories(target: &Path, excluded: &[PathBuf]) -> Result<(Vec<PathBuf>, bool)> {
+fn directories(
+    target: &Path,
+    excluded: &[PathBuf],
+    failures: &mut Vec<(PathBuf, anyhow::Error)>,
+) -> Result<(Vec<PathBuf>, bool)> {
     let resolved = identity(target);
     if !target.is_dir() {
         if source_event(target) || source_event(&resolved) {
@@ -177,7 +189,17 @@ fn directories(target: &Path, excluded: &[PathBuf]) -> Result<(Vec<PathBuf>, boo
     };
     let mut directories = Vec::new();
     for entry in entries {
-        let path = entry?.path();
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(error) => {
+                failures.push((
+                    store.clone(),
+                    anyhow::Error::new(error)
+                        .context(format!("read Grok session entry in {}", store.display())),
+                ));
+                continue;
+            }
+        };
         if !path_is_excluded(&path, excluded) && path.is_dir() {
             directories.push(path);
         }
@@ -224,7 +246,12 @@ fn session_from_directory(
     }
     // A file alias must use the target session's metadata and UUID, never
     // combine one database with a different directory's metadata.
-    let database = fs::canonicalize(canonical.join(DATABASE))?;
+    let database = fs::canonicalize(canonical.join(DATABASE)).with_context(|| {
+        format!(
+            "resolve Grok session database {}",
+            canonical.join(DATABASE).display()
+        )
+    })?;
     let Some(dir) = database
         .parent()
         .filter(|dir| owned_session_directory(dir))
@@ -257,9 +284,10 @@ fn session_from_directory(
     }))
 }
 
-pub(super) fn selected(ctx: &ScanContext) -> Result<Vec<Session>> {
+pub(super) fn selected(ctx: &ScanContext) -> Result<Selection> {
     let excluded = excluded_scan_paths_from_env()?;
     let mut sessions = HashMap::<PathBuf, Selected>::new();
+    let mut failures = Vec::new();
     for root in roots(ctx) {
         // A live SQLite database and its WAL cannot be copied atomically.
         // Even a direct remote root without transport metadata stays unread.
@@ -271,7 +299,13 @@ pub(super) fn selected(ctx: &ScanContext) -> Result<Vec<Session>> {
             continue;
         }
         let resolved_root = identity(&root.path);
-        let (directories, targeted) = directories(&root.path, &excluded)?;
+        let (directories, targeted) = match directories(&root.path, &excluded, &mut failures) {
+            Ok(selection) => selection,
+            Err(error) => {
+                failures.push((root.path.clone(), error));
+                continue;
+            }
+        };
         let priority = (targeted, resolved_root.components().count());
         // Preserve exclusions spelled beside a symlink to the database, too.
         if targeted
@@ -285,8 +319,13 @@ pub(super) fn selected(ctx: &ScanContext) -> Result<Vec<Session>> {
             continue;
         }
         for directory in directories {
-            let Some(session) = session_from_directory(&root, &directory, &excluded)? else {
-                continue;
+            let session = match session_from_directory(&root, &directory, &excluded) {
+                Ok(Some(session)) => session,
+                Ok(None) => continue,
+                Err(error) => {
+                    failures.push((directory, error));
+                    continue;
+                }
             };
             let identity = session.dir.clone();
             let selected = Selected {
@@ -314,5 +353,5 @@ pub(super) fn selected(ctx: &ScanContext) -> Result<Vec<Session>> {
         .map(|selected| selected.session)
         .collect();
     sessions.sort_by(|a, b| a.dir.cmp(&b.dir));
-    Ok(sessions)
+    Ok(Selection { sessions, failures })
 }
