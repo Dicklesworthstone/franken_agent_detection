@@ -120,6 +120,7 @@ Custom history stores use the same environment settings as their connectors:
 | Agent | Environment settings | Detection policy |
 |---|---|---|
 | Gemini | `GEMINI_HOME` | Replaces the default session root; accepts a directory or an admitted `chats/session-*.json` / `.jsonl` file |
+| Grok Build | `GROK_HOME` | Replaces `~/.grok`; detects both legacy `sessions` and unified `agent-host/sessions` stores. Native SQLite reading requires `grok-sqlite`. |
 | Qwen Code | `QWEN_RUNTIME_DIR`, `QWEN_HOME` | Runtime directory takes precedence over the home override; detects current `projects` and legacy `tmp` stores without falling back from a missing configured root |
 | Cline SDK | `CLINE_SESSION_DATA_DIR`, `CLINE_DATA_DIR`, `CLINE_DIR` | Resolves the SDK session directory in that order while keeping legacy extension histories independently available |
 | Continue | `CONTINUE_GLOBAL_DIR` | Replaces the default `~/.continue` home; relative paths resolve against the process working directory, and `~` remains literal |
@@ -885,6 +886,29 @@ sessions, then return the original error with a failure count. Callback errors
 stop immediately. Grok uses the conservative streaming boundary fallback
 because optional source files can appear after indexing.
 
+With `grok-sqlite` (included in `all-connectors`), Grok also reads the unified
+Build's local `agent-host/sessions/<uuid>/{meta.json,session.sqlite}` stores
+described in [#38](https://github.com/Dicklesworthstone/franken_agent_detection/issues/38).
+The reader follows the manifest and its SHA-256-verified message blobs in one
+read transaction. It preserves authored queries, assistant replies and
+reasoning, structured tool and skill calls, linked tool outputs, native session
+IDs, titles, workspaces and timestamps. Agent instructions and environment
+snapshots are omitted. Standalone generated notices remain system context;
+plain authored prompts retain their user role. The selected model belongs to
+conversation metadata, without attributing it to every historical message.
+
+The native transcript is the active model-context list. Compaction can remove
+earlier turns from that list, so conversations report `history_kind=model_context`
+and `history_complete=false`. Native and legacy stores can be scanned together.
+Local home, agent-host, sessions, session-directory and exact database, metadata
+or SQLite sidecar selections retain their scope. Database, WAL and metadata
+changes refresh the conversation; an exact file event also refreshes old data.
+Excluding the database, metadata, WAL, SHM or rollback journal skips the native
+session before parsing. Remote SQLite copies remain unread. Missing or corrupt
+message blobs, unsupported metadata and metadata changed during reading or
+delivery require a retry after healthy sessions stream. Native scans use the
+same conservative boundary fallback without completion receipts.
+
 ChatGPT accepts exact `.json` and `.data` files inside native
 `conversations-*` directories as scan roots, retaining the owning directory's
 plaintext or encrypted storage version. Overlapping app, profile and exact-file
@@ -1068,6 +1092,7 @@ scan reports the source failure.
 | `pi-sqlite` | `pi_agent_rust` SQLite sessions for the Pi family |
 | `pi-durable` | SQLite stores of Pi's experimental durable harness |
 | `codebuff`, `grok-bot` | Codebuff / Freebuff shared history; Grok Bot desktop replicas |
+| `grok-sqlite` | Unified Grok Build agent-host SQLite sessions; reuses the `cursor` feature's wire reader |
 | `all-connectors` | All of the above |
 
 DeepSeek Harness selects the latest session generation and reads each complete append.
@@ -1196,7 +1221,7 @@ selected owner's metadata scope and exclusion policy.
 | `factory` | Factory Droid | session JSONL |
 | `gemini` | Gemini CLI | session JSON and event-sourced JSONL |
 | `goose` | Goose | `sessions.db`, legacy JSONL and explicitly selected JSON exports |
-| `grok` / `grok_bot` | Grok Build CLI / Grok Bot desktop | session logs / rolling replicas |
+| `grok` / `grok_bot` | Grok Build CLI / Grok Bot desktop | legacy session logs and native agent-host SQLite with `grok-sqlite` / rolling replicas |
 | `hermes` | Hermes Agent | `state.db` |
 | `kiro-sqlite` | Kiro CLI 1.x | Directory-scoped conversations in `kiro-cli/data.sqlite3` |
 | `kimi`, `kiro`, `qwen`, `vibe`, `muse` | Kimi Code, Kiro CLI, Qwen Code, Mistral Vibe, Muse Code | their session logs |

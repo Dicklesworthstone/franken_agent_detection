@@ -110,6 +110,9 @@ devin = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
 # Grok Bot desktop rolling replicas. Hosts must reconcile provider entry IDs
 # across FIFO rewrites before opting into ingestion (separate from Grok CLI).
 grok-bot = ["connectors"]
+# Unified Grok Build: local agent-host SQLite stores. Reuse Cursor's bounded
+# content-addressed wire reader and prompt envelope parser.
+grok-sqlite = ["cursor"]
 # One shared on-disk CLI lineage; Freebuff and Codebuff cannot be attributed
 # separately from their identical Manicode store.
 codebuff = ["connectors"]
@@ -170,6 +173,7 @@ all-connectors = [
     "mcode",
     "goose",
     "grok-bot",
+    "grok-sqlite",
     "hermes",
     "crush",
     "shelley",

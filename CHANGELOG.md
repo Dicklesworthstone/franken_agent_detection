@@ -78,6 +78,18 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **Grok: ingest unified Build agent-host sessions (#38).** Enable
+  `grok-sqlite` (also in `all-connectors`) to read the local
+  `agent-host/sessions/<uuid>` SQLite stores. Reconstruct the root's ordered
+  model-context messages with bounded, SHA-256-verified blob reads in one
+  transaction. Retain replies, reasoning, authored prompts, structured tool and
+  skill calls, linked experimental tool output and session metadata. Keep
+  generated context distinct from authored text and disclose the potential
+  loss of pre-compaction history. Native detection and precise source
+  selection cover custom homes, metadata and WAL events, overlapping roots
+  and aliases. Exclusions apply to the entire source bundle; corrupt or
+  changing sources require a retry after healthy histories stream.
+
 - **OpenClaw: recover retained reset and deletion histories.** Import native
   archived generations with stable identities and archive metadata, including
   optional zstd compression through `openclaw-zstd` (also enabled by

@@ -10,7 +10,7 @@ enum Value<'a> {
     Other,
 }
 
-pub(super) struct Fields<'a>(Vec<(u64, Value<'a>)>);
+pub(crate) struct Fields<'a>(Vec<(u64, Value<'a>)>);
 
 fn integer(bytes: &mut &[u8]) -> Result<u64> {
     let mut n = 0;
@@ -35,7 +35,7 @@ fn take<'a>(bytes: &mut &'a [u8], count: usize) -> Result<&'a [u8]> {
     Ok(value)
 }
 impl<'a> Fields<'a> {
-    pub(super) fn parse(mut data: &'a [u8]) -> Result<Self> {
+    pub(crate) fn parse(mut data: &'a [u8]) -> Result<Self> {
         let mut fields = Vec::new();
         while !data.is_empty() {
             ensure!(
@@ -67,7 +67,7 @@ impl<'a> Fields<'a> {
         }
         Ok(Self(fields))
     }
-    pub(super) fn all(&self, tag: u64) -> impl Iterator<Item = &'a [u8]> + '_ {
+    pub(crate) fn all(&self, tag: u64) -> impl Iterator<Item = &'a [u8]> + '_ {
         self.0.iter().filter_map(move |&(n, v)| match v {
             Value::Bytes(bytes) if n == tag => Some(bytes),
             _ => None,

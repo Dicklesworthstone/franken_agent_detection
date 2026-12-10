@@ -896,7 +896,11 @@ fn retained_response_parts<'a>(parts: &'a [Value], stop: Option<&str>) -> &'a [V
     else {
         return parts;
     };
-    if end > 0 && parts.get(end + 1).is_some_and(|part| part["kind"] == "codeblockUri") {
+    if end > 0
+        && parts
+            .get(end + 1)
+            .is_some_and(|part| part["kind"] == "codeblockUri")
+    {
         let preceding = &parts[end - 1];
         // toExport unwraps markdownContent to a bare IMarkdownString.
         if preceding["kind"] == "markdownContent"

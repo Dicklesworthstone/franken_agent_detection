@@ -1022,9 +1022,17 @@ impl OpenCodeConnector {
                 }
                 data["content"] = serde_json::Value::Array(parts);
             }
-            let col_ts = row.time_created_raw.as_ref().and_then(normalize_sqlite_ts_value);
+            let col_ts = row
+                .time_created_raw
+                .as_ref()
+                .and_then(normalize_sqlite_ts_value);
             let Some(message) = normalize_v2_message(
-                &row.session_id, &row.id, &row.message_type, row.seq, &data, col_ts,
+                &row.session_id,
+                &row.id,
+                &row.message_type,
+                row.seq,
+                &data,
+                col_ts,
             ) else {
                 continue;
             };
@@ -1263,19 +1271,13 @@ impl OpenCodeConnector {
         );
         let decode = |row: &Row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?));
         let rows: Vec<(String, String, Option<String>)> = match message_ids {
-            None => conn.query_map_collect(
-                &select,
-                params![],
-                decode,
-            )?,
+            None => conn.query_map_collect(&select, params![], decode)?,
             Some(ids) => {
                 let id_list: Vec<&String> = ids.iter().collect();
                 let mut rows = Vec::new();
                 for chunk in id_list.chunks(OPENCODE_SQL_IN_CHUNK) {
                     let placeholders = vec!["?"; chunk.len()].join(",");
-                    let sql = format!(
-                        "{select} AND message_id IN ({placeholders})"
-                    );
+                    let sql = format!("{select} AND message_id IN ({placeholders})");
                     let bind: Vec<ParamValue> = chunk
                         .iter()
                         .map(|id| ParamValue::from(id.as_str()))
@@ -1509,11 +1511,16 @@ impl Connector for OpenCodeConnector {
         let mut seen_ids = HashSet::new();
         let mut callback_failed = false;
         let store_result = if selection.include_stores {
-            Self::scan_stores(ctx, !selection.exports.is_empty(), &mut seen_ids, &mut |conversation| {
-                let result = on_conversation(conversation);
-                callback_failed = result.is_err();
-                result
-            })
+            Self::scan_stores(
+                ctx,
+                !selection.exports.is_empty(),
+                &mut seen_ids,
+                &mut |conversation| {
+                    let result = on_conversation(conversation);
+                    callback_failed = result.is_err();
+                    result
+                },
+            )
         } else {
             Ok(())
         };
@@ -1716,7 +1723,12 @@ impl OpenCodeConnector {
                 let messages = if session_msg_dir.exists()
                     && !path_is_excluded(&session_msg_dir, &excluded_paths)
                 {
-                    load_messages_with_exclusions(&session.id, &session_msg_dir, &part_dir, &excluded_paths)?
+                    load_messages_with_exclusions(
+                        &session.id,
+                        &session_msg_dir,
+                        &part_dir,
+                        &excluded_paths,
+                    )?
                 } else {
                     Vec::new()
                 };
@@ -2190,14 +2202,27 @@ fn normalize_v2_message(
         if invocations.is_empty() {
             return None;
         }
-        content = invocations.iter().map(|inv| format!("[Tool: {}]", inv.name)).collect::<Vec<_>>().join("\n");
+        content = invocations
+            .iter()
+            .map(|inv| format!("[Tool: {}]", inv.name))
+            .collect::<Vec<_>>()
+            .join("\n");
     }
     let created_at = normalize_opencode_timestamp(
-        data.pointer("/time/created").and_then(serde_json::Value::as_i64)
-    ).or(fallback_ts);
+        data.pointer("/time/created")
+            .and_then(serde_json::Value::as_i64),
+    )
+    .or(fallback_ts);
     let extra = build_v2_message_extra(id, session_id, message_type, seq, data, invocations.len());
     Some(NormalizedMessage {
-        idx: 0, role: role.to_owned(), author, created_at, content, extra, invocations, snippets: Vec::new(),
+        idx: 0,
+        role: role.to_owned(),
+        author,
+        created_at,
+        content,
+        extra,
+        invocations,
+        snippets: Vec::new(),
     })
 }
 
@@ -2409,7 +2434,10 @@ fn parse_session_file(path: &Path) -> Result<SessionInfo> {
     let content = content.trim_start_matches('\u{feff}');
     let session: SessionInfo = serde_json::from_str(content)
         .with_context(|| format!("parse session JSON {}", path.display()))?;
-    anyhow::ensure!(valid_storage_id(&session.id), "invalid OpenCode storage session ID");
+    anyhow::ensure!(
+        valid_storage_id(&session.id),
+        "invalid OpenCode storage session ID"
+    );
     Ok(session)
 }
 
@@ -2466,7 +2494,10 @@ fn load_messages_with_exclusions(
         };
 
         if !valid_storage_id(&msg_info.id)
-            || msg_info.session_id.as_deref().is_some_and(|owner| owner != session_id)
+            || msg_info
+                .session_id
+                .as_deref()
+                .is_some_and(|owner| owner != session_id)
         {
             continue;
         }
@@ -2492,7 +2523,10 @@ fn load_messages_with_exclusions(
                         .flatten()
                         .map(|c| c.trim_start_matches('\u{feff}').to_string())
                     && let Ok(part) = serde_json::from_str::<PartInfo>(&content)
-                    && part.message_id.as_deref().is_none_or(|owner| owner == msg_info.id)
+                    && part
+                        .message_id
+                        .as_deref()
+                        .is_none_or(|owner| owner == msg_info.id)
                 {
                     parts.push(part);
                 }
@@ -2538,8 +2572,7 @@ fn normalize_v1_message(msg_info: &MessageInfo, parts: &[PartInfo]) -> Option<No
         .unwrap_or_else(|| "assistant".to_string());
 
     // Determine timestamp
-    let created_at =
-        normalize_opencode_timestamp(msg_info.time.as_ref().and_then(|t| t.created));
+    let created_at = normalize_opencode_timestamp(msg_info.time.as_ref().and_then(|t| t.created));
 
     // Author from model_id for assistant messages
     let resolved_model_id =
@@ -2562,7 +2595,14 @@ fn normalize_v1_message(msg_info: &MessageInfo, parts: &[PartInfo]) -> Option<No
         invocations.len(),
     );
     Some(NormalizedMessage {
-        idx: 0, role, author, created_at, content: content_text, extra, invocations, snippets: Vec::new(),
+        idx: 0,
+        role,
+        author,
+        created_at,
+        content: content_text,
+        extra,
+        invocations,
+        snippets: Vec::new(),
     })
 }
 
@@ -2612,11 +2652,22 @@ fn assemble_content_from_parts(parts: &[PartInfo]) -> String {
                 let prompt = part.prompt.as_deref().unwrap_or("").trim();
                 let description = part.description.as_deref().unwrap_or("").trim();
                 if !prompt.is_empty() || !description.is_empty() {
-                    let mut lines = vec![part.agent.as_deref().map(str::trim)
-                        .filter(|s| !s.is_empty()).map_or_else(
-                            || "[Subtask]".to_owned(), |agent| format!("[Subtask: {agent}]"))];
-                    if !description.is_empty() && description != prompt { lines.push(description.to_owned()); }
-                    if !prompt.is_empty() { lines.push(prompt.to_owned()); }
+                    let mut lines = vec![
+                        part.agent
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map_or_else(
+                                || "[Subtask]".to_owned(),
+                                |agent| format!("[Subtask: {agent}]"),
+                            ),
+                    ];
+                    if !description.is_empty() && description != prompt {
+                        lines.push(description.to_owned());
+                    }
+                    if !prompt.is_empty() {
+                        lines.push(prompt.to_owned());
+                    }
                     content_pieces.push(lines.join("\n"));
                 }
             }
@@ -2629,7 +2680,8 @@ fn assemble_content_from_parts(parts: &[PartInfo]) -> String {
                         content_pieces.push(format!("[Tool Error]\n{error}"));
                     }
                     for file in &state.attachments {
-                        content_pieces.extend(file_label(file.filename.as_deref(), file.mime.as_deref()));
+                        content_pieces
+                            .extend(file_label(file.filename.as_deref(), file.mime.as_deref()));
                     }
                 }
             }
@@ -2641,9 +2693,18 @@ fn assemble_content_from_parts(parts: &[PartInfo]) -> String {
                 }
             }
             Some("patch") => {
-                let manifest = part.files.iter().map(String::as_str)
-                    .filter(|path| !path.trim().is_empty()).collect::<Vec<_>>().join("\n");
-                let text = part.text.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&manifest);
+                let manifest = part
+                    .files
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|path| !path.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let text = part
+                    .text
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&manifest);
                 if !text.is_empty() {
                     content_pieces.push(format!("[Patch]\n{text}"));
                 }

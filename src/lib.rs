@@ -849,7 +849,11 @@ fn env_override_roots(slug: &str) -> Option<Vec<PathBuf>> {
                 return None;
             }
             let root = PathBuf::from(root);
-            Some(vec![root.join("sessions"), root])
+            Some(vec![
+                root.join("sessions"),
+                root.join("agent-host/sessions"),
+                root,
+            ])
         }
         "grok_bot" => {
             let root = read("CASS_GROK_BOT_DATA_ROOT")?;
@@ -1296,13 +1300,14 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
         }
         "grok" => {
             // xAI Grok CLI / Grok Build TUI keep their state under ~/.grok/.
-            // Probe the sessions directory first (the highest-signal artifact),
+            // Probe the legacy and unified agent-host sessions directories first,
             // then the parent so detection still fires for fresh installs that
             // haven't created a session yet. The auth.json file is universally
             // present once `grok` has been authenticated and is a useful
             // additional probe target for accounts that wipe sessions between
             // runs.
             maybe_push(&mut out, &[".grok", "sessions"]);
+            maybe_push(&mut out, &[".grok", "agent-host", "sessions"]);
             maybe_push(&mut out, &[".grok", "auth.json"]);
             maybe_push(&mut out, &[".grok"]);
         }

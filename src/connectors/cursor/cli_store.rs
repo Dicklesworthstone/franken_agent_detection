@@ -9,7 +9,7 @@ mod shell;
 mod tools;
 mod twins;
 pub(super) use twins::TranscriptTwins;
-mod wire;
+pub(crate) mod wire;
 
 use std::borrow::Cow;
 use std::path::Path;

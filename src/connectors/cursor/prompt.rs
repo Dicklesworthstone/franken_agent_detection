@@ -49,7 +49,7 @@ fn time(text: &str) -> Option<i64> {
 
 // Only accept a complete, leading producer envelope. A tag quoted in ordinary
 // prose or a tool result is content. Preserve malformed envelopes verbatim.
-pub(super) fn unwrap(text: &str) -> Option<(&str, Option<i64>)> {
+pub(crate) fn unwrap(text: &str) -> Option<(&str, Option<i64>)> {
     let trimmed = text.trim();
     let (wrapped, stamp) = if let Some(tagged) = trimmed.strip_prefix("<timestamp>") {
         let (clock, rest) = tagged.split_once("</timestamp>")?;

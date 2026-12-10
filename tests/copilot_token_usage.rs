@@ -782,7 +782,10 @@ fn restored_checkpoint_removes_later_calls_and_whole_undone_turns() {
         .iter()
         .map(|m| m.content.as_str())
         .collect();
-    assert_eq!(contents, ["Inspect the project", "Kept introduction.", "Kept result."]);
+    assert_eq!(
+        contents,
+        ["Inspect the project", "Kept introduction.", "Kept result."]
+    );
     assert_eq!(
         conversation.messages[1].invocations[0].call_id.as_deref(),
         Some("kept-call")
