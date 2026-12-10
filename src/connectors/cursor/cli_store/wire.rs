@@ -73,6 +73,17 @@ impl<'a> Fields<'a> {
             _ => None,
         })
     }
+    /// A required reference field cannot silently change its wire type.
+    #[cfg(feature = "grok-sqlite")]
+    pub(crate) fn all_bytes(&self, tag: u64) -> Result<impl Iterator<Item = &'a [u8]> + '_> {
+        ensure!(
+            self.0
+                .iter()
+                .all(|&(number, value)| number != tag || matches!(value, Value::Bytes(_))),
+            "invalid protobuf reference type for field {tag}"
+        );
+        Ok(self.all(tag))
+    }
     pub(super) fn text(&self, tag: u64) -> Option<&'a str> {
         std::str::from_utf8(self.all(tag).next()?)
             .ok()

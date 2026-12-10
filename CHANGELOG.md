@@ -111,6 +111,15 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Grok: retry incomplete or changing native source bundles.** Observe the
+  database, metadata, WAL and rollback journal from selection through delivery,
+  including previously absent sidecars, so replacement or a concurrent commit
+  cannot silently complete a scan. Retained metadata with a missing/non-file
+  database is an explicit source failure, and healthy sibling histories still
+  stream. Bare deleted-sidecar events resolve within their owning session;
+  journal updates refresh incremental scans. Reject malformed wire types in
+  ordered message references instead of returning a truncated conversation.
+
 - **Grok: preserve native tool results and historical attribution.** Keep
   ordinary JSON result arrays, wrapper objects, scalar values and nested nulls
   intact while removing recognized image, file and audio payloads recursively.

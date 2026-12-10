@@ -8,6 +8,7 @@
 
 mod messages;
 mod paths;
+mod snapshot;
 
 use std::borrow::Cow;
 use std::fs;
@@ -24,12 +25,13 @@ use super::{AGENT_SLUG, source_identity};
 use crate::connectors::cursor::cli_store::wire::Fields;
 use crate::connectors::parse_timestamp;
 use crate::connectors::scan::{DiscoveredSourceFile, ScanContext};
-use crate::connectors::source_read::{BudgetReader, SourceFailures, SourceSnapshot};
+use crate::connectors::source_read::{BudgetReader, SourceFailures};
 use crate::connectors::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
 use crate::connectors::utils::MAX_SCAN_FILE_BYTES;
 use crate::types::{NormalizedConversation, NormalizedMessage, reindex_messages};
 
 use paths::{Session, selected};
+use snapshot::Snapshot;
 
 pub(super) fn is_scoped_path(path: &std::path::Path) -> bool {
     paths::is_scoped_path(path)
@@ -159,7 +161,8 @@ fn check_schema(db: &Connection) -> Result<()> {
 
 fn read_messages(blobs: &mut Blobs<'_>, root: &[u8]) -> Result<Vec<NormalizedMessage>> {
     let mut out = Vec::new();
-    for (index, reference) in Fields::parse(root)?.all(1).enumerate() {
+    let fields = Fields::parse(root)?;
+    for (index, reference) in fields.all_bytes(1)?.enumerate() {
         let bytes = blobs.message(reference)?;
         let raw: Value = serde_json::from_slice(&bytes)
             .with_context(|| format!("invalid Grok message JSON at context position {index}"))?;
@@ -240,14 +243,14 @@ fn read_database(
 fn parse(
     session: &Session,
     ctx: &ScanContext,
-) -> Result<(Option<NormalizedConversation>, SourceSnapshot)> {
-    let snapshot = SourceSnapshot::capture(&session.metadata)?;
-    // Take the identity before the host callback so replacement during a
-    // progress tick cannot quietly become the accepted metadata generation.
+    snapshot: Snapshot,
+) -> Result<(Option<NormalizedConversation>, Snapshot)> {
+    snapshot.check()?;
     ctx.tick();
+    snapshot.check()?;
     let meta = read_metadata(session)?;
     let (messages, model) = read_database(session, &meta)?;
-    snapshot.check(&session.metadata.source_path)?;
+    snapshot.check()?;
     if messages.is_empty() {
         return Ok((None, snapshot));
     }
@@ -332,8 +335,19 @@ pub(super) fn scan(
         *failures += 1;
         first_error.get_or_insert_with(|| error.context(format!("Grok source {}", path.display())));
     }
-    for session in selection.sessions {
-        let outcome = parse(&session, ctx);
+    // Pin all selected generations before invoking the host. A callback for
+    // an earlier session can replace a later database without changing its
+    // size or mtime, so observing each source just before parsing is too late.
+    let sessions: Vec<_> = selection
+        .sessions
+        .into_iter()
+        .map(|session| {
+            let snapshot = Snapshot::capture(&session);
+            (session, snapshot)
+        })
+        .collect();
+    for (session, snapshot) in sessions {
+        let outcome = snapshot.and_then(|snapshot| parse(&session, ctx, snapshot));
         let error = match outcome {
             Ok((conversation, snapshot)) => {
                 if let Some(mut conversation) = conversation {
@@ -344,7 +358,7 @@ pub(super) fn scan(
                         format!("emit grok conversation {}", session.dir.display())
                     })?;
                 }
-                snapshot.check(&session.metadata.source_path).err()
+                snapshot.check().err()
             }
             Err(error) => Some(error),
         };

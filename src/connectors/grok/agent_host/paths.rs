@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -21,6 +22,7 @@ pub(super) struct Session {
     pub(super) dir: PathBuf,
     pub(super) metadata: DiscoveredSourceFile,
     database: SqliteSource,
+    journal: Option<DiscoveredSourceFile>,
 }
 
 /// Selection is incomplete when an individual root or session cannot be read.
@@ -36,6 +38,7 @@ impl Session {
         self.database
             .files()
             .cloned()
+            .chain(self.journal.iter().cloned())
             .chain(std::iter::once(self.metadata.clone()))
             .collect()
     }
@@ -46,6 +49,7 @@ impl Session {
         // broad local selection. SHM changes do not commit transcript data.
         self.database
             .files()
+            .chain(self.journal.iter())
             .filter(|source| source.required_for_reconstruction)
             .any(|source| {
                 source_file_modified_since(&source.source_path, ctx.since_ts, &self.root.origin)
@@ -96,10 +100,20 @@ fn source_event(path: &Path) -> bool {
     )
 }
 
+fn parent_directory(path: &Path) -> Option<&Path> {
+    path.parent().map(|parent| {
+        if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        }
+    })
+}
+
 /// Resolve aliases even after an exact sidecar event has removed its leaf.
 fn identity(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| {
-        path.parent()
+        parent_directory(path)
             .and_then(|parent| fs::canonicalize(parent).ok())
             .zip(path.file_name())
             .map_or_else(|| path.to_path_buf(), |(parent, name)| parent.join(name))
@@ -153,9 +167,9 @@ fn directories(
     if !target.is_dir() {
         if source_event(target) || source_event(&resolved) {
             let parent = if source_event(&resolved) {
-                resolved.parent()
+                parent_directory(&resolved)
             } else {
-                target.parent()
+                parent_directory(target)
             };
             return Ok((parent.map(Path::to_path_buf).into_iter().collect(), true));
         }
@@ -241,8 +255,33 @@ fn session_from_directory(
     let canonical = identity(directory);
     // session.sqlite is also used by other agents. Missing metadata is
     // retryable only in Grok's owned layout; standalone copies need a sidecar.
-    if !owned_session_directory(&canonical) || !canonical.join(DATABASE).is_file() {
+    if !owned_session_directory(&canonical) {
         return Ok(None);
+    }
+    let candidate = canonical.join(DATABASE);
+    match fs::metadata(&candidate) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Grok session database {} is not a file",
+                    candidate.display()
+                ),
+            )
+            .into());
+        }
+        // A completely removed session has no history left to read. Retained
+        // metadata, however, selects an incomplete source that requires retry.
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound && !canonical.join(METADATA).exists() =>
+        {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspect Grok session database {}", candidate.display()));
+        }
     }
     // A file alias must use the target session's metadata and UUID, never
     // combine one database with a different directory's metadata.
@@ -263,6 +302,17 @@ fn session_from_directory(
     if excluded_bundle(&dir, excluded) {
         return Ok(None);
     }
+    let journal_path = sidecar_path(&database, "-journal");
+    let journal = journal_path.exists().then(|| {
+        DiscoveredSourceFile::new(
+            "grok",
+            root,
+            journal_path,
+            DiscoveredSourceRole::MetadataSidecar,
+            true,
+        )
+        .with_fs_metadata()
+    });
     let Some(source) = SqliteSource::new("grok", root.clone(), database, excluded) else {
         return Ok(None);
     };
@@ -281,6 +331,7 @@ fn session_from_directory(
         dir,
         metadata,
         database: source,
+        journal,
     }))
 }
 

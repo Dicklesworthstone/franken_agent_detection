@@ -896,17 +896,25 @@ IDs, titles, workspaces and timestamps. Agent instructions and environment
 snapshots are omitted. Standalone generated notices remain system context;
 plain authored prompts retain their user role. The selected model belongs to
 conversation metadata, without attributing it to every historical message.
+Explicit per-message model/provider identities remain attached to their own
+turns. Tool results retain ordinary JSON arrays, wrapper objects and scalar
+values while excluding nested media payloads; native rich-content arrays
+remain readable text.
 
 The native transcript is the active model-context list. Compaction can remove
 earlier turns from that list, so conversations report `history_kind=model_context`
 and `history_complete=false`. Native and legacy stores can be scanned together.
 Local home, agent-host, sessions, session-directory and exact database, metadata
-or SQLite sidecar selections retain their scope. Database, WAL and metadata
+or SQLite sidecar selections retain their scope, including bare relative names
+after a watched sidecar is deleted. Database, WAL, rollback-journal and metadata
 changes refresh the conversation; an exact file event also refreshes old data.
 Excluding the database, metadata, WAL, SHM or rollback journal skips the native
 session before parsing. Remote SQLite copies remain unread. Missing or corrupt
-message blobs, unsupported metadata and metadata changed during reading or
-delivery require a retry after healthy sessions stream. Unreadable native
+message blobs, malformed message references, unsupported metadata and retained
+sessions with missing or invalid databases require a retry after healthy
+sessions stream. The database, WAL, rollback journal and metadata are observed
+from selection through delivery; replacement, mutation, disappearance or a
+newly appearing WAL/journal also requires retry. Unreadable native
 stores and session-selection failures likewise preserve healthy delivery,
 then report the first source error and total failure count. Collecting scans
 and discovery never return a successful partial result. Native scans use the
