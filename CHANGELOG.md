@@ -111,6 +111,14 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Grok: preserve native tool results and historical attribution.** Keep
+  ordinary JSON result arrays, wrapper objects, scalar values and nested nulls
+  intact while removing recognized image, file and audio payloads recursively.
+  Native rich-content arrays remain readable text; experimental output keeps
+  its existing fallback and deduplication behavior. Retain explicitly recorded
+  per-message model/provider identities without applying the session's current
+  model to older turns or copying private provider options.
+
 - **OpenCode 2.4: restore split assistant messages (CASS #590).** Load
   `session_part` content in numeric ordinal order for assistant messages whose
   inline content is empty. Keep earlier inline content authoritative, restrict

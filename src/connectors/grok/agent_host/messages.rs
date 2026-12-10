@@ -143,29 +143,68 @@ fn result_text(value: &Value) -> Result<String> {
     Ok(match value {
         Value::Null => String::new(),
         Value::String(text) => text.clone(),
-        Value::Array(parts) if parts.iter().any(|part| part.get("type").is_some()) => parts
-            .iter()
-            .map(result_text)
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Value::Object(_) if matches!(value["type"].as_str(), Some("image" | "file")) => {
-            String::new()
-        }
-        Value::Object(_)
-            if matches!(
-                value["type"].as_str(),
-                Some("text" | "input_text" | "output_text")
-            ) =>
+        Value::Array(parts)
+            if !parts.is_empty()
+                && parts.iter().all(|part| text_part(part) || media_part(part)) =>
         {
-            value["text"]
-                .as_str()
-                .context("invalid Grok tool result text part")?
-                .to_owned()
+            parts
+                .iter()
+                .map(result_text)
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
         }
-        other => other.to_string(),
+        Value::Object(_) if media_part(value) => String::new(),
+        Value::Object(_) if text_part(value) => value["text"]
+            .as_str()
+            .context("invalid Grok tool result text part")?
+            .to_owned(),
+        // A result can be arbitrary JSON, including arrays of records with
+        // their own `type` fields. Preserve that structure while excluding
+        // media nested in wrappers such as {"content":[...]}.
+        other => without_media(other).map_or_else(String::new, |value| value.to_string()),
+    })
+}
+
+fn text_part(value: &Value) -> bool {
+    matches!(
+        value["type"].as_str(),
+        Some("text" | "input_text" | "output_text")
+    )
+}
+
+fn media_part(value: &Value) -> bool {
+    let payload = match value["type"].as_str() {
+        Some("image") => "image",
+        Some("file") => "file",
+        Some("audio") => "audio",
+        _ => return false,
+    };
+    // Recognize the discriminated media payload, not arbitrary `data` keys
+    // or ordinary records such as {"type":"file","path":"src/main.rs"}.
+    value.get(payload).is_some()
+        || value.get("data").is_some()
+        || value.get("url").is_some()
+        || value
+            .get("source")
+            .is_some_and(|source| source.get("data").is_some() || source.get("url").is_some())
+}
+
+fn without_media(value: &Value) -> Option<Value> {
+    if media_part(value) {
+        return None;
+    }
+    Some(match value {
+        Value::Array(values) => Value::Array(values.iter().filter_map(without_media).collect()),
+        Value::Object(values) => Value::Object(
+            values
+                .iter()
+                .filter_map(|(key, value)| without_media(value).map(|value| (key.clone(), value)))
+                .collect(),
+        ),
+        other => other.clone(),
     })
 }
 
@@ -207,9 +246,16 @@ pub(super) fn append(raw: &Value, out: &mut Vec<NormalizedMessage>) -> Result<()
         Some("tool") => tool(content, out)?,
         other => bail!("unsupported Grok message role: {other:?}"),
     }
-    if let Some(id) = raw["id"].as_str() {
-        for msg in &mut out[start..] {
+    for msg in &mut out[start..] {
+        if let Some(id) = raw["id"].as_str() {
             msg.extra["grok_message_id"] = json!(id);
+        }
+        // The current session model cannot identify older turns after a
+        // model switch. Only copy attribution recorded on this message.
+        for key in ["model", "provider"] {
+            if let Some(value) = raw[key].as_str().filter(|value| !value.trim().is_empty()) {
+                msg.extra[key] = json!(value);
+            }
         }
     }
     Ok(())
