@@ -838,9 +838,11 @@ The conversation reports `managed_session.journal_storage` as
 path. This follows the pinned
 [snapshot reader](https://github.com/QwenLM/qwen-code/blob/635a76be0bbd924ef41f606ed6e7fb63ee0af200/packages/core/src/managed-runtime/local-managed-journal-snapshot.ts).
 
-Canonical journal proofs currently accept safe integer numbers only;
-unsupported fractional or unsafe-integer journal payloads return an error.
-Ordinary fractional values inside verified message resources remain readable.
+Canonical journal proofs and snapshot ownership checks use the producer's
+ECMAScript number serialization, including fractional values, exponent notation,
+negative zero and integers rounded to binary64. Free-form numeric payloads no
+longer make a valid committed history unreadable. Typed sequence and timestamp
+fields retain their safe-integer requirements, and every digest is still verified.
 Without `qwen-managed`, Managed journals remain unsupported and ordinary native
 and legacy histories continue to work with `connectors`.
 

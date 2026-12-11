@@ -763,8 +763,10 @@ pub(super) const DOMAINS: &[&str] = &[
 ];
 
 /// Reject duplicate members before they collapse into a normal Value.
-/// Resource bodies retain ordinary JSON numbers; journal hashing applies its
-/// own conservative numeric admission separately.
+/// `qwen-managed` enables `serde_json`'s exact float parsing: a journal number
+/// must round to the same IEEE-754 value as the producer's `JSON.parse` before
+/// its canonical bytes can be authenticated. Typed sequence/time fields still
+/// apply their own safe-integer validation after this parse.
 pub(super) fn parse_json(bytes: &[u8]) -> Result<Value> {
     let value = serde_json::from_slice::<UniqueValue>(bytes)?.0;
     check_depth(&value, 0)?;
@@ -883,6 +885,19 @@ pub(super) fn canonical_digest(value: &Value, limit: usize) -> Result<String> {
     Ok(digest)
 }
 
+/// Match the producer's `JSON.stringify` spelling, including negative zero,
+/// exponent thresholds and integer literals rounded to JavaScript's `Number`.
+/// The maintained Ryū implementation supplies ECMAScript's shortest decimal;
+/// Rust/serde's default formatting has different notation and rounding rules.
+pub(super) fn write_js_number(number: &serde_json::Number, output: &mut String) -> Result<()> {
+    let number = number
+        .as_f64()
+        .filter(|number| number.is_finite())
+        .context("qwen managed: invalid JSON number")?;
+    output.push_str(ryu_js::Buffer::new().format_finite(number));
+    Ok(())
+}
+
 fn write_canonical(value: &Value, output: &mut String, limit: usize) -> Result<()> {
     match value {
         Value::Object(values) => {
@@ -910,25 +925,7 @@ fn write_canonical(value: &Value, output: &mut String, limit: usize) -> Result<(
             }
             output.push(']');
         }
-        Value::Number(number) => {
-            let number = number
-                .as_f64()
-                .context("qwen managed: invalid JSON number")?;
-            // Typed journal fields use safe integers. Free-form JSON payloads
-            // with other numbers need ECMAScript's exact float formatter;
-            // refuse that rare shape rather than authenticate the wrong text.
-            ensure!(
-                number.is_finite()
-                    && number.fract() == 0.0
-                    && number.abs() <= 9_007_199_254_740_991.0,
-                "qwen managed: unsupported non-safe-integer journal number"
-            );
-            if number == 0.0 {
-                output.push('0');
-            } else {
-                output.push_str(&format!("{number:.0}"));
-            }
-        }
+        Value::Number(number) => write_js_number(number, output)?,
         _ => output.push_str(&serde_json::to_string(value)?),
     }
     ensure!(
@@ -1113,11 +1110,11 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_journal_numbers_do_not_restrict_resource_json() {
-        assert!(canonical_digest(&json!({"target":0.25}), MAX_HEADER).is_err());
-        assert!(
-            canonical_digest(&json!({"target":9_007_199_254_740_992_u64}), MAX_HEADER).is_err()
-        );
+    fn finite_json_numbers_do_not_relax_typed_sequence_validation() {
+        assert!(canonical_digest(&json!({"target":0.25}), MAX_HEADER).is_ok());
+        assert!(canonical_digest(&json!({"target":9_007_199_254_740_992_u64}), MAX_HEADER).is_ok());
+        assert!(sequence(&json!(0.25)).is_err());
+        assert!(sequence(&json!(9_007_199_254_740_992_u64)).is_err());
         assert_eq!(
             canonical_digest(&json!(1.0), MAX_HEADER).unwrap(),
             canonical_digest(&json!(1), MAX_HEADER).unwrap()
@@ -1126,6 +1123,40 @@ mod tests {
             parse_json(br#"{"cost":0.25}"#).unwrap()["cost"],
             json!(0.25)
         );
+    }
+
+    #[test]
+    fn canonical_numbers_match_javascript_rounding_notation_and_digests() {
+        // Frozen Node output from the pinned producer's canonical encoder.
+        // Input text deliberately includes decimals that need exact rounding
+        // and integers that JavaScript cannot represent without rounding.
+        let oracle: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/qwen_managed_numbers.json"
+        )))
+        .unwrap();
+        for case in oracle["numbers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(std::iter::once(&oracle["canonical"]))
+        {
+            let input = case["input"].as_str().unwrap();
+            let value = parse_json(input.as_bytes()).unwrap();
+            let mut encoded = String::new();
+            write_canonical(&value, &mut encoded, MAX_HEADER).unwrap();
+            assert_eq!(encoded, case["encoded"].as_str().unwrap(), "{input}");
+            assert_eq!(
+                canonical_digest(&value, MAX_HEADER).unwrap(),
+                case["digest"].as_str().unwrap(),
+                "{input}"
+            );
+        }
+        // The producer rejects non-finite values, including overflow produced
+        // by otherwise valid JSON number syntax. This remains an error.
+        for input in ["1e400", "-1e400", "NaN", "Infinity", "-Infinity"] {
+            assert!(parse_json(input.as_bytes()).is_err(), "{input}");
+        }
     }
 
     #[test]

@@ -1,0 +1,133 @@
+{
+  "producer": "QwenLM/qwen-code@635a76be0bbd924ef41f606ed6e7fb63ee0af200",
+  "javascript": "v24.24.0",
+  "numbers": [
+    {
+      "input": "-0",
+      "encoded": "0",
+      "digest": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+    },
+    {
+      "input": "-0.0",
+      "encoded": "0",
+      "digest": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+    },
+    {
+      "input": "0.25",
+      "encoded": "0.25",
+      "digest": "a30a043314fa89294fa2c1c989a01fbb5329e5c085a5c5a8d27317656de24ae0"
+    },
+    {
+      "input": "333333333.33333329",
+      "encoded": "333333333.3333333",
+      "digest": "6bd9be1c141028789cc35db62f1b43e80d5d4ee24d6d542e775deb16799ff4c7"
+    },
+    {
+      "input": "9007199254740993",
+      "encoded": "9007199254740992",
+      "digest": "c681da39d7273a6a24c15c9cac3a75526ff2ecf8ba4ee60346a0c70c8163bdb2"
+    },
+    {
+      "input": "9007199254740995",
+      "encoded": "9007199254740996",
+      "digest": "0237fbe64f6079a91f31d83895c4c17bd35048f038d3f9681b0d5671d7d64ee8"
+    },
+    {
+      "input": "1000000000000000128",
+      "encoded": "1000000000000000100",
+      "digest": "8fa4a0cdb0a98b4d9a79cc496f69b1d9ea172390094239961266446383d2988b"
+    },
+    {
+      "input": "18446744073709551615",
+      "encoded": "18446744073709552000",
+      "digest": "edacbbb2252b28815fa8983aad4682ab7718badd58a7e92c6b65b4292f308225"
+    },
+    {
+      "input": "-9223372036854775808",
+      "encoded": "-9223372036854776000",
+      "digest": "b35244209d87dcfa7df86b5efd09651683c9e38b95053d7562a1b9c25b567469"
+    },
+    {
+      "input": "1e-7",
+      "encoded": "1e-7",
+      "digest": "5b33e02f2c5103a05d32f6ba9cb058294452bfbf393967f68bb30c1bdcbbab22"
+    },
+    {
+      "input": "0.000001",
+      "encoded": "0.000001",
+      "digest": "159fb29a827ad04b260aa6c8ab6d8637f8f2b38af5c4f3cb49d6a21205e040f8"
+    },
+    {
+      "input": "1e20",
+      "encoded": "100000000000000000000",
+      "digest": "c344e9487bfbd5c4e03c9fb90d62a5dde5e00b54d55c46e9f4a803aea162b80c"
+    },
+    {
+      "input": "1e21",
+      "encoded": "1e+21",
+      "digest": "241c4643fa70b1dcde1205b71be4e3bebb17e9f880c8e1a33d0ead6c27271d3c"
+    },
+    {
+      "input": "4.9406564584124654e-324",
+      "encoded": "5e-324",
+      "digest": "c46e7ca1be4c8734f373a56530787288fa2058d73d07855e9247e949f811a42a"
+    },
+    {
+      "input": "2.4703282292062327e-324",
+      "encoded": "0",
+      "digest": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+    },
+    {
+      "input": "2.4703282292062328e-324",
+      "encoded": "5e-324",
+      "digest": "c46e7ca1be4c8734f373a56530787288fa2058d73d07855e9247e949f811a42a"
+    },
+    {
+      "input": "2.2250738585072014e-308",
+      "encoded": "2.2250738585072014e-308",
+      "digest": "8d51a73768cb59d15302f6b0a4c7147a04b0cce9df743b5bf50e31ab87b2d807"
+    },
+    {
+      "input": "1.7976931348623157e308",
+      "encoded": "1.7976931348623157e+308",
+      "digest": "c2784e1abd6317452708f3fbf9641c16b959561bc621a1d408c23a20aa2cb585"
+    },
+    {
+      "input": "0.1000000000000000055511151231257827021181583404541015625",
+      "encoded": "0.1",
+      "digest": "14be4b45f18e0d8c67b4f719b5144eee88497e413709d11d85b096d8e2346310"
+    },
+    {
+      "input": "1.1999999999999999",
+      "encoded": "1.2",
+      "digest": "77ac319bfe1979e2d799d9e6987e65feb54f61511c03552ebae990826c208590"
+    },
+    {
+      "input": "-1e-9999",
+      "encoded": "0",
+      "digest": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+    }
+  ],
+  "canonical": {
+    "input": "{\"\\ue000\":1e21,\"\\ud800\\udc00\":-0,\"2\":0.25,\"10\":1e-7,\"nested\":[333333333.33333329,9007199254740993,4.9406564584124654e-324],\"text\":\"é\\u2028\\u2029\\n\"}",
+    "encoded": "{\"10\":1e-7,\"2\":0.25,\"nested\":[333333333.3333333,9007199254740992,5e-324],\"text\":\"é  \\n\",\"𐀀\":0,\"\":1e+21}",
+    "digest": "4e835770400998564020f55026f4f78885285e0c05e6a88d4db0b29c260a1b51"
+  },
+  "ordered": {
+    "input": "{\"z\":-0.0,\"10\":1e21,\"2\":0.25,\"01\":1000000000000000128,\"nested\":{\"\\ue000\":1e-7,\"\\ud800\\udc00\":333333333.33333329},\"rounding\":0.1000000000000000055511151231257827021181583404541015625}",
+    "encoded": "{\"2\":0.25,\"10\":1e+21,\"z\":0,\"01\":1000000000000000100,\"nested\":{\"\":1e-7,\"𐀀\":333333333.3333333},\"rounding\":0.1}"
+  },
+  "store": {
+    "session_id": "5fa38f0c-b6cf-4db0-881c-5b4bdd5df009",
+    "files": {
+      "resources/5fa38f0c-b6cf-4db0-881c-5b4bdd5df009/managed-definition/definition": "{\"name\":\"numeric fixture\"}",
+      "resources/5fa38f0c-b6cf-4db0-881c-5b4bdd5df009/managed-root-snapshot/root": "{\"cwd\":\"/workspace/qwen-numbers\"}",
+      "resources/5fa38f0c-b6cf-4db0-881c-5b4bdd5df009/managed-message/question": "{\"uuid\":\"question\",\"parentUuid\":null,\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"user\",\"timestamp\":\"2026-10-10T12:00:00.000Z\",\"cwd\":\"/workspace/qwen-numbers\",\"version\":\"0.19.0\",\"message\":{\"role\":\"user\",\"parts\":[{\"text\":\"A question before a fractional cancellation target\"}]}}",
+      "resources/5fa38f0c-b6cf-4db0-881c-5b4bdd5df009/managed-message/answer": "{\"uuid\":\"answer\",\"parentUuid\":\"question\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"assistant\",\"timestamp\":\"2026-10-10T12:00:00.000Z\",\"cwd\":\"/workspace/qwen-numbers\",\"version\":\"0.19.0\",\"message\":{\"role\":\"model\",\"parts\":[{\"text\":\"The verified history remains readable\"}]}}",
+      "resources/5fa38f0c-b6cf-4db0-881c-5b4bdd5df009/managed-local-journal-snapshot-page/674257dc1d05667e9cf13a230f38c7df69a0b26119eca87faa811a7f97ae36ad": "{\"uuid\":\"engine\",\"parentUuid\":null,\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"system\",\"subtype\":\"session_execution_engine\",\"systemPayload\":{\"engine\":\"managed\"}}\n{\"uuid\":\"header\",\"parentUuid\":\"engine\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"system\",\"subtype\":\"managed_session_header_v1\",\"measured\":{\"2\":0.25,\"10\":1e+21,\"z\":0,\"01\":1000000000000000100,\"nested\":{\"\":1e-7,\"𐀀\":333333333.3333333},\"rounding\":0.1},\"managedSession\":{\"formatVersion\":1,\"minimumReader\":\"managed-session/3\",\"sessionKey\":{\"tenantId\":\"local\",\"workspaceId\":\"numeric-fixture\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\"},\"engine\":\"managed\",\"definitionRef\":{\"resourceId\":\"definition\",\"kind\":\"managed-definition\",\"schemaVersion\":1,\"byteLength\":26,\"digest\":\"37f977495729b97bca5d0768d193a2dad107100ae524cd864222814f488bb1e3\"},\"rootSnapshotRef\":{\"resourceId\":\"root\",\"kind\":\"managed-root-snapshot\",\"schemaVersion\":1,\"byteLength\":33,\"digest\":\"3b668ec7b9b4e1e159cd42848e99f63d94cc6b6fd617802266afd9b7ea538d11\"},\"createdBy\":\"cli\"}}\n{\"uuid\":\"event-row-1\",\"parentUuid\":\"header\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"system\",\"subtype\":\"managed_session_event_v1\",\"managedSession\":{\"v\":1,\"sequence\":1,\"eventId\":\"event-1\",\"sessionKey\":{\"tenantId\":\"local\",\"workspaceId\":\"numeric-fixture\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\"},\"kind\":\"message.committed\",\"occurredAt\":1791633600000,\"payload\":{\"messageId\":\"question\",\"role\":\"user\",\"contentRef\":{\"resourceId\":\"question\",\"kind\":\"managed-message\",\"schemaVersion\":1,\"byteLength\":290,\"digest\":\"36d3dfa9a4e54529fc9924767909840a2b565794a2b11d58e99e424019e13903\"},\"parentMessageId\":null}}}\n{\"uuid\":\"event-row-2\",\"parentUuid\":\"event-row-1\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"system\",\"subtype\":\"managed_session_event_v1\",\"managedSession\":{\"v\":1,\"sequence\":2,\"eventId\":\"event-2\",\"sessionKey\":{\"tenantId\":\"local\",\"workspaceId\":\"numeric-fixture\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\"},\"kind\":\"cancel.requested\",\"occurredAt\":1791633600000,\"payload\":{\"requestId\":\"cancel-1\",\"target\":{\"2\":0.25,\"10\":1e-7,\"\":1e+21,\"𐀀\":0,\"nested\":[333333333.3333333,9007199254740992,5e-324],\"text\":\"é  \\n\"},\"reason\":\"user_request\",\"requestedBy\":\"user\"}}}\n{\"uuid\":\"commit-row-1\",\"parentUuid\":\"event-row-2\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"system\",\"subtype\":\"managed_session_commit_v1\",\"managedSession\":{\"transactionId\":\"tx-1\",\"commandId\":\"cmd-1\",\"operation\":\"numeric_fixture\",\"contentDigest\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"firstSequence\":1,\"lastSequence\":2,\"eventCount\":2,\"eventsDigest\":\"87ad8dd6c2702a267c815135780fd6a4a25789b0b2256905e8c8daa1a1785ec8\",\"previousCommitDigest\":null}}\n",
+      "resources/5fa38f0c-b6cf-4db0-881c-5b4bdd5df009/managed-local-journal-snapshot/4ebd9ad9afbda103623cfa01f31c1e7d2d649a827f226bde7c4c7f0cb89839a4": "{\"format\":\"qwen-managed-local-journal-snapshot/1\",\"sessionKey\":{\"tenantId\":\"local\",\"workspaceId\":\"numeric-fixture\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\"},\"pages\":[{\"resourceId\":\"674257dc1d05667e9cf13a230f38c7df69a0b26119eca87faa811a7f97ae36ad\",\"kind\":\"managed-local-journal-snapshot-page\",\"schemaVersion\":1,\"byteLength\":2740,\"digest\":\"674257dc1d05667e9cf13a230f38c7df69a0b26119eca87faa811a7f97ae36ad\"}],\"byteLength\":2740,\"digest\":\"674257dc1d05667e9cf13a230f38c7df69a0b26119eca87faa811a7f97ae36ad\",\"committedSequence\":2,\"lastCommitDigest\":\"e87cb47294c8094bfd10572c19d6a0cd7152932ce91d2ab7b98eeb4732a94cd4\",\"lastRecordUuid\":\"commit-row-1\",\"resources\":[{\"resourceId\":\"definition\",\"kind\":\"managed-definition\",\"schemaVersion\":1,\"byteLength\":26,\"digest\":\"37f977495729b97bca5d0768d193a2dad107100ae524cd864222814f488bb1e3\"},{\"resourceId\":\"root\",\"kind\":\"managed-root-snapshot\",\"schemaVersion\":1,\"byteLength\":33,\"digest\":\"3b668ec7b9b4e1e159cd42848e99f63d94cc6b6fd617802266afd9b7ea538d11\"},{\"resourceId\":\"question\",\"kind\":\"managed-message\",\"schemaVersion\":1,\"byteLength\":290,\"digest\":\"36d3dfa9a4e54529fc9924767909840a2b565794a2b11d58e99e424019e13903\"}],\"titleRef\":null,\"sourceRef\":null}"
+    },
+    "journal": "{\"uuid\":\"engine\",\"parentUuid\":null,\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"system\",\"subtype\":\"session_execution_engine\",\"systemPayload\":{\"engine\":\"managed\"}}\n{\"uuid\":\"header\",\"parentUuid\":\"engine\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"system\",\"subtype\":\"managed_session_header_v1\",\"measured\":{\"2\":0.25,\"10\":1e+21,\"z\":0,\"01\":1000000000000000100,\"nested\":{\"\":1e-7,\"𐀀\":333333333.3333333},\"rounding\":0.1},\"managedSession\":{\"formatVersion\":1,\"minimumReader\":\"managed-session/3\",\"sessionKey\":{\"tenantId\":\"local\",\"workspaceId\":\"numeric-fixture\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\"},\"engine\":\"managed\",\"definitionRef\":{\"resourceId\":\"definition\",\"kind\":\"managed-definition\",\"schemaVersion\":1,\"byteLength\":26,\"digest\":\"37f977495729b97bca5d0768d193a2dad107100ae524cd864222814f488bb1e3\"},\"rootSnapshotRef\":{\"resourceId\":\"root\",\"kind\":\"managed-root-snapshot\",\"schemaVersion\":1,\"byteLength\":33,\"digest\":\"3b668ec7b9b4e1e159cd42848e99f63d94cc6b6fd617802266afd9b7ea538d11\"},\"createdBy\":\"cli\"}}\n{\"uuid\":\"event-row-1\",\"parentUuid\":\"header\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"system\",\"subtype\":\"managed_session_event_v1\",\"managedSession\":{\"v\":1,\"sequence\":1,\"eventId\":\"event-1\",\"sessionKey\":{\"tenantId\":\"local\",\"workspaceId\":\"numeric-fixture\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\"},\"kind\":\"message.committed\",\"occurredAt\":1791633600000,\"payload\":{\"messageId\":\"question\",\"role\":\"user\",\"contentRef\":{\"resourceId\":\"question\",\"kind\":\"managed-message\",\"schemaVersion\":1,\"byteLength\":290,\"digest\":\"36d3dfa9a4e54529fc9924767909840a2b565794a2b11d58e99e424019e13903\"},\"parentMessageId\":null}}}\n{\"uuid\":\"event-row-2\",\"parentUuid\":\"event-row-1\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"system\",\"subtype\":\"managed_session_event_v1\",\"managedSession\":{\"v\":1,\"sequence\":2,\"eventId\":\"event-2\",\"sessionKey\":{\"tenantId\":\"local\",\"workspaceId\":\"numeric-fixture\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\"},\"kind\":\"cancel.requested\",\"occurredAt\":1791633600000,\"payload\":{\"requestId\":\"cancel-1\",\"target\":{\"2\":0.25,\"10\":1e-7,\"\":1e+21,\"𐀀\":0,\"nested\":[333333333.3333333,9007199254740992,5e-324],\"text\":\"é  \\n\"},\"reason\":\"user_request\",\"requestedBy\":\"user\"}}}\n{\"uuid\":\"commit-row-1\",\"parentUuid\":\"event-row-2\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"system\",\"subtype\":\"managed_session_commit_v1\",\"managedSession\":{\"transactionId\":\"tx-1\",\"commandId\":\"cmd-1\",\"operation\":\"numeric_fixture\",\"contentDigest\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"firstSequence\":1,\"lastSequence\":2,\"eventCount\":2,\"eventsDigest\":\"87ad8dd6c2702a267c815135780fd6a4a25789b0b2256905e8c8daa1a1785ec8\",\"previousCommitDigest\":null}}\n{\"uuid\":\"event-row-3\",\"parentUuid\":\"commit-row-1\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"system\",\"subtype\":\"managed_session_event_v1\",\"managedSession\":{\"v\":1,\"sequence\":3,\"eventId\":\"event-3\",\"sessionKey\":{\"tenantId\":\"local\",\"workspaceId\":\"numeric-fixture\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\"},\"kind\":\"message.committed\",\"occurredAt\":1791633600000,\"payload\":{\"messageId\":\"answer\",\"role\":\"assistant\",\"contentRef\":{\"resourceId\":\"answer\",\"kind\":\"managed-message\",\"schemaVersion\":1,\"byteLength\":287,\"digest\":\"355bfd618006686540c70174090cc585521b1d2695799b9dd2004634bf6c5dba\"},\"parentMessageId\":\"question\"}}}\n{\"uuid\":\"commit-row-3\",\"parentUuid\":\"event-row-3\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"system\",\"subtype\":\"managed_session_commit_v1\",\"managedSession\":{\"transactionId\":\"tx-3\",\"commandId\":\"cmd-3\",\"operation\":\"numeric_fixture\",\"contentDigest\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"firstSequence\":3,\"lastSequence\":3,\"eventCount\":1,\"eventsDigest\":\"4fa4131b6d50e2df12b6c4cfcd599e9eab95bbd2a6d85674fc83a53d18950945\",\"previousCommitDigest\":\"e87cb47294c8094bfd10572c19d6a0cd7152932ce91d2ab7b98eeb4732a94cd4\"}}\n",
+    "snapshot_journal": "{\"uuid\":\"engine\",\"parentUuid\":null,\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"system\",\"subtype\":\"session_execution_engine\",\"systemPayload\":{\"engine\":\"managed\"}}\n{\"uuid\":\"header\",\"parentUuid\":\"engine\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"system\",\"subtype\":\"managed_session_header_v1\",\"measured\":{\"2\":0.25,\"10\":1e+21,\"z\":0,\"01\":1000000000000000100,\"nested\":{\"\":1e-7,\"𐀀\":333333333.3333333},\"rounding\":0.1},\"managedSession\":{\"formatVersion\":1,\"minimumReader\":\"managed-session/2\",\"sessionKey\":{\"tenantId\":\"local\",\"workspaceId\":\"numeric-fixture\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\"},\"engine\":\"managed\",\"definitionRef\":{\"resourceId\":\"definition\",\"kind\":\"managed-definition\",\"schemaVersion\":1,\"byteLength\":26,\"digest\":\"37f977495729b97bca5d0768d193a2dad107100ae524cd864222814f488bb1e3\"},\"rootSnapshotRef\":{\"resourceId\":\"root\",\"kind\":\"managed-root-snapshot\",\"schemaVersion\":1,\"byteLength\":33,\"digest\":\"3b668ec7b9b4e1e159cd42848e99f63d94cc6b6fd617802266afd9b7ea538d11\"},\"createdBy\":\"cli\"}}\n{\"uuid\":\"snapshot-base\",\"parentUuid\":\"header\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"system\",\"subtype\":\"managed_session_snapshot_base_v1\",\"managedSessionSnapshot\":{\"format\":\"qwen-managed-local-journal-snapshot/1\",\"sessionKey\":{\"tenantId\":\"local\",\"workspaceId\":\"numeric-fixture\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\"},\"manifest\":{\"resourceId\":\"4ebd9ad9afbda103623cfa01f31c1e7d2d649a827f226bde7c4c7f0cb89839a4\",\"kind\":\"managed-local-journal-snapshot\",\"schemaVersion\":1,\"byteLength\":1188,\"digest\":\"4ebd9ad9afbda103623cfa01f31c1e7d2d649a827f226bde7c4c7f0cb89839a4\"}}}\n{\"uuid\":\"event-row-3\",\"parentUuid\":\"commit-row-1\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"system\",\"subtype\":\"managed_session_event_v1\",\"managedSession\":{\"v\":1,\"sequence\":3,\"eventId\":\"event-3\",\"sessionKey\":{\"tenantId\":\"local\",\"workspaceId\":\"numeric-fixture\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\"},\"kind\":\"message.committed\",\"occurredAt\":1791633600000,\"payload\":{\"messageId\":\"answer\",\"role\":\"assistant\",\"contentRef\":{\"resourceId\":\"answer\",\"kind\":\"managed-message\",\"schemaVersion\":1,\"byteLength\":287,\"digest\":\"355bfd618006686540c70174090cc585521b1d2695799b9dd2004634bf6c5dba\"},\"parentMessageId\":\"question\"}}}\n{\"uuid\":\"commit-row-3\",\"parentUuid\":\"event-row-3\",\"sessionId\":\"5fa38f0c-b6cf-4db0-881c-5b4bdd5df009\",\"type\":\"system\",\"subtype\":\"managed_session_commit_v1\",\"managedSession\":{\"transactionId\":\"tx-3\",\"commandId\":\"cmd-3\",\"operation\":\"numeric_fixture\",\"contentDigest\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"firstSequence\":3,\"lastSequence\":3,\"eventCount\":1,\"eventsDigest\":\"4fa4131b6d50e2df12b6c4cfcd599e9eab95bbd2a6d85674fc83a53d18950945\",\"previousCommitDigest\":\"e87cb47294c8094bfd10572c19d6a0cd7152932ce91d2ab7b98eeb4732a94cd4\"}}\n"
+  }
+}

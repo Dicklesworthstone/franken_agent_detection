@@ -49,6 +49,7 @@ zip = { version = "~9.7.3", default-features = false, features = ["deflate-flate
 aes-gcm = { version = "0.11", optional = true }
 sha2 = { version = "0.11", optional = true }
 unicode-normalization = { version = "0.1", optional = true }
+ryu-js = { version = "1.0.3", optional = true }
 blake3 = { version = "1", optional = true }
 url = { version = "2", optional = true }
 
@@ -156,7 +157,7 @@ pi-sqlite = ["connectors", "dep:frankensqlite", "dep:asupersync"]
 # SQLite and are read with the base `connectors` feature (#28).
 pi-durable = ["connectors", "dep:frankensqlite", "dep:asupersync"]
 # Qwen Managed Session committed journals and SHA-256-verified message resources.
-qwen-managed = ["connectors", "dep:sha2", "dep:unicode-normalization"]
+qwen-managed = ["connectors", "dep:sha2", "dep:unicode-normalization", "dep:ryu-js", "serde_json/float_roundtrip"]
 # All connectors enabled
 all-connectors = [
     "alma",

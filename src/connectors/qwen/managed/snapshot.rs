@@ -429,18 +429,7 @@ impl OrderedJson {
     fn write_js(&self, output: &mut String) -> Result<()> {
         match self {
             Self::Scalar(Value::Number(number)) => {
-                let number = number.as_f64().context("invalid header number")?;
-                ensure!(
-                    number.is_finite()
-                        && number.fract() == 0.0
-                        && number.abs() <= 9_007_199_254_740_991.0,
-                    "qwen managed snapshot: unsupported non-safe-integer header number"
-                );
-                if number == 0.0 {
-                    output.push('0');
-                } else {
-                    write!(output, "{number:.0}")?;
-                }
+                journal::write_js_number(number, output)?;
             }
             Self::Scalar(value) => output.push_str(&serde_json::to_string(value)?),
             Self::Array(values) => {
@@ -578,6 +567,27 @@ mod tests {
             encoded,
             r#"{"2":"two","10":"ten","z":1,"01":"one","a":{"last":0,"first":"é"}}"#
         );
+    }
+
+    #[test]
+    fn ownership_serializer_preserves_javascript_fractional_and_large_numbers() {
+        let oracle: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/qwen_managed_numbers.json"
+        )))
+        .unwrap();
+        for case in oracle["numbers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(std::iter::once(&oracle["ordered"]))
+        {
+            let input = case["input"].as_str().unwrap();
+            let value: OrderedJson = serde_json::from_str(input).unwrap();
+            let mut encoded = String::new();
+            value.write_js(&mut encoded).unwrap();
+            assert_eq!(encoded, case["encoded"].as_str().unwrap(), "{input}");
+        }
     }
 
     #[test]
