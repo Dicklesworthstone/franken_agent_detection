@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::{BufReader, ErrorKind};
 
 use super::super::source_read::BudgetReader;
 use std::path::{Path, PathBuf};
@@ -13,8 +13,8 @@ use serde_json::Value;
 
 use super::{
     CopilotCliConnector, DiscoveredSourceFile, DiscoveredSourceRole, EventProjection, JsonlLines,
-    MAX_SCAN_FILE_BYTES, NormalizedConversation, ScanRoot, SourceSnapshot, file_modified_since,
-    path_is_excluded,
+    LARGE_SESSION_EXTRA_COMPACT_THRESHOLD_BYTES, MAX_SCAN_FILE_BYTES, NormalizedConversation,
+    ScanProgressTick, ScanRoot, SourceSnapshot, file_modified_since, path_is_excluded,
 };
 
 pub(super) fn is_archive(path: &Path) -> bool {
@@ -66,11 +66,7 @@ impl Journal {
             session_id: None,
             end: ChainEnd::Complete,
         };
-        if head.file_name().is_none_or(|name| name != "events.jsonl")
-            || primary
-                .size_bytes
-                .is_some_and(|size| size > MAX_SCAN_FILE_BYTES)
-        {
+        if head.file_name().is_none_or(|name| name != "events.jsonl") {
             return Ok(Some(journal));
         }
 
@@ -126,8 +122,8 @@ impl Journal {
             );
             match fs::symlink_metadata(&path) {
                 Ok(metadata) => ensure!(
-                    metadata.file_type().is_file() && metadata.len() <= MAX_SCAN_FILE_BYTES,
-                    "invalid or oversized journal predecessor {}",
+                    metadata.file_type().is_file(),
+                    "invalid journal predecessor {}",
                     path.display()
                 ),
                 Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -198,20 +194,24 @@ impl Journal {
         connector: &CopilotCliConnector,
         head: &Path,
         mirror_parent: Option<&str>,
+        progress_tick: Option<&ScanProgressTick>,
     ) -> Result<Vec<NormalizedConversation>> {
         let Some(owner) = self.session_id.as_ref() else {
-            return connector.parse_event_log(head, mirror_parent);
+            return connector.parse_event_log(head, mirror_parent, progress_tick);
         };
         let mut projection = EventProjection {
             session_id: Some(owner.clone()),
+            compact_extra: self.segments.iter().fold(0_u64, |size, (source, _)| {
+                size.saturating_add(source.size_bytes.unwrap_or(0))
+            }) >= LARGE_SESSION_EXTRA_COMPACT_THRESHOLD_BYTES,
             ..EventProjection::default()
         };
         for (source, _) in self.segments.iter().rev() {
-            let reader = BufReader::new(BudgetReader::new(
-                File::open(&source.source_path)?,
-                MAX_SCAN_FILE_BYTES,
-            ));
-            for line in reader.lines() {
+            let file = File::open(&source.source_path)?;
+            let length = file.metadata()?.len();
+            let reader =
+                BufReader::new(BudgetReader::new(file, length).with_progress_tick(progress_tick));
+            for line in JsonlLines::new(reader).reject_invalid_utf8() {
                 let line = line?;
                 let line = line.trim_start_matches('\u{feff}').trim();
                 if line.is_empty() {

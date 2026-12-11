@@ -277,13 +277,22 @@ notifications do not count again. Native deltas and ephemeral telemetry are
 excluded from the searchable timeline, while legacy top-level event aliases
 and explicit tool/system roles remain supported.
 
+Native CLI JSONL histories can exceed 100 MiB, including archives reached through
+their journal links. Each physical record remains bounded to 100 MiB, and reads
+use the opened file's length with progress reporting and source-change checks.
+Histories of at least 32 MiB across the linked chain retain compact extras:
+identities, attribution, usage, decisions and attachment descriptors. Full
+message text, readable reasoning and tool arguments remain in their normalized
+fields; duplicate content and encoded attachment payloads are discarded.
+Smaller histories retain their original raw extras.
+
 Durable `human_response.recorded` events preserve free-form answers, form
 submissions and plan reviews. Direct human responses become user messages.
 Automated and unattributed responses become system messages. For plan reviews,
 the message includes the recorded decision, applied action when available, and
-review feedback. The original question, actor and request ID remain in
-`extra.data`, and `extra.cass.referenced_tool_call_ids` links the response to
-the tool that requested it.
+review feedback. The actor and request ID remain in `extra.data`, and
+`extra.cass.referenced_tool_call_ids` links the response to the tool that
+requested it. Raw extras in smaller histories also retain the original question.
 
 Readable `assistant.message.data.reasoningText` remains searchable, including
 reasoning-only turns and replies containing tool requests. A native

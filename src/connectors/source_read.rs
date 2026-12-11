@@ -68,6 +68,8 @@ fn same_identity(before: &Metadata, after: &Metadata) -> bool {
 pub(super) struct BudgetReader<R> {
     inner: R,
     remaining: u64,
+    progress_tick: Option<super::scan::ScanProgressTick>,
+    bytes_since_tick: usize,
 }
 
 impl<R: Read> BudgetReader<R> {
@@ -75,7 +77,19 @@ impl<R: Read> BudgetReader<R> {
         Self {
             inner,
             remaining: limit,
+            progress_tick: None,
+            bytes_since_tick: 0,
         }
+    }
+
+    /// Report progress during long reads, including a single large record or
+    /// malformed bytes that a tolerant JSONL decoder will later skip.
+    pub(super) fn with_progress_tick(
+        mut self,
+        tick: Option<&super::scan::ScanProgressTick>,
+    ) -> Self {
+        self.progress_tick = tick.cloned();
+        self
     }
 }
 
@@ -99,6 +113,13 @@ impl<R: Read> Read for BudgetReader<R> {
             .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
         let read = self.inner.read(&mut buffer[..len])?;
         self.remaining -= read as u64;
+        self.bytes_since_tick = self.bytes_since_tick.saturating_add(read);
+        if self.bytes_since_tick >= 4 * 1024 * 1024 {
+            if let Some(tick) = &self.progress_tick {
+                tick();
+            }
+            self.bytes_since_tick = 0;
+        }
         Ok(read)
     }
 }
@@ -144,6 +165,31 @@ pub(super) fn json_read_error(error: serde_json::Error) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_reads_report_progress_without_losing_the_eof_budget() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        let tick: super::super::scan::ScanProgressTick = Arc::new(move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+        });
+        let limit = 8 * 1024 * 1024;
+        let mut reader = BudgetReader::new(io::repeat(0), limit).with_progress_tick(Some(&tick));
+        let mut block = vec![0; 1024 * 1024];
+        for _ in 0..8 {
+            reader.read_exact(&mut block).unwrap();
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            reader.read(&mut block[..1]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn budget_accepts_exact_limit_and_probes_only_one_extra_byte() {

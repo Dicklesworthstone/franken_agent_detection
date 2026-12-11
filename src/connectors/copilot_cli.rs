@@ -29,10 +29,10 @@ use walkdir::WalkDir;
 
 use super::jsonl::JsonlLines;
 use super::scan::{
-    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
-    SourceScanHooks,
+    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanProgressTick, ScanRoot,
+    SourceCompletion, SourceScanHooks,
 };
-use super::source_read::{SourceFailures, SourceSnapshot};
+use super::source_read::{BudgetReader, SourceFailures, SourceSnapshot};
 use super::utils::{
     MAX_SCAN_FILE_BYTES, excluded_scan_paths_from_env, path_is_excluded, read_capped,
 };
@@ -44,12 +44,16 @@ use crate::types::{
     DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
 };
 
+mod compact;
 mod journal;
+
+const LARGE_SESSION_EXTRA_COMPACT_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 
 pub struct CopilotCliConnector;
 
 #[derive(Default)]
 struct EventProjection {
+    compact_extra: bool,
     messages: Vec<NormalizedMessage>,
     started_at: Option<i64>,
     ended_at: Option<i64>,
@@ -216,6 +220,11 @@ impl EventProjection {
                 serde_json::json!([call_id]),
             );
         }
+        if self.compact_extra {
+            Self::set_cass_field(&mut extra, "compact_extra", Value::Bool(true));
+            Self::set_cass_field(&mut extra, "tool_call_count", invocations.len().into());
+            compact::extra(&mut extra);
+        }
 
         self.messages.push(NormalizedMessage {
             idx: i64::try_from(self.messages.len()).unwrap_or(i64::MAX),
@@ -289,6 +298,11 @@ impl EventProjection {
                 } else {
                     format!("[Thinking] {reasoning}\n{}", message.content)
                 };
+            }
+            if self.compact_extra
+                && let Some(data) = message.extra.get_mut("data").and_then(Value::as_object_mut)
+            {
+                data.remove("reasoningText");
             }
         }
         self.messages
@@ -644,6 +658,7 @@ impl CopilotCliConnector {
         &self,
         path: &Path,
         mirror_parent: Option<&str>,
+        progress_tick: Option<&ScanProgressTick>,
     ) -> Result<Vec<NormalizedConversation>> {
         let is_jsonl = path
             .extension()
@@ -651,17 +666,16 @@ impl CopilotCliConnector {
             .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
 
         if is_jsonl {
-            if let Ok(meta) = std::fs::metadata(path)
-                && meta.len() > 100 * 1024 * 1024
-            {
-                tracing::warn!(
-                    path = %path.display(),
-                    "copilot_cli: event log exceeds the scan size cap; skipping"
-                );
-                return Ok(Vec::new());
-            }
             let file = std::fs::File::open(path)?;
-            return self.parse_event_log_jsonl_reader(path, BufReader::new(file), mirror_parent);
+            let length = file.metadata()?.len();
+            let reader =
+                BufReader::new(BudgetReader::new(file, length).with_progress_tick(progress_tick));
+            return self.parse_event_log_jsonl_reader_with_options(
+                path,
+                reader,
+                mirror_parent,
+                length >= LARGE_SESSION_EXTRA_COMPACT_THRESHOLD_BYTES,
+            );
         }
 
         // Event logs accumulate; enforce the project's 100MB scan cap.
@@ -713,8 +727,22 @@ impl CopilotCliConnector {
         reader: impl BufRead,
         mirror_parent: Option<&str>,
     ) -> Result<Vec<NormalizedConversation>> {
-        let mut projection = EventProjection::default();
-        for line_res in JsonlLines::with_byte_limit(reader, MAX_SCAN_FILE_BYTES) {
+        self.parse_event_log_jsonl_reader_with_options(path, reader, mirror_parent, false)
+    }
+
+    #[allow(clippy::unused_self)]
+    fn parse_event_log_jsonl_reader_with_options(
+        &self,
+        path: &Path,
+        reader: impl BufRead,
+        mirror_parent: Option<&str>,
+        compact_extra: bool,
+    ) -> Result<Vec<NormalizedConversation>> {
+        let mut projection = EventProjection {
+            compact_extra,
+            ..EventProjection::default()
+        };
+        for line_res in JsonlLines::new(reader) {
             let line = line_res?;
             let line = line.trim_start_matches('\u{feff}').trim();
             if line.is_empty() {
@@ -1443,7 +1471,12 @@ impl Connector for CopilotCliConnector {
             let parsed = journal
                 .check()
                 .and_then(|()| {
-                    journal.parse(self, &source.source_path, root.mirrored_file_parent_name())
+                    journal.parse(
+                        self,
+                        &source.source_path,
+                        root.mirrored_file_parent_name(),
+                        ctx.progress_tick.as_ref(),
+                    )
                 })
                 .and_then(|conversations| {
                     journal.check()?;

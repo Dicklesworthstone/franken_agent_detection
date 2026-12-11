@@ -255,6 +255,7 @@ pub struct JsonlLines<R> {
     byte_limit: u64,
     remaining_bytes: u64,
     limit_per_line: bool,
+    reject_invalid_utf8: bool,
     done: bool,
 }
 
@@ -277,6 +278,7 @@ impl<R: BufRead> JsonlLines<R> {
             byte_limit,
             remaining_bytes: byte_limit,
             limit_per_line: true,
+            reject_invalid_utf8: false,
             done: false,
         }
     }
@@ -294,8 +296,17 @@ impl<R: BufRead> JsonlLines<R> {
             byte_limit,
             remaining_bytes: byte_limit,
             limit_per_line: false,
+            reject_invalid_utf8: false,
             done: false,
         }
+    }
+
+    /// Fail the source on invalid UTF-8 instead of skipping its record.
+    /// Committed journals use this to avoid certifying a partial history.
+    #[must_use]
+    pub const fn reject_invalid_utf8(mut self) -> Self {
+        self.reject_invalid_utf8 = true;
+        self
     }
 
     fn read_line_bytes(&mut self, bytes: &mut Vec<u8>) -> io::Result<usize> {
@@ -379,6 +390,10 @@ impl<R: BufRead> Iterator for JsonlLines<R> {
             match String::from_utf8(bytes) {
                 Ok(line) => return Some(Ok(line)),
                 Err(error) => {
+                    if self.reject_invalid_utf8 {
+                        self.done = true;
+                        return Some(Err(io::Error::new(io::ErrorKind::InvalidData, error)));
+                    }
                     bytes = error.into_bytes();
                     bytes.clear();
                 }
@@ -396,6 +411,21 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+
+    #[test]
+    fn committed_journal_mode_rejects_corrupt_utf8_and_stops_reading() {
+        let bytes = b"first\n\xff\nlast\n";
+        let tolerant: Vec<_> = JsonlLines::new(Cursor::new(bytes))
+            .collect::<io::Result<_>>()
+            .unwrap();
+        assert_eq!(tolerant, ["first", "last"]);
+        let mut strict = JsonlLines::new(Cursor::new(bytes)).reject_invalid_utf8();
+        assert_eq!(strict.next().unwrap().unwrap(), "first");
+        let error = strict.next().unwrap().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(!is_jsonl_read_limit_error(&error));
+        assert!(strict.next().is_none());
+    }
 
     #[test]
     fn admission_limits_are_distinct_from_reader_invalid_data() {
