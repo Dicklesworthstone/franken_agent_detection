@@ -135,13 +135,15 @@ fn parent_directory(path: &Path) -> Option<&Path> {
 }
 
 fn source_event_parent<'a>(path: &'a Path, resolved: &'a Path) -> Option<&'a Path> {
-    if source_event(resolved) {
-        parent_directory(resolved)
-    } else if source_event(path) {
-        parent_directory(path)
-    } else {
-        None
-    }
+    let canonical = parent_directory(resolved).filter(|_| source_event(resolved));
+    let original = parent_directory(path).filter(|_| source_event(path));
+    // Native-to-native aliases use the target session. An external sidecar
+    // still belongs to its original session, even if its target is malformed.
+    canonical
+        .filter(|parent| owned_session_directory(&identity(parent)))
+        .or_else(|| original.filter(|parent| owned_session_directory(&identity(parent))))
+        .or(canonical)
+        .or(original)
 }
 
 /// Resolve aliases even after an exact sidecar event has removed its leaf.
@@ -173,8 +175,8 @@ pub(super) fn is_scoped_path(path: &Path) -> bool {
         return false;
     }
     let resolved = identity(path);
-    ((source_event(path) || source_event(&resolved))
-        && resolved.parent().is_some_and(owned_session_directory))
+    source_event_parent(path, &resolved)
+        .is_some_and(|parent| owned_session_directory(&identity(parent)))
         || owned_session_directory(&resolved)
         || path.ends_with("agent-host")
         || resolved.ends_with("agent-host")
