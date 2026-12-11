@@ -3,9 +3,10 @@
 //! packages/agent/src/harness/session/jsonl/{types,io,storage}.ts.
 
 use super::*;
-use crate::connectors::{pi_wire, utils::read_capped_bytes};
+use crate::connectors::{pi_wire, source_read::BudgetReader};
 
 mod content;
+mod lines;
 mod usage;
 
 fn safe_integer(value: &Value, minimum: u64) -> Option<u64> {
@@ -181,18 +182,8 @@ fn usage_only_conversation(
     }
 }
 
-pub(in crate::connectors::pi_durable) fn read_v4(
-    candidate: &StoreCandidate,
-) -> Result<ScannedStore> {
-    let bytes = read_capped_bytes(&candidate.path)?.ok_or_else(|| {
-        anyhow!(
-            "{} exceeds the transcript size limit",
-            candidate.path.display()
-        )
-    })?;
-    let mut lines = bytes.split_inclusive(|b| *b == b'\n');
-    let header: Value = lines
-        .next()
+fn session_header(line: Option<&[u8]>) -> Result<Value> {
+    let header: Value = line
         .and_then(|line| line.strip_suffix(b"\n"))
         .and_then(|line| serde_json::from_slice(line).ok())
         .filter(|h: &Value| {
@@ -208,6 +199,24 @@ pub(in crate::connectors::pi_durable) fn read_v4(
         )
         .into());
     }
+    Ok(header)
+}
+
+pub(in crate::connectors::pi_durable) fn read_v4(
+    candidate: &StoreCandidate,
+) -> Result<ScannedStore> {
+    // A long archive can contain many bounded screenshot transactions.
+    // Retain only one raw physical line while projecting its useful fields.
+    // The opened-source budget still detects concurrent growth at EOF.
+    let file = std::fs::File::open(&candidate.path)?;
+    let length = file.metadata()?.len();
+    let reader = std::io::BufReader::new(BudgetReader::new(file, length));
+    let mut lines = lines::TransactionLines::new(
+        reader,
+        usize::try_from(MAX_SCAN_FILE_BYTES).expect("record limit fits usize"),
+    );
+    let header_line = lines.next().transpose()?;
+    let header = session_header(header_line.as_deref())?;
 
     let mut state = Replay::default();
     let mut notes = Vec::new();
@@ -215,6 +224,7 @@ pub(in crate::connectors::pi_durable) fn read_v4(
     // committed in the same transaction.
     let mut batches = vec![Vec::new()];
     for (index, line) in lines.enumerate() {
+        let line = line?;
         let Some(line) = line.strip_suffix(b"\n") else {
             notes.push(note(
                 "torn_final_marker",

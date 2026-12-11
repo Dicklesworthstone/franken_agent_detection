@@ -1532,6 +1532,14 @@ unmigrated v4 JSONL files (storage version 1) are readable with `connectors`.
 The archive reader replays complete transactions. When a migrated SQLite twin
 exists it owns that session, including scans triggered by its old JSONL path.
 
+Historical v4 archives can exceed 100 MiB in aggregate. The reader projects one
+physical transaction at a time, keeping its original source-line identity and
+a 100 MiB limit per transaction (including its line terminator). Reads stop at
+the opened source's byte length and probe EOF; the shared snapshot checks
+require a retry if that source changes. An unterminated final transaction
+remains uncommitted, while malformed committed transactions and read failures
+discard the whole source's reconstruction.
+
 Historical v4 image-only prompts and tool results remain searchable as bounded
 `[image: image/png]` placeholders. Mixed content retains its recorded order,
 and `extra.cass.attachments` keeps each image's MIME type and original block

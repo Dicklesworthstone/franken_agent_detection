@@ -78,6 +78,12 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **Bonsai: ingest complete large v4 archives.** Remove the aggregate 100 MiB
+  cutoff and project bounded transactions as they are read, so long screenshot
+  histories retain their tail, images and usage ledger. Keep physical source
+  lines, atomic committed-write validation and torn-tail handling, with an
+  opened-source byte budget and the existing snapshot checks.
+
 - **OpenHands V0: recover native model-response accounting.** Preserve model
   attribution and reported prompt/completion usage from persisted tool-call
   responses, counting repeated copies once per response ID. Retain valid
