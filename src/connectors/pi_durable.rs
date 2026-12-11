@@ -1458,6 +1458,7 @@ fn normalize_store(store: &DurableStore, identity: &StoreIdentity) -> Vec<Normal
                 let mut cass = Map::new();
                 cass.insert("entry_kind".into(), Value::from(kind));
                 cass.insert("source_role".into(), Value::from(source_role));
+                super::pi_wire::attachments::annotate(message.get("content"), &mut cass);
                 if usage_only {
                     cass.insert("usage_only".into(), Value::Bool(true));
                 }

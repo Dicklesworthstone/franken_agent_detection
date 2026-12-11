@@ -111,6 +111,14 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Pi: preserve image-only prompts and tool results.** Render valid native
+  image blocks as bounded placeholders in their original content order, with
+  payload-free attachment descriptors in `extra.cass.attachments`. Retain
+  single-image sessions, branch/context membership and tool-result identity
+  across Pi, OMP and durable model messages. SQLite image references preserve
+  their recorded digest and size without loading image blobs. Raw message
+  metadata and recorded assistant usage retain their existing semantics.
+
 - **Usage: retain resolved model and provider attribution.** Validate each
   metadata alias before choosing it, so null, structured or blank placeholders
   cannot hide Pi-family branch metadata, Kimi usage attribution or other

@@ -26,6 +26,7 @@
 //! - `model_change` entries carry a bare `model` field (pi-mono writes
 //!   `provider` + `modelId`); either spelling updates the tracked model.
 
+pub(super) mod attachments;
 pub(crate) mod mirror;
 mod session_state;
 
@@ -211,7 +212,8 @@ fn is_session_transcript(path: &Path, sessions: &Path) -> bool {
 ///   - `TextContent`: `{type: "text", text: "..."}`
 ///   - `ThinkingContent`: `{type: "thinking", thinking: "..."}`
 ///   - `ToolCall`: `{type: "toolCall", name: "...", arguments: {...}}`
-///   - `ImageContent`: `{type: "image", ...}` (skipped for text extraction)
+///   - `ImageContent`: `{type: "image", data: ..., mimeType: "image/..."}`
+///     (a bounded image placeholder, never its encoded payload)
 #[must_use]
 pub fn flatten_message_content(content: &Value) -> String {
     // Direct string content (simple user messages)
@@ -259,7 +261,8 @@ pub fn flatten_message_content(content: &Value) -> String {
                             Some(format!("[Tool: {name}] {args}"))
                         }
                     }
-                    _ => None, // Skip image and unknown content
+                    Some("image") => attachments::image(item).map(|image| image.label),
+                    _ => None, // Skip unsupported content blocks
                 }
             })
             .collect();
@@ -840,6 +843,7 @@ fn emit_entry(
                 }
                 provenance.insert("usage_only".into(), Value::Bool(true));
             }
+            attachments::annotate(msg.get("content"), &mut provenance);
             // Assistant attribution: the message's own model first, then the
             // selection inherited along this entry's own branch.
             let author = (role == "assistant").then(|| {
@@ -892,6 +896,7 @@ fn emit_entry(
             if content.trim().is_empty() {
                 return None;
             }
+            attachments::annotate(value.get("content"), &mut provenance);
             for (key, out) in [("customType", "custom_type"), ("display", "display")] {
                 if let Some(v) = value.get(key) {
                     provenance.insert(out.to_string(), v.clone());

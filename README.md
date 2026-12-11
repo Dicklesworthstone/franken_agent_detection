@@ -1355,6 +1355,13 @@ searchable), and each message records whether it is on the active branch and
 in the active model context, with summaries, injected context and shell runs
 labeled by kind.
 
+Pi, OMP and durable model messages retain native image-only prompts and tool
+results as bounded `[image: image/png]` placeholders. Mixed text and images keep
+their recorded order. `extra.cass.attachments` records each image's MIME type and
+content index; native SQLite references also retain their recorded digest and
+size without loading the image bytes. Searchable text and these descriptors
+contain no encoded image data. Existing raw `extra` message content is preserved.
+
 Pi and OMP preserve standalone operation usage, including cache warming, as
 empty-content system messages marked `extra.cass.usage_only`, with their category
 in `extra.cass.usage_kind`. Their own model, provider and counters remain in
