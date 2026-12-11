@@ -78,6 +78,12 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **Bonsai: retain image-only v4 history.** Preserve native image-only prompts
+  and tool results, including mixed text/image order and abandoned branches.
+  Emit bounded placeholders and attachment descriptors with original block
+  indices without copying encoded media or opaque signatures. Keep tool
+  identities, structured arguments and authoritative ledger accounting.
+
 - **Bonsai: reconstruct native v4 usage accounting.** Read committed ledger
   rows for linked model calls, standalone summary attempts, manual adjustments
   and legacy-import totals. Preserve zero and cache-only charges and signed

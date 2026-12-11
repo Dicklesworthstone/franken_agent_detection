@@ -5,6 +5,7 @@
 use super::*;
 use crate::connectors::{pi_wire, utils::read_capped_bytes};
 
+mod content;
 mod usage;
 
 fn safe_integer(value: &Value, minimum: u64) -> Option<u64> {
@@ -21,52 +22,11 @@ fn project(value: &Value, keys: &[&str]) -> Value {
     )
 }
 
-fn entry_record(write: &Value) -> Value {
+fn entry_record(write: &Value, id: &str, content: &mut content::Projection) -> Value {
     let mut entry = project(write, &["id", "parentId", "type", "timestamp", "seq"]);
     match write["type"].as_str() {
         Some("message") => {
-            let message = &write["message"];
-            let mut visible = project(
-                message,
-                &[
-                    "role",
-                    "model",
-                    "provider",
-                    "api",
-                    "timestamp",
-                    "usage",
-                    "stopReason",
-                    "toolName",
-                    "toolCallId",
-                    "isError",
-                    "command",
-                    "output",
-                    "exitCode",
-                    "excludeFromContext",
-                    "customType",
-                    "summary",
-                ],
-            );
-            if let Some(text) = message["content"].as_str() {
-                visible["content"] = text.into();
-            } else if let Some(blocks) = message["content"].as_array() {
-                // Retain searchable blocks and tool arguments; screenshots and
-                // signatures in the original model envelope can be very large.
-                visible["content"] = Value::Array(
-                    blocks
-                        .iter()
-                        .filter_map(|block| {
-                            Some(match block["type"].as_str()? {
-                                "text" => project(block, &["type", "text"]),
-                                "thinking" => project(block, &["type", "thinking"]),
-                                "toolCall" => project(block, &["type", "id", "name", "arguments"]),
-                                _ => return None,
-                            })
-                        })
-                        .collect(),
-                );
-            }
-            entry["message"] = visible;
+            entry["message"] = content.message(id, &write["message"]);
         }
         Some("compaction" | "branch_summary") => {
             for key in ["summary", "tokensBefore", "fromHook", "fromId", "usage"] {
@@ -89,6 +49,7 @@ struct Replay {
     main_tip: Option<String>,
     has_compaction: bool,
     usage: Vec<Value>,
+    content: content::Projection,
 }
 
 impl Replay {
@@ -126,7 +87,7 @@ impl Replay {
                 );
                 self.ids.insert(id.to_owned(), true);
                 self.has_compaction |= write["type"] == "compaction";
-                return Ok(Some(entry_record(write)));
+                return Ok(Some(entry_record(write, id, &mut self.content)));
             }
             self.ids.insert(id.to_owned(), false);
             // Only ledger writes charge this session. Entries retain display
@@ -316,6 +277,7 @@ pub(in crate::connectors::pi_durable) fn read_v4(
                 }
             }
         }
+        state.content.annotate(conversation);
         append_usage(conversation, state.usage);
         if !notes.is_empty() {
             conversation.metadata["store_notes"] = json!(notes);

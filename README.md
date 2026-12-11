@@ -1519,6 +1519,12 @@ unmigrated v4 JSONL files (storage version 1) are readable with `connectors`.
 The archive reader replays complete transactions. When a migrated SQLite twin
 exists it owns that session, including scans triggered by its old JSONL path.
 
+Historical v4 image-only prompts and tool results remain searchable as bounded
+`[image: image/png]` placeholders. Mixed content retains its recorded order,
+and `extra.cass.attachments` keeps each image's MIME type and original block
+index. Encoded images, opaque signatures and unrelated model-envelope fields
+are excluded from the normalized output; tool arguments and identities remain.
+
 Historical Bonsai v4 accounting follows the committed usage ledger. Linked
 calls, standalone summary attempts, manual adjustments and legacy-import totals
 each produce one empty-content system record marked `extra.cass.usage_only`.
