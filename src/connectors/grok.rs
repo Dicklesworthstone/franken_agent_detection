@@ -387,10 +387,21 @@ fn selected_sessions(ctx: &ScanContext) -> Result<Vec<SelectedSession>> {
         if path_is_excluded(&root.root.path, &excluded) {
             continue;
         }
+        #[cfg(feature = "grok-sqlite")]
+        if root.copy_boundary.is_none() && agent_host::is_native_selection(&root.root.path) {
+            // Native events and session directories belong only to the native
+            // reader. Qualified legacy mirrors use their original store names,
+            // so a transport directory's name must not change their format.
+            continue;
+        }
         let event = GrokConnector::file_event_scope(&root.root.path);
         let scope = event.map_or(root.root.path.as_path(), |(scope, _)| scope);
         let priority = (source_identity(scope).components().count(), event.is_some());
         for directory in root.session_dirs() {
+            #[cfg(feature = "grok-sqlite")]
+            if root.copy_boundary.is_none() && agent_host::is_native_selection(&directory) {
+                continue;
+            }
             let Some(files) = SessionFiles::select(&directory, &root, &excluded) else {
                 continue;
             };

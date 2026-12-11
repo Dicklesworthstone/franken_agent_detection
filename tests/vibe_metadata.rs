@@ -480,7 +480,10 @@ fn removed_metadata_events_take_precedence_over_overlapping_cached_roots() {
     for since in [None, Some(START)] {
         let ctx = ScanContext::with_roots(
             PathBuf::new(),
-            vec![ScanRoot::local(store.clone()), ScanRoot::local(sidecar.clone())],
+            vec![
+                ScanRoot::local(store.clone()),
+                ScanRoot::local(sidecar.clone()),
+            ],
             since,
         );
         let sources = connector.discover_source_files(&ctx).unwrap();

@@ -100,6 +100,30 @@ fn source_event(path: &Path) -> bool {
     )
 }
 
+fn native_store(path: &Path) -> bool {
+    path.ends_with("agent-host") || path.ends_with("agent-host/sessions")
+}
+
+/// A selected native directory may disappear, but a failed observation or a
+/// different filesystem type must not become a successful empty scan.
+fn directory_exists(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Grok source directory {} is not a directory",
+                path.display()
+            ),
+        )
+        .into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            Err(error).with_context(|| format!("inspect Grok source directory {}", path.display()))
+        }
+    }
+}
+
 fn parent_directory(path: &Path) -> Option<&Path> {
     path.parent().map(|parent| {
         if parent.as_os_str().is_empty() {
@@ -110,6 +134,16 @@ fn parent_directory(path: &Path) -> Option<&Path> {
     })
 }
 
+fn source_event_parent<'a>(path: &'a Path, resolved: &'a Path) -> Option<&'a Path> {
+    if source_event(resolved) {
+        parent_directory(resolved)
+    } else if source_event(path) {
+        parent_directory(path)
+    } else {
+        None
+    }
+}
+
 /// Resolve aliases even after an exact sidecar event has removed its leaf.
 fn identity(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| {
@@ -118,6 +152,18 @@ fn identity(path: &Path) -> PathBuf {
             .zip(path.file_name())
             .map_or_else(|| path.to_path_buf(), |(parent, name)| parent.join(name))
     })
+}
+
+/// Owned native sessions and events cannot also select legacy transcripts
+/// merely because a damaged source has become a directory containing logs.
+pub(super) fn is_native_selection(path: &Path) -> bool {
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    let resolved = identity(path);
+    source_event_parent(path, &resolved)
+        .is_some_and(|parent| owned_session_directory(&identity(parent)))
+        || resolved.ancestors().any(owned_session_directory)
 }
 
 /// Recognize native contexts before a legacy/default scan can broaden them.
@@ -164,19 +210,27 @@ fn directories(
     failures: &mut Vec<(PathBuf, anyhow::Error)>,
 ) -> Result<(Vec<PathBuf>, bool)> {
     let resolved = identity(target);
-    if !target.is_dir() {
-        if source_event(target) || source_event(&resolved) {
-            let parent = if source_event(&resolved) {
-                parent_directory(&resolved)
-            } else {
-                parent_directory(target)
-            };
-            return Ok((parent.map(Path::to_path_buf).into_iter().collect(), true));
-        }
-        return Ok((Vec::new(), false));
+    let event_parent = source_event_parent(target, &resolved);
+    // Watcher names remain terminal when a database or sidecar is replaced
+    // by a directory. Never interpret its children as another provider home.
+    if let Some(parent) = event_parent
+        && owned_session_directory(&identity(parent))
+    {
+        return Ok((vec![parent.to_path_buf()], true));
     }
     if uuid_directory(&resolved) {
         return Ok((vec![target.to_path_buf()], false));
+    }
+    let is_directory = if native_store(target) || native_store(&resolved) {
+        directory_exists(target)?
+    } else {
+        target.is_dir()
+    };
+    if !is_directory {
+        return Ok((
+            event_parent.map(Path::to_path_buf).into_iter().collect(),
+            event_parent.is_some(),
+        ));
     }
     let store =
         if target.ends_with("agent-host/sessions") || resolved.ends_with("agent-host/sessions") {
@@ -255,7 +309,10 @@ fn session_from_directory(
     let canonical = identity(directory);
     // session.sqlite is also used by other agents. Missing metadata is
     // retryable only in Grok's owned layout; standalone copies need a sidecar.
-    if !owned_session_directory(&canonical) {
+    if !owned_session_directory(&canonical) || excluded_bundle(&canonical, excluded) {
+        return Ok(None);
+    }
+    if !directory_exists(&canonical)? {
         return Ok(None);
     }
     let candidate = canonical.join(DATABASE);

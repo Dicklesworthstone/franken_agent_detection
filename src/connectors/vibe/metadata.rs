@@ -62,11 +62,8 @@ pub(super) fn files<'a>(
     excluded: &'a [PathBuf],
 ) -> impl Iterator<Item = SelectedFile> + 'a {
     let root = &selected.root;
-    let exact_sidecar = root
-        .path
-        .file_name()
-        .is_some_and(|name| name == FILE_NAME)
-        && !root.path.is_dir();
+    let exact_sidecar =
+        root.path.file_name().is_some_and(|name| name == FILE_NAME) && !root.path.is_dir();
     let paths = if exact_sidecar {
         // A selected local metadata event reconstructs only its own transcript.
         // A remotely copied single file cannot authorize a neighboring payload.
@@ -131,7 +128,10 @@ pub(super) struct Metadata {
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key)?.as_str().filter(|text| !text.trim().is_empty())
+    value
+        .get(key)?
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
 }
 
 fn belongs_to(session_id: &str, logical_id: Option<&str>) -> bool {

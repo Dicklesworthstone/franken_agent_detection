@@ -19,9 +19,7 @@ use walkdir::WalkDir;
 use std::collections::HashSet;
 
 use super::jsonl::{JsonlLines, is_jsonl_read_limit_error};
-use super::scan::{
-    DiscoveredSourceFile, ScanContext, ScanRoot, SourceCompletion, SourceScanHooks,
-};
+use super::scan::{DiscoveredSourceFile, ScanContext, ScanRoot, SourceCompletion, SourceScanHooks};
 use super::source_read::{SourceFailures, SourceSnapshot};
 use super::utils::{
     dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, unwrap_skill_invocations,
@@ -161,9 +159,19 @@ impl VibeConnector {
         // An explicit metadata event must win before a broad root can consume
         // its transcript's deduplication slot through an unchanged ledger entry.
         roots.sort_by(|a, b| {
-            let a_event = a.root.path.file_name().is_some_and(|name| name == metadata::FILE_NAME);
-            let b_event = b.root.path.file_name().is_some_and(|name| name == metadata::FILE_NAME);
-            b_event.cmp(&a_event).then_with(|| a.root.path.cmp(&b.root.path))
+            let a_event = a
+                .root
+                .path
+                .file_name()
+                .is_some_and(|name| name == metadata::FILE_NAME);
+            let b_event = b
+                .root
+                .path
+                .file_name()
+                .is_some_and(|name| name == metadata::FILE_NAME);
+            b_event
+                .cmp(&a_event)
+                .then_with(|| a.root.path.cmp(&b.root.path))
         });
         roots.dedup_by(|a, b| a.root.path == b.root.path);
         roots
@@ -534,8 +542,7 @@ impl Connector for VibeConnector {
                 ctx.tick();
                 let read = snapshot.and_then(|body| {
                     let sidecar = sidecar?;
-                    let conversation =
-                        Self::read_session(&source, &file, &body, sidecar.as_ref())?;
+                    let conversation = Self::read_session(&source, &file, &body, sidecar.as_ref())?;
                     Ok((conversation, body, sidecar))
                 });
                 let (conversation, body, sidecar) = match read {

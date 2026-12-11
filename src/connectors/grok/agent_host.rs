@@ -37,6 +37,10 @@ pub(super) fn is_scoped_path(path: &std::path::Path) -> bool {
     paths::is_scoped_path(path)
 }
 
+pub(super) fn is_native_selection(path: &std::path::Path) -> bool {
+    paths::is_native_selection(path)
+}
+
 pub(super) fn discover(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
     let selection = selected(ctx)?;
     let mut failures = SourceFailures::default();
