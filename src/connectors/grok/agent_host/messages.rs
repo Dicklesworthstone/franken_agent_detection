@@ -169,10 +169,18 @@ fn result_text(value: &Value) -> Result<String> {
 }
 
 fn text_part(value: &Value) -> bool {
+    let Some(part) = value.as_object() else {
+        return false;
+    };
+    // Ordinary result records can share these type names. Flatten only the
+    // native type/text shape so additional record fields remain searchable.
+    // Validate text in result_text: malformed native parts must still fail.
     matches!(
         value["type"].as_str(),
         Some("text" | "input_text" | "output_text")
-    )
+    ) && part
+        .keys()
+        .all(|key| matches!(key.as_str(), "type" | "text"))
 }
 
 fn media_part(value: &Value) -> bool {
