@@ -27,20 +27,20 @@
 //!   `provider` + `modelId`); either spelling updates the tracked model.
 
 pub(super) mod attachments;
+mod compact;
 pub(crate) mod mirror;
 mod session_state;
 
 use super::jsonl::{JsonlLines, parse_jsonl_line};
-use super::source_read::SourceSnapshot;
+use super::source_read::{BudgetReader, SourceSnapshot};
 use super::utils::{
-    MAX_SCAN_FILE_BYTES, dedupe_path_key, excluded_scan_paths_from_env, open_capped_reader,
-    path_is_excluded, unwrap_skill_invocations,
+    dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, unwrap_skill_invocations,
 };
 use crate::types::{NormalizedConversation, NormalizedMessage};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::io::BufRead;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -770,19 +770,15 @@ struct EmittedEntry {
     author: Option<String>,
     invocations: Vec<crate::types::NormalizedInvocation>,
     created_at: Option<i64>,
-    /// Raw entry to keep as `extra` (prompt/tool checkpoints stripped).
-    raw: Value,
     /// Kind-specific provenance merged into `extra.cass`.
     provenance: serde_json::Map<String, Value>,
 }
 
 /// Map one tree entry to its normalized message, preserving reported API usage
-/// even when the entry has no searchable text. `model_state` is the entry's branch-local `(provider, model)`.
+/// even when the entry has no searchable text. Branch-local model attribution
+/// is applied after reconstructing the tree, including forward parent links.
 #[allow(clippy::too_many_lines)]
-fn emit_entry(
-    entry: &WireEntry,
-    model_state: &(Option<String>, Option<String>),
-) -> Option<EmittedEntry> {
+fn emit_entry(entry: &WireEntry) -> Option<EmittedEntry> {
     let value = &entry.value;
     let entry_ts = value.get("timestamp").and_then(super::parse_timestamp);
     let mut provenance = serde_json::Map::new();
@@ -847,14 +843,10 @@ fn emit_entry(
                 provenance.insert("usage_only".into(), Value::Bool(true));
             }
             attachments::annotate(msg.get("content"), &mut provenance);
-            // Assistant attribution: the message's own model first, then the
-            // selection inherited along this entry's own branch.
-            let author = (role == "assistant").then(|| {
-                msg.get("model")
-                    .and_then(Value::as_str)
-                    .map(String::from)
-                    .or_else(|| model_state.1.clone())
-            });
+            // Record an explicit model now; resolve inherited selections only
+            // after the complete branch tree is available.
+            let author = (role == "assistant")
+                .then(|| msg.get("model").and_then(Value::as_str).map(String::from));
             let invocations = if role == "assistant" {
                 tool_invocations(msg.get("content"))
             } else {
@@ -867,7 +859,6 @@ fn emit_entry(
                 author: author.flatten(),
                 invocations,
                 created_at,
-                raw: value.clone(),
                 provenance,
             })
         }
@@ -887,7 +878,6 @@ fn emit_entry(
                 author: None,
                 invocations: Vec::new(),
                 created_at: entry_ts,
-                raw: value.clone(),
                 provenance,
             })
         }
@@ -912,7 +902,6 @@ fn emit_entry(
                 author: None,
                 invocations: Vec::new(),
                 created_at: entry_ts,
-                raw: value.clone(),
                 provenance,
             })
         }
@@ -934,11 +923,8 @@ fn emit_entry(
             // declarations at the compaction boundary: context-boundary
             // metadata, never conversation text. Keep only the fact that it
             // exists so the raw extra cannot smuggle it into an index.
-            let mut raw = value.clone();
-            if let Some(obj) = raw.as_object_mut() {
-                if obj.remove("systemMessage").is_some() {
-                    provenance.insert("system_checkpoint".to_string(), Value::Bool(true));
-                }
+            if value.get("systemMessage").is_some() {
+                provenance.insert("system_checkpoint".to_string(), Value::Bool(true));
             }
             Some(EmittedEntry {
                 role: "system".to_string(),
@@ -947,7 +933,6 @@ fn emit_entry(
                 author: None,
                 invocations: Vec::new(),
                 created_at: entry_ts,
-                raw,
                 provenance,
             })
         }
@@ -968,7 +953,6 @@ fn emit_entry(
                 author: None,
                 invocations: Vec::new(),
                 created_at: entry_ts,
-                raw: value.clone(),
                 provenance,
             })
         }
@@ -1032,6 +1016,15 @@ pub(crate) fn try_parse_session_file(
     sessions_dir: &Path,
     agent_slug: &str,
 ) -> Result<Option<NormalizedConversation>> {
+    parse_session_file_with_tick(path, sessions_dir, agent_slug, None)
+}
+
+fn parse_session_file_with_tick(
+    path: &Path,
+    sessions_dir: &Path,
+    agent_slug: &str,
+    progress_tick: Option<&super::scan::ScanProgressTick>,
+) -> Result<Option<NormalizedConversation>> {
     let source_path = path.to_path_buf();
 
     // Use the parent directory name + filename as external_id
@@ -1047,20 +1040,25 @@ pub(crate) fn try_parse_session_file(
                 .map(String::from)
         });
 
-    // Session transcripts are append-only logs that grow without bound;
-    // enforce the project's 100MB scan cap (chatgpt policy) instead of
-    // reading an arbitrarily large file into memory.
-    let Some(reader) = open_capped_reader(&source_path)
-        .with_context(|| format!("open {agent_slug} session {}", source_path.display()))?
-    else {
-        tracing::debug!(
-            path = %source_path.display(),
-            "{agent_slug}: skipping session over the scan size cap"
-        );
-        return Ok(None);
-    };
-
-    try_parse_session_file_reader(reader, source_path, external_id, agent_slug)
+    // Bound the read to this opened snapshot, not to the lifetime length of
+    // an append-only session. Individual records still have a hard limit.
+    // BudgetReader probes EOF so concurrent growth cannot produce a successful
+    // truncated conversation or an endless scan of a live producer.
+    let file = std::fs::File::open(&source_path)
+        .with_context(|| format!("open {agent_slug} session {}", source_path.display()))?;
+    let length = file
+        .metadata()
+        .with_context(|| format!("stat {agent_slug} session {}", source_path.display()))?
+        .len();
+    let reader = BufReader::new(BudgetReader::new(file, length));
+    parse_session_reader(
+        reader,
+        source_path,
+        external_id,
+        agent_slug,
+        length >= compact::THRESHOLD_BYTES,
+        progress_tick,
+    )
 }
 
 #[cfg(test)]
@@ -1075,24 +1073,45 @@ fn parse_session_file_reader(
         .flatten()
 }
 
+#[cfg(test)]
 fn try_parse_session_file_reader(
     reader: impl BufRead,
     source_path: PathBuf,
     external_id: Option<String>,
     agent_slug: &str,
 ) -> Result<Option<NormalizedConversation>> {
-    try_parse_session_records(
-        JsonlLines::with_byte_limit(reader, MAX_SCAN_FILE_BYTES),
-        source_path,
-        external_id,
-        agent_slug,
-    )
+    parse_session_reader(reader, source_path, external_id, agent_slug, false, None)
+}
+
+fn parse_session_reader(
+    reader: impl BufRead,
+    source_path: PathBuf,
+    external_id: Option<String>,
+    agent_slug: &str,
+    compact_extra: bool,
+    progress_tick: Option<&super::scan::ScanProgressTick>,
+) -> Result<Option<NormalizedConversation>> {
+    let mut bytes_since_tick = 0_usize;
+    let batches = JsonlLines::new(reader).map(|line| {
+        line.map(|line| {
+            bytes_since_tick = bytes_since_tick.saturating_add(line.len());
+            if bytes_since_tick >= 4 * 1024 * 1024 {
+                if let Some(tick) = progress_tick {
+                    tick();
+                }
+                bytes_since_tick = 0;
+            }
+            parse_jsonl_line(&line)
+        })
+    });
+    parse_session_batches_with_options(batches, source_path, external_id, agent_slug, compact_extra)
 }
 
 /// Parse pi-family session records — one JSON document per item, in storage
 /// order (a JSONL file's lines, or a SQLite session's header row followed by
 /// its entry rows by `seq`). `extra.cass.source_line` is the 1-based position
 /// of the record in that sequence.
+#[cfg(feature = "pi-sqlite")]
 pub(crate) fn try_parse_session_records<S: AsRef<str>>(
     records: impl IntoIterator<Item = std::io::Result<S>>,
     source_path: PathBuf,
@@ -1106,14 +1125,25 @@ pub(crate) fn try_parse_session_records<S: AsRef<str>>(
 }
 
 /// A transaction may contain several entries at the same physical source line.
-#[allow(clippy::too_many_lines)]
 pub(super) fn parse_session_batches<B: IntoIterator<Item = Value>>(
     batches: impl IntoIterator<Item = std::io::Result<B>>,
     source_path: PathBuf,
     external_id: Option<String>,
     agent_slug: &str,
 ) -> Result<Option<NormalizedConversation>> {
+    parse_session_batches_with_options(batches, source_path, external_id, agent_slug, false)
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_session_batches_with_options<B: IntoIterator<Item = Value>>(
+    batches: impl IntoIterator<Item = std::io::Result<B>>,
+    source_path: PathBuf,
+    external_id: Option<String>,
+    agent_slug: &str,
+    compact_extra: bool,
+) -> Result<Option<NormalizedConversation>> {
     let mut entries: Vec<WireEntry> = Vec::new();
+    let mut projections: Vec<Option<EmittedEntry>> = Vec::new();
     let mut file_index = 0_usize;
     let mut session_id: Option<String> = None;
     let mut session_cwd: Option<PathBuf> = None;
@@ -1225,13 +1255,23 @@ pub(super) fn parse_session_batches<B: IntoIterator<Item = Value>>(
                 _ => {}
             }
 
-            entries.push(WireEntry {
+            let mut entry = WireEntry {
                 id: val.get("id").and_then(Value::as_str).map(String::from),
                 value: val,
                 line: line_idx + 1,
                 file_index: this_index,
                 parent: None,
-            });
+            };
+            // Project one raw record at a time, before retaining the tree.
+            // Large stores keep content and tool arguments exactly once;
+            // media bytes and non-conversation checkpoints can be released
+            // immediately. Parent/model resolution still uses the complete
+            // tree, including forward references and abandoned branches.
+            projections.push(emit_entry(&entry));
+            if compact_extra {
+                compact::entry(&mut entry.value);
+            }
+            entries.push(entry);
         }
     }
 
@@ -1243,6 +1283,11 @@ pub(super) fn parse_session_batches<B: IntoIterator<Item = Value>>(
         agent_slug == "omp",
     );
 
+    let (session_cwd, workspace_binding) =
+        session_state::workspace(session_cwd, &entries, agent_slug);
+    let total_entry_count = entries.len();
+    let active_leaf_id = tree.active_leaf.and_then(|leaf| entries[leaf].id.clone());
+
     let mut messages = Vec::new();
     let mut started_at = header_ts;
     let mut ended_at: Option<i64> = None;
@@ -1250,15 +1295,18 @@ pub(super) fn parse_session_batches<B: IntoIterator<Item = Value>>(
     let mut compaction_count = 0_usize;
     let mut off_branch_message_count = 0_usize;
 
-    for (idx, entry) in entries.iter().enumerate() {
+    for (idx, (entry, projected)) in entries.into_iter().zip(projections).enumerate() {
         match entry.entry_type() {
             "compaction" => compaction_count += 1,
             "message" if entry.is_system_message() => system_message_count += 1,
             _ => {}
         }
-        let Some(emitted) = emit_entry(entry, &tree.model_state[idx]) else {
+        let Some(mut emitted) = projected else {
             continue;
         };
+        if emitted.role == "assistant" && emitted.author.is_none() {
+            emitted.author.clone_from(&tree.model_state[idx].1);
+        }
 
         if let Some(ts) = emitted.created_at {
             started_at = Some(started_at.map_or(ts, |curr| curr.min(ts)));
@@ -1323,9 +1371,22 @@ pub(super) fn parse_session_batches<B: IntoIterator<Item = Value>>(
             }
         }
         cass.extend(emitted.provenance);
+        if compact_extra {
+            cass.insert("compact_extra".into(), Value::Bool(true));
+            cass.insert(
+                "tool_call_count".into(),
+                Value::from(emitted.invocations.len()),
+            );
+        }
 
-        let mut extra = emitted.raw;
+        // Move each remaining record into the result instead of cloning the
+        // whole raw tree into a second payload-sized allocation.
+        let is_compaction = entry.entry_type() == "compaction";
+        let mut extra = entry.value;
         if let Some(obj) = extra.as_object_mut() {
+            if is_compaction {
+                obj.remove("systemMessage");
+            }
             obj.insert("cass".to_string(), Value::Object(cass));
         }
 
@@ -1377,8 +1438,6 @@ pub(super) fn parse_session_batches<B: IntoIterator<Item = Value>>(
         .and_then(|leaf| tree.model_state.get(leaf).cloned())
         .unwrap_or((provider, model_id));
 
-    let (session_cwd, workspace_binding) =
-        session_state::workspace(session_cwd, &entries, agent_slug);
     let mut metadata = serde_json::json!({
         "source": agent_slug,
         "session_id": session_id,
@@ -1386,11 +1445,11 @@ pub(super) fn parse_session_batches<B: IntoIterator<Item = Value>>(
         "model_id": active_model,
         "tree": {
             "integrity": tree.integrity.as_str(),
-            "total_entry_count": entries.len(),
+            "total_entry_count": total_entry_count,
             "active_branch_entry_count": tree.active_branch_len,
             "branch_leaf_count": tree.branch_leaf_count,
             "off_branch_message_count": off_branch_message_count,
-            "active_leaf_id": tree.active_leaf.and_then(|leaf| entries[leaf].id.clone()),
+            "active_leaf_id": active_leaf_id,
             "active_leaf_source": tree.active_leaf_source,
             "active_context": "compaction_and_context_edit_aware",
         },
@@ -1939,7 +1998,12 @@ pub fn scan_roots_with_boundaries(
             let parsed = if found.sqlite {
                 parse_sqlite_source(path, &sessions, agent_slug)
             } else {
-                try_parse_session_file(path, &sessions, agent_slug)
+                parse_session_file_with_tick(
+                    path,
+                    &sessions,
+                    agent_slug,
+                    ctx.progress_tick.as_ref(),
+                )
             };
             let conversation = match parsed {
                 Ok(conversation) => conversation,

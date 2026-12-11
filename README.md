@@ -1432,12 +1432,25 @@ searchable), and each message records whether it is on the active branch and
 in the active model context, with summaries, injected context and shell runs
 labeled by kind.
 
+Pi and OMP read complete JSONL sessions larger than 100 MiB. Each physical
+record remains capped at 100 MiB, and reads stop at the opened source's byte
+length, with concurrent changes reported for retry. Files of at least 32 MiB
+use compact `extra` metadata: full searchable text and structured tool arguments
+remain in their normalized fields, while repeated text, encoded media, prompt
+checkpoints and opaque extension payloads are released during parsing. Branches,
+active context, titles, workspace bindings, usage counters, attachment descriptors
+and tool-result identities are preserved. `extra.cass.compact_extra` identifies
+these messages. Smaller JSONL files retain the existing raw-extra contract.
+Long reads invoke the configured progress tick, and changed or oversized-record
+sources cannot receive successful completion receipts.
+
 Pi, OMP and durable model messages retain native image-only prompts and tool
 results as bounded `[image: image/png]` placeholders. Mixed text and images keep
 their recorded order. `extra.cass.attachments` records each image's MIME type and
 content index; native SQLite references also retain their recorded digest and
 size without loading the image bytes. Searchable text and these descriptors
-contain no encoded image data. Existing raw `extra` message content is preserved.
+contain no encoded image data. Raw `extra` message content is preserved outside
+the large-JSONL compact mode described above.
 
 Native Pi audio and video blocks also retain media-only prompts, assistant
 replies and tool results, including durable model messages. Searchable
@@ -1456,7 +1469,8 @@ including cache-only consumption and reported zero counters.
 
 OMP's native `model_usage` records retain charges for discarded assistant turns
 and separately billed calls, with `purpose` as the usage category. Completion,
-judgment, cache-refresh and timing details remain in the raw `extra` metadata.
+judgment, cache-refresh and timing details remain in raw `extra` metadata outside
+large-JSONL compact mode; reported billing counters remain available in both modes.
 Late records honor the producer's `activeLeafId` selection instead of moving the
 active conversation to the billing record's branch; an explicit null selection
 keeps the archive while selecting an empty context.
