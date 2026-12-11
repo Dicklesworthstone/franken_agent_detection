@@ -903,6 +903,19 @@ when available, and preserves user prompts, agent answers and tool results.
 Numeric causes link results to their originating actions, including sessions
 that predate model-issued tool call identifiers.
 
+V0 tool-call responses preserve their recorded model and API prompt/completion
+counters. Multiple actions can carry copies of the same model response; its
+nonblank response ID authorizes one charge, while sibling actions retain their
+content and invocations with `TokenDataSource::Suppressed`. Explicit prompt-cache
+details are split out of the inclusive prompt count, preserving reported totals.
+An unusable cache breakdown preserves the inclusive counters and records its
+status. Native finish, thinking and condensation-request actions with no visible
+text can retain a valid charge as an empty record marked `extra.cass.usage_only`.
+Missing IDs, malformed primary counters and conflicting copies retain explicit
+usage status instead of asserting an API total. Session-wide `llm_metrics` are
+cumulative across agent and condenser calls and are not charged per action;
+ordinary answers without a persisted response envelope retain estimation.
+
 The V0 CLI can also write the full trajectory to a JSON file using
 `save_trajectory_path`. Select that file directly to import it. The reader
 validates the entire event array and identifies OpenHands from its versioned

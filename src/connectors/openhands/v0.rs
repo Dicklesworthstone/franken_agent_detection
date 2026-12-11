@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde_json::{Map, Value, json};
 
+mod usage;
+
 use super::{
     ConversationSelection, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
     OpenHandsConnector, ScanRoot, attach_observation_to_action, env_path_nonempty,
@@ -101,11 +103,36 @@ fn tool_arguments(kind: &str, args: &Value) -> Option<Value> {
     Some(Value::Object(arguments))
 }
 
+/// These native control actions can finish an API call without authored text.
+/// Keep only proven billing evidence, never the runtime's generated message.
+fn usage_only_action(event: &Value, id: u64) -> Option<NormalizedMessage> {
+    let kind = event["action"].as_str()?;
+    if event["source"] != "agent"
+        || event.get("observation").is_some()
+        || !event["args"].is_object()
+        || !matches!(kind, "finish" | "think" | "condensation_request")
+        || !usage::has_billable_response(event)
+    {
+        return None;
+    }
+    Some(NormalizedMessage {
+        idx: 0,
+        role: "system".to_owned(),
+        author: None,
+        created_at: event.get("timestamp").and_then(parse_event_timestamp),
+        content: String::new(),
+        extra: json!({"event_id":id,"action":kind,"cass":{"usage_only":true,"tool_call_count":0}}),
+        invocations: Vec::new(),
+        snippets: Vec::new(),
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Timeline {
     messages: Vec<NormalizedMessage>,
     action_index: HashMap<String, usize>,
     action_calls: HashMap<u64, String>,
+    usage: usage::Projection,
     workspace: Option<PathBuf>,
     started_at: Option<i64>,
     ended_at: Option<i64>,
@@ -264,7 +291,18 @@ impl Timeline {
             }
             _ => None,
         };
-        if let Some(message) = message {
+        if let Some(mut message) = message.or_else(|| usage_only_action(event, id)) {
+            if source == Some("agent") && event["action"].is_string() {
+                for index in self
+                    .usage
+                    .annotate(event, self.messages.len(), &mut message.extra)
+                {
+                    usage::invalidate(&mut self.messages[index].extra);
+                }
+                if let Some(model) = message.extra["model"].as_str() {
+                    message.author = Some(model.to_owned());
+                }
+            }
             update_time_bounds(&mut self.started_at, &mut self.ended_at, message.created_at);
             self.messages.push(message);
         }
@@ -315,7 +353,11 @@ impl Timeline {
             self.messages
                 .iter()
                 .find(|message| message.role == "user")
-                .or_else(|| self.messages.first())?
+                .or_else(|| {
+                    self.messages
+                        .iter()
+                        .find(|message| !message.content.trim().is_empty())
+                })?
                 .content
                 .lines()
                 .next()

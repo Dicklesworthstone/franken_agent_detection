@@ -981,6 +981,40 @@ fn qwen_tool_call_count(extra: &Value) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
+/// V0's transcript reader assigns a native response to exactly one action.
+/// The stored buckets are already disjoint; display siblings keep their model
+/// and invocations while contributing neither API tokens nor an estimate.
+fn apply_openhands_usage(extracted: &mut ExtractedTokenUsage, extra: &Value) {
+    let Some(usage) = extra
+        .pointer("/cass/openhands_usage")
+        .filter(|usage| usage["source"] == "openhands_v0_model_response")
+    else {
+        return;
+    };
+    if usage["data_source"] == "suppressed" {
+        extracted.data_source = TokenDataSource::Suppressed;
+        return;
+    }
+    if usage["data_source"] != "api" {
+        return;
+    }
+    let read = |key: &str| {
+        usage
+            .get(key)
+            .and_then(Value::as_i64)
+            .filter(|count| *count >= 0)
+    };
+    let (Some(input), Some(output)) = (read("input_tokens"), read("output_tokens")) else {
+        return;
+    };
+    extracted.input_tokens = Some(input);
+    extracted.output_tokens = Some(output);
+    extracted.cache_read_tokens = read("cache_read_tokens");
+    extracted.cache_creation_tokens = read("cache_creation_tokens");
+    extracted.thinking_tokens = read("thinking_tokens");
+    extracted.data_source = TokenDataSource::Api;
+}
+
 /// Qwen uses Google's usage shape for several providers, including `OpenAI`.
 /// Those conversions preserve reasoning inside candidates and can estimate
 /// `thoughtsTokenCount`, so thoughts cannot be added unconditionally.
@@ -1929,13 +1963,17 @@ pub fn extract_tokens_for_agent(
                         0
                     }
                 });
-            ExtractedTokenUsage {
+            let mut extracted = ExtractedTokenUsage {
                 model_name,
                 provider,
                 has_tool_calls: tool_call_count > 0,
                 tool_call_count,
                 ..Default::default()
+            };
+            if resolved_slug == "openhands" {
+                apply_openhands_usage(&mut extracted, extra);
             }
+            extracted
         }
         // Crush and Muse record API token counters only at the session level
         // (`conversation.metadata.prompt_tokens`/`completion_tokens` for Crush;

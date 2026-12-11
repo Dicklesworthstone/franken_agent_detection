@@ -78,6 +78,14 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **OpenHands V0: recover native model-response accounting.** Preserve model
+  attribution and reported prompt/completion usage from persisted tool-call
+  responses, counting repeated copies once per response ID. Retain valid
+  charges for empty finish/thinking and condensation-request actions. Keep
+  cache subsets within the reported prompt total, preserve tool invocations
+  on suppressed siblings, and mark malformed or conflicting accounting
+  without treating cumulative session metrics as per-call usage.
+
 - **Bonsai: retain image-only v4 history.** Preserve native image-only prompts
   and tool results, including mixed text/image order and abandoned branches.
   Emit bounded placeholders and attachment descriptors with original block
