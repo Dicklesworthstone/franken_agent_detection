@@ -244,7 +244,7 @@ fn diagnostics(candidates: Result<Vec<StoreCandidate>>) -> Vec<DurableStoreDiagn
     };
     for candidate in candidates {
         let notes = if candidate.slug == "bonsai" && candidate.backend == DurableBackend::Jsonl {
-            bonsai::read_v4(&candidate).map(|result| result.notes)
+            bonsai::read_v4(&candidate, None).map(|result| result.notes)
         } else {
             read_store(&candidate, &excluded).map(|store| store.notes)
         };
@@ -1711,9 +1711,13 @@ fn check_jsonl_snapshots(
     Ok(())
 }
 
-fn scan_candidate(candidate: &StoreCandidate, excluded: &[PathBuf]) -> Result<ScannedStore> {
+fn scan_candidate(
+    candidate: &StoreCandidate,
+    excluded: &[PathBuf],
+    progress_tick: Option<&super::scan::ScanProgressTick>,
+) -> Result<ScannedStore> {
     if candidate.slug == "bonsai" && candidate.backend == DurableBackend::Jsonl {
-        return bonsai::read_v4(candidate);
+        return bonsai::read_v4(candidate, progress_tick);
     }
     let store = read_store(candidate, excluded)?;
     Ok(ScannedStore {
@@ -1813,7 +1817,8 @@ impl<H: DurableHost> Connector for H {
                     ))
                 })
                 .and_then(|snapshot| {
-                    scan_candidate(&candidate, &excluded).map(|scanned| (scanned, snapshot))
+                    scan_candidate(&candidate, &excluded, ctx.progress_tick.as_ref())
+                        .map(|scanned| (scanned, snapshot))
                 });
             match scanned {
                 Ok((scanned, primary_snapshot)) => {

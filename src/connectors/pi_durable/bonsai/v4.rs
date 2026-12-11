@@ -3,7 +3,9 @@
 //! packages/agent/src/harness/session/jsonl/{types,io,storage}.ts.
 
 use super::*;
-use crate::connectors::{pi_wire, source_read::BudgetReader};
+use std::io::{self, BufReader};
+
+use crate::connectors::{pi_wire, scan::ScanProgressTick, source_read::BudgetReader};
 
 mod content;
 mod lines;
@@ -54,6 +56,24 @@ struct Replay {
 }
 
 impl Replay {
+    fn transaction(&mut self, line: &[u8], source_line: usize) -> Result<Vec<Value>> {
+        let value: Value = serde_json::from_slice(line)
+            .map_err(|error| anyhow!("invalid transaction JSON on line {source_line}: {error}"))?;
+        let writes = value
+            .as_array()
+            .map_or_else(|| std::slice::from_ref(&value), Vec::as_slice);
+        let mut batch = Vec::new();
+        for write in writes {
+            if let Some(entry) = self
+                .apply(write, source_line)
+                .map_err(|error| anyhow!("invalid transaction on line {source_line}: {error}"))?
+            {
+                batch.push(entry);
+            }
+        }
+        Ok(batch)
+    }
+
     /// A transaction is written as either one object or an array on one line.
     /// The caller discards the entire session if any complete write is invalid.
     fn apply(&mut self, write: &Value, source_line: usize) -> Result<Option<Value>> {
@@ -202,67 +222,81 @@ fn session_header(line: Option<&[u8]>) -> Result<Value> {
     Ok(header)
 }
 
-pub(in crate::connectors::pi_durable) fn read_v4(
-    candidate: &StoreCandidate,
-) -> Result<ScannedStore> {
-    // A long archive can contain many bounded screenshot transactions.
-    // Retain only one raw physical line while projecting its useful fields.
-    // The opened-source budget still detects concurrent growth at EOF.
-    let file = std::fs::File::open(&candidate.path)?;
-    let length = file.metadata()?.len();
-    let reader = std::io::BufReader::new(BudgetReader::new(file, length));
-    let mut lines = lines::TransactionLines::new(
-        reader,
-        usize::try_from(MAX_SCAN_FILE_BYTES).expect("record limit fits usize"),
-    );
-    let header_line = lines.next().transpose()?;
-    let header = session_header(header_line.as_deref())?;
-
-    let mut state = Replay::default();
-    let mut notes = Vec::new();
-    // One batch per physical source line retains line numbers for entries
-    // committed in the same transaction.
-    let mut batches = vec![Vec::new()];
-    for (index, line) in lines.enumerate() {
-        let line = line?;
-        let Some(line) = line.strip_suffix(b"\n") else {
-            notes.push(note(
-                "torn_final_marker",
-                "Unterminated final transaction was ignored",
-            ));
-            break;
-        };
-        let value: Value = serde_json::from_slice(line)
-            .map_err(|error| anyhow!("invalid transaction JSON on line {}: {error}", index + 2))?;
-        let writes = value
-            .as_array()
-            .map_or_else(|| std::slice::from_ref(&value), Vec::as_slice);
-        let mut batch = Vec::new();
-        for write in writes {
-            if let Some(entry) = state
-                .apply(write, index + 2)
-                .map_err(|error| anyhow!("invalid transaction on line {}: {error}", index + 2))?
-            {
-                batch.push(entry);
-            }
-        }
-        batches.push(batch);
-    }
-    let mut projected_header = json!({"type":"session", "id":header["id"], "cwd":header["cwd"],
+fn projected_header(header: &Value, state: &Replay) -> Value {
+    let mut projected = json!({"type":"session", "id":header["id"], "cwd":header["cwd"],
         "version":4, "timestamp":header["createdAt"], "title":state.title, "leafId":state.main_tip});
     if let Some(parent) = header
         .get("parentSessionId")
         .or_else(|| header.get("legacyParentSessionPath"))
     {
-        projected_header["parentSession"] = parent.clone();
+        projected["parentSession"] = parent.clone();
     }
-    batches[0].push(projected_header);
+    projected
+}
+
+#[allow(clippy::too_many_lines)]
+pub(in crate::connectors::pi_durable) fn read_v4(
+    candidate: &StoreCandidate,
+    progress_tick: Option<&ScanProgressTick>,
+) -> Result<ScannedStore> {
+    // Read only the opened snapshot. BudgetReader probes EOF rather than
+    // certifying a truncated prefix if the live producer keeps appending.
+    let file = std::fs::File::open(&candidate.path)?;
+    let length = file.metadata()?.len();
+    let reader = BufReader::new(BudgetReader::new(file, length).with_progress_tick(progress_tick));
+    let mut lines = lines::TransactionLines::new(
+        reader,
+        usize::try_from(MAX_SCAN_FILE_BYTES).expect("record limit fits usize"),
+    );
+    let header = session_header(lines.next().transpose()?.as_deref())?;
+
+    let mut state = Replay::default();
+    let mut notes = Vec::new();
+    let mut source_line = 1_usize;
+    let mut finished = false;
+    // Normalize each replayed transaction immediately rather than accumulating
+    // a second copy of all searchable text and tool arguments in batches. The
+    // empty first batch accounts for the real header line. Final session
+    // metadata arrives in a synthetic header only after replay, before Pi
+    // resolves the tree. Entries and ledger rows keep physical source lines.
+    let transactions = std::iter::from_fn(|| {
+        if finished {
+            return None;
+        }
+        match lines.next().transpose() {
+            Err(error) => {
+                finished = true;
+                Some(Err(error))
+            }
+            Ok(line) => {
+                let Some(committed) = line.as_deref().and_then(|line| line.strip_suffix(b"\n"))
+                else {
+                    finished = true;
+                    if line.is_some() {
+                        notes.push(note(
+                            "torn_final_marker",
+                            "Unterminated final transaction was ignored",
+                        ));
+                    }
+                    return Some(Ok(vec![projected_header(&header, &state)]));
+                };
+                source_line += 1;
+                let result = state.transaction(committed, source_line);
+                if result.is_err() {
+                    finished = true;
+                }
+                Some(result.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)))
+            }
+        }
+    });
+    let batches = std::iter::once(Ok(Vec::new())).chain(transactions);
     let identity = store_identity(candidate);
-    let mut conversation = pi_wire::parse_session_batches(
-        batches.into_iter().map(Ok),
+    let mut conversation = pi_wire::parse_session_batches_with_options(
+        batches,
         candidate.path.clone(),
         Some(external_id(&identity, 1)),
         candidate.slug,
+        pi_wire::compact_session_extras(length),
     )?;
     if conversation.is_none() && !state.usage.is_empty() {
         conversation = Some(usage_only_conversation(

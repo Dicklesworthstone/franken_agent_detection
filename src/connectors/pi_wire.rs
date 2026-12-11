@@ -31,6 +31,10 @@ mod compact;
 pub(crate) mod mirror;
 mod session_state;
 
+pub(super) const fn compact_session_extras(source_bytes: u64) -> bool {
+    source_bytes >= compact::THRESHOLD_BYTES
+}
+
 use super::jsonl::{JsonlLines, parse_jsonl_line};
 use super::source_read::{BudgetReader, SourceSnapshot};
 use super::utils::{
@@ -1056,7 +1060,7 @@ fn parse_session_file_with_tick(
         source_path,
         external_id,
         agent_slug,
-        length >= compact::THRESHOLD_BYTES,
+        compact_session_extras(length),
         progress_tick,
     )
 }
@@ -1125,6 +1129,7 @@ pub(crate) fn try_parse_session_records<S: AsRef<str>>(
 }
 
 /// A transaction may contain several entries at the same physical source line.
+#[cfg(feature = "pi-sqlite")]
 pub(super) fn parse_session_batches<B: IntoIterator<Item = Value>>(
     batches: impl IntoIterator<Item = std::io::Result<B>>,
     source_path: PathBuf,
@@ -1135,7 +1140,7 @@ pub(super) fn parse_session_batches<B: IntoIterator<Item = Value>>(
 }
 
 #[allow(clippy::too_many_lines)]
-fn parse_session_batches_with_options<B: IntoIterator<Item = Value>>(
+pub(super) fn parse_session_batches_with_options<B: IntoIterator<Item = Value>>(
     batches: impl IntoIterator<Item = std::io::Result<B>>,
     source_path: PathBuf,
     external_id: Option<String>,

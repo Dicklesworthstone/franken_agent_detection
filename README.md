@@ -1555,6 +1555,12 @@ require a retry if that source changes. An unterminated final transaction
 remains uncommitted, while malformed committed transactions and read failures
 discard the whole source's reconstruction.
 
+Archives of at least 32 MiB use compact extras and normalize each transaction
+immediately, avoiding a second retained copy of the full history. Searchable
+text, tool arguments, image descriptors, branch identity and authoritative
+ledger rows remain available. Final session names and branch tips are applied
+after replay, and long reads report progress throughout ingestion.
+
 Historical v4 image-only prompts and tool results remain searchable as bounded
 `[image: image/png]` placeholders. Mixed content retains its recorded order,
 and `extra.cass.attachments` keeps each image's MIME type and original block

@@ -28,6 +28,7 @@ pub(super) fn entry(value: &mut Value) {
                 | "id"
                 | "parentId"
                 | "timestamp"
+                | "seq"
                 | "activeLeafId"
                 | "message"
                 | "provider"
