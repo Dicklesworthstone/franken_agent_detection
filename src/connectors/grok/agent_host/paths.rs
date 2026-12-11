@@ -75,7 +75,7 @@ fn uuid(value: &str) -> bool {
 
 fn uuid_directory(path: &Path) -> bool {
     path.file_name()
-        .and_then(|name| name.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .is_some_and(uuid)
 }
 
@@ -89,7 +89,7 @@ fn owned_session_directory(path: &Path) -> bool {
 
 fn source_event(path: &Path) -> bool {
     matches!(
-        path.file_name().and_then(|name| name.to_str()),
+        path.file_name().and_then(std::ffi::OsStr::to_str),
         Some(
             DATABASE
                 | METADATA

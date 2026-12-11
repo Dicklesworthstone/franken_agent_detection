@@ -1121,7 +1121,7 @@ fn overlapping_scopes_choose_the_specific_owner_before_freshness_filtering() {
     let event = ScanRoot::local(selected.metadata()).with_rewrite("/work", "/exact");
     for roots in [
         vec![broad.clone(), event.clone()],
-        vec![event.clone(), broad.clone()],
+        vec![event.clone(), broad],
     ] {
         let ctx = ScanContext::with_roots(PathBuf::new(), roots, Some(i64::MAX));
         let sources = GrokConnector::new().discover_source_files(&ctx).unwrap();

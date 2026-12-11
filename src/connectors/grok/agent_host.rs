@@ -191,7 +191,7 @@ fn read_metadata(session: &Session) -> Result<Value> {
         .as_str()
         .context("missing Grok session ID")?;
     ensure!(
-        identity.file_name().and_then(|name| name.to_str()) == Some(id),
+        identity.file_name().and_then(std::ffi::OsStr::to_str) == Some(id),
         "Grok session ID does not match its directory"
     );
     Ok(meta)

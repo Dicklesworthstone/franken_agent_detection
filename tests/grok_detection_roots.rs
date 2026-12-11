@@ -1,5 +1,5 @@
 //! Native Grok histories remain visible to detection-only consumers.
-//! Child processes isolate HOME and GROK_HOME from parallel connector tests.
+//! Child processes isolate `HOME` and `GROK_HOME` from parallel connector tests.
 #![cfg(unix)]
 
 use std::fs;
