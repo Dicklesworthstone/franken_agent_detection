@@ -111,6 +111,14 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Usage: retain resolved model and provider attribution.** Validate each
+  metadata alias before choosing it, so null, structured or blank placeholders
+  cannot hide Pi-family branch metadata, Kimi usage attribution or other
+  connectors' resolved identities. Preserve valid-value precedence and custom
+  providers. OpenCode also recovers nested model identities in both export
+  generations and uses its existing `usage` alias when `tokens` is not an
+  object; an existing token object remains authoritative.
+
 - **Grok: retry incomplete or changing native source bundles.** Observe the
   database, metadata, WAL and rollback journal from selection through delivery,
   including previously absent sidecars, so replacement or a concurrent commit

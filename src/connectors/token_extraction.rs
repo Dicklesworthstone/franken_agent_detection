@@ -2,6 +2,15 @@
 
 use serde_json::Value;
 
+/// Resolve metadata aliases only after validating each candidate. A null,
+/// structured value, or blank string must not hide a usable later alias.
+pub(super) fn first_nonblank_string<'a>(value: &'a Value, paths: &[&str]) -> Option<&'a str> {
+    paths
+        .iter()
+        .filter_map(|path| value.pointer(path).and_then(Value::as_str))
+        .find(|value| !value.trim().is_empty())
+}
+
 /// Quality indicator for extracted token data.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum TokenDataSource {
@@ -1226,31 +1235,35 @@ pub fn estimate_tokens_from_content(content: &str, role: &str) -> ExtractedToken
 }
 
 fn extract_opencode_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
-    let model_name = extra
-        .get("modelID")
-        .or_else(|| extra.get("model"))
-        .or_else(|| extra.pointer("/model/id"))
-        .or_else(|| extra.pointer("/model/modelID"))
-        .or_else(|| extra.pointer("/cass/model"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let provider = extra
-        .get("providerID")
-        .or_else(|| extra.get("provider"))
-        .or_else(|| extra.pointer("/model/providerID"))
-        .or_else(|| extra.pointer("/model/provider"))
-        .or_else(|| extra.pointer("/cass/provider"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| {
-            model_name
-                .as_deref()
-                .map(|name| normalize_model(name).provider)
-        });
+    let model_name = first_nonblank_string(
+        extra,
+        &[
+            "/modelID",
+            "/model",
+            "/model/id",
+            "/model/modelID",
+            "/cass/model",
+        ],
+    )
+    .map(str::trim)
+    .map(String::from);
+    let provider = first_nonblank_string(
+        extra,
+        &[
+            "/providerID",
+            "/provider",
+            "/model/providerID",
+            "/model/provider",
+            "/cass/provider",
+        ],
+    )
+    .map(str::trim)
+    .map(String::from)
+    .or_else(|| {
+        model_name
+            .as_deref()
+            .map(|name| normalize_model(name).provider)
+    });
     let tool_call_count = u32::try_from(
         extra
             .pointer("/cass/tool_call_count")
@@ -1271,8 +1284,8 @@ fn extract_opencode_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
 
     if let Some(tokens) = extra
         .get("tokens")
-        .or_else(|| extra.get("usage"))
         .filter(|v| v.is_object())
+        .or_else(|| extra.get("usage").filter(|v| v.is_object()))
     {
         let read_nonneg = |ptr: &str| {
             tokens
@@ -1540,29 +1553,33 @@ pub fn extract_tokens_for_agent(
         // Older records expose ambiguous cache fields using different names.
         "kimi" => {
             let usage = extra.pointer("/cass/token_usage");
-            let model_name = extra
-                .get("model")
-                .or_else(|| extra.pointer("/cass/model"))
-                .or_else(|| usage.and_then(|u| u.get("model")))
-                .or_else(|| extra.pointer("/message/model"))
-                .or_else(|| extra.pointer("/message/payload/model"))
-                .or_else(|| extra.pointer("/event/model"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(String::from);
-            let provider = extra
-                .get("provider")
-                .or_else(|| extra.pointer("/cass/provider"))
-                .or_else(|| usage.and_then(|u| u.get("provider")))
-                .or_else(|| extra.pointer("/message/provider"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(String::from)
-                .or_else(|| {
-                    model_name
-                        .as_deref()
-                        .map(|name| normalize_model(name).provider)
-                });
+            let model_name = first_nonblank_string(
+                extra,
+                &[
+                    "/model",
+                    "/cass/model",
+                    "/cass/token_usage/model",
+                    "/message/model",
+                    "/message/payload/model",
+                    "/event/model",
+                ],
+            )
+            .map(String::from);
+            let provider = first_nonblank_string(
+                extra,
+                &[
+                    "/provider",
+                    "/cass/provider",
+                    "/cass/token_usage/provider",
+                    "/message/provider",
+                ],
+            )
+            .map(String::from)
+            .or_else(|| {
+                model_name
+                    .as_deref()
+                    .map(|name| normalize_model(name).provider)
+            });
             let read = |key: &str| usage.and_then(|u| u.get(key)).and_then(Value::as_i64);
             let input_tokens = read("input_other").or_else(|| read("input_tokens"));
             let output_tokens = read("output_tokens");
@@ -1705,25 +1722,17 @@ pub fn extract_tokens_for_agent(
                 _ if is_assistant => extra.pointer("/message/usage"),
                 _ => None,
             };
-            let model_name = extra
-                .pointer("/message/model")
-                .or_else(|| extra.pointer("/cass/model"))
-                .or_else(|| extra.get("model"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(String::from);
-            let provider = extra
-                .pointer("/message/provider")
-                .or_else(|| extra.pointer("/cass/provider"))
-                .or_else(|| extra.get("provider"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(String::from)
-                .or_else(|| {
-                    model_name
-                        .as_deref()
-                        .map(|name| normalize_model(name).provider)
-                });
+            let model_name =
+                first_nonblank_string(extra, &["/message/model", "/cass/model", "/model"])
+                    .map(String::from);
+            let provider =
+                first_nonblank_string(extra, &["/message/provider", "/cass/provider", "/provider"])
+                    .map(String::from)
+                    .or_else(|| {
+                        model_name
+                            .as_deref()
+                            .map(|name| normalize_model(name).provider)
+                    });
             let read = |key: &str| {
                 usage
                     .and_then(|u| u.get(key))
@@ -1840,37 +1849,41 @@ pub fn extract_tokens_for_agent(
         "cursor" | "factory" | "grok" | "vibe" | "clawdbot" | "codebuff" | "copilot_cli"
         | "hermes" | "devin" | "chatgpt" | "kiro" | "muse" | "openhands" | "aider" | "grok_bot"
         | "craft_agent" | "t3code" => {
-            let model_name = extra
-                .get("model")
-                .or_else(|| extra.pointer("/cass/model"))
-                .or_else(|| extra.pointer("/message/model"))
-                .or_else(|| extra.pointer("/modelConfig/modelName"))
-                .or_else(|| extra.pointer("/modelInfo/modelName"))
-                .or_else(|| extra.get("modelType"))
-                .or_else(|| extra.get("modelID"))
-                .or_else(|| extra.get("model_name"))
-                .or_else(|| extra.pointer("/_meta/modelId"))
-                .or_else(|| extra.pointer("/metadata/model_slug"))
-                .or_else(|| extra.pointer("/data/model"))
-                .or_else(|| extra.pointer("/payload/model"))
-                .or_else(|| extra.pointer("/session_state/model_info/model_id"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .map(String::from);
-            let provider = extra
-                .get("provider")
-                .or_else(|| extra.get("provider_name"))
-                .or_else(|| extra.pointer("/message/provider"))
-                .or_else(|| extra.pointer("/modelInfo/provider"))
-                .or_else(|| extra.pointer("/cass/provider"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(String::from)
-                .or_else(|| {
-                    model_name
-                        .as_deref()
-                        .map(|name| normalize_model(name).provider)
-                });
+            let model_name = first_nonblank_string(
+                extra,
+                &[
+                    "/model",
+                    "/cass/model",
+                    "/message/model",
+                    "/modelConfig/modelName",
+                    "/modelInfo/modelName",
+                    "/modelType",
+                    "/modelID",
+                    "/model_name",
+                    "/_meta/modelId",
+                    "/metadata/model_slug",
+                    "/data/model",
+                    "/payload/model",
+                    "/session_state/model_info/model_id",
+                ],
+            )
+            .map(String::from);
+            let provider = first_nonblank_string(
+                extra,
+                &[
+                    "/provider",
+                    "/provider_name",
+                    "/message/provider",
+                    "/modelInfo/provider",
+                    "/cass/provider",
+                ],
+            )
+            .map(String::from)
+            .or_else(|| {
+                model_name
+                    .as_deref()
+                    .map(|name| normalize_model(name).provider)
+            });
             let tool_call_count = extra
                 .pointer("/cass/tool_call_count")
                 .and_then(Value::as_u64)

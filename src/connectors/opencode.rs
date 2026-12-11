@@ -44,6 +44,7 @@ use super::sqlite_source::database_for_wal;
 use super::sqlite_source::{SqliteSource, sidecar_path};
 #[cfg(feature = "opencode")]
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
+use super::token_extraction::first_nonblank_string;
 use super::utils::read_capped;
 
 /// Max ids bound into a single `... IN (?, ?, …)` chunk. Kept well under
@@ -1900,6 +1901,11 @@ fn can_discover_database(path: &Path) -> bool {
     matches!(conn.read_transaction(OpenCodeSchema::inspect), Ok(Some(_)))
 }
 
+fn v2_model_id(data: &serde_json::Value) -> Option<&str> {
+    first_nonblank_string(data, &["/model/id", "/model/modelID", "/modelID", "/model"])
+        .map(str::trim)
+}
+
 /// Role, author and indexable text of one OpenCode 2.x `session_message` row,
 /// rendered like the 1.x parts. `data` is the message without its `type` and
 /// `id` (OpenCode's `SessionMessageData`). `None` for rows that carry no
@@ -1914,11 +1920,7 @@ fn v2_message_content(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("")
     };
-    let model = || {
-        data.pointer("/model/id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-    };
+    let model = || v2_model_id(data).map(str::to_string);
     match message_type {
         // `synthetic` is model-facing text added on the user's side of the turn;
         // 1.x kept the same text as synthetic text parts of the user message.
@@ -2113,13 +2115,8 @@ fn resolve_v1_model_id(
         .map(str::to_string)
         .or_else(|| {
             model
-                .and_then(|m| {
-                    m.as_str()
-                        .or_else(|| m.get("modelID").and_then(serde_json::Value::as_str))
-                        .or_else(|| m.get("id").and_then(serde_json::Value::as_str))
-                })
+                .and_then(|model| first_nonblank_string(model, &["", "/modelID", "/id"]))
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
                 .map(str::to_string)
         })
 }
@@ -2134,13 +2131,8 @@ fn resolve_v1_provider_id(
         .map(str::to_string)
         .or_else(|| {
             model
-                .and_then(|m| {
-                    m.get("providerID")
-                        .or_else(|| m.get("provider"))
-                        .and_then(serde_json::Value::as_str)
-                })
+                .and_then(|model| first_nonblank_string(model, &["/providerID", "/provider"]))
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
                 .map(str::to_string)
         })
 }
@@ -2251,28 +2243,22 @@ fn build_v2_message_extra(
         "seq".to_string(),
         seq.map_or(serde_json::Value::Null, serde_json::Value::from),
     );
-    if let Some(model_id) = data
-        .pointer("/model/id")
-        .or_else(|| data.pointer("/model/modelID"))
-        .or_else(|| data.get("modelID"))
-        .or_else(|| data.get("model"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(model_id) = v2_model_id(data) {
         extra.insert(
             "modelID".to_string(),
             serde_json::Value::String(model_id.to_string()),
         );
     }
-    if let Some(provider_id) = data
-        .pointer("/model/providerID")
-        .or_else(|| data.pointer("/model/provider"))
-        .or_else(|| data.get("providerID"))
-        .or_else(|| data.get("provider"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if let Some(provider_id) = first_nonblank_string(
+        data,
+        &[
+            "/model/providerID",
+            "/model/provider",
+            "/providerID",
+            "/provider",
+        ],
+    )
+    .map(str::trim)
     {
         extra.insert(
             "providerID".to_string(),
@@ -2281,8 +2267,8 @@ fn build_v2_message_extra(
     }
     if let Some(tokens) = data
         .get("tokens")
-        .or_else(|| data.get("usage"))
         .filter(|v| v.is_object())
+        .or_else(|| data.get("usage").filter(|v| v.is_object()))
     {
         extra.insert("tokens".to_string(), tokens.clone());
     }
