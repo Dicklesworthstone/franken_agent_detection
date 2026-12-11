@@ -6,6 +6,7 @@
 //! Each line is a message object:
 //! {"role":"user|assistant|system","content":"...","timestamp":"..."}
 
+mod metadata;
 mod mirror;
 
 use std::fs;
@@ -19,17 +20,13 @@ use std::collections::HashSet;
 
 use super::jsonl::{JsonlLines, is_jsonl_read_limit_error};
 use super::scan::{
-    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
-    SourceScanHooks,
+    DiscoveredSourceFile, ScanContext, ScanRoot, SourceCompletion, SourceScanHooks,
 };
 use super::source_read::{SourceFailures, SourceSnapshot};
 use super::utils::{
     dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, unwrap_skill_invocations,
 };
-use super::{
-    Connector, file_modified_since, flatten_content, franken_detection_for_connector,
-    parse_timestamp,
-};
+use super::{Connector, flatten_content, franken_detection_for_connector, parse_timestamp};
 use crate::types::{
     DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
 };
@@ -75,14 +72,14 @@ impl VibeConnector {
             || is_vibe_dir
             || path
                 .file_name()
-                .is_some_and(|name| name == "messages.jsonl")
+                .is_some_and(|name| name == "messages.jsonl" || name == metadata::FILE_NAME)
     }
 
     fn append_explicit_roots(roots: &mut Vec<PathBuf>, base: &Path) {
         if mirror::native_store(base).is_some()
             || base
                 .file_name()
-                .is_some_and(|name| name == "messages.jsonl")
+                .is_some_and(|name| name == "messages.jsonl" || name == metadata::FILE_NAME)
         {
             roots.push(base.to_path_buf());
         } else if base.file_name().is_some_and(|n| n == ".vibe") {
@@ -161,7 +158,13 @@ impl VibeConnector {
             .map(mirror::SessionRoot::native)
             .chain(subtrees)
             .collect();
-        roots.sort_by(|a, b| a.root.path.cmp(&b.root.path));
+        // An explicit metadata event must win before a broad root can consume
+        // its transcript's deduplication slot through an unchanged ledger entry.
+        roots.sort_by(|a, b| {
+            let a_event = a.root.path.file_name().is_some_and(|name| name == metadata::FILE_NAME);
+            let b_event = b.root.path.file_name().is_some_and(|name| name == metadata::FILE_NAME);
+            b_event.cmp(&a_event).then_with(|| a.root.path.cmp(&b.root.path))
+        });
         roots.dedup_by(|a, b| a.root.path == b.root.path);
         roots
     }
@@ -176,27 +179,11 @@ impl VibeConnector {
             if path_is_excluded(&source.root.path, &excluded_paths) {
                 continue;
             }
-            let root = source.root;
-            for file in Self::session_files(&root.path) {
-                if path_is_excluded(&file, &excluded_paths) {
-                    continue;
+            for file in metadata::files(&source, ctx, &excluded_paths) {
+                if seen_files.insert(dedupe_path_key(&file.primary.source_path)) {
+                    out.push(file.primary);
+                    out.extend(file.sidecar);
                 }
-                if !seen_files.insert(dedupe_path_key(&file)) {
-                    continue;
-                }
-                if !file_modified_since(&file, ctx.since_ts) {
-                    continue;
-                }
-                out.push(
-                    DiscoveredSourceFile::new(
-                        "vibe",
-                        &root,
-                        file,
-                        DiscoveredSourceRole::PrimarySessionLog,
-                        true,
-                    )
-                    .with_fs_metadata(),
-                );
             }
         }
         Ok(out)
@@ -341,6 +328,29 @@ impl VibeConnector {
         reader: impl std::io::BufRead,
     ) -> Result<Option<NormalizedConversation>> {
         Self::parse_session_lines(source, source_path, JsonlLines::new(reader))
+    }
+
+    fn read_session(
+        source: &mirror::SessionRoot,
+        file: &metadata::SelectedFile,
+        body: &SourceSnapshot,
+        sidecar: Option<&SourceSnapshot>,
+    ) -> Result<Option<NormalizedConversation>> {
+        file.check(body, sidecar)?;
+        let path = &file.primary.source_path;
+        let reader = std::io::BufReader::new(fs::File::open(path)?);
+        let mut conversation = Self::parse_session_reader(source, path, reader)?;
+        if let Some(conversation) = &mut conversation {
+            if let Some(sidecar) = &file.sidecar
+                && let Some(metadata) =
+                    metadata::read(&sidecar.source_path, conversation.external_id.as_deref())?
+            {
+                metadata.apply(conversation);
+            }
+            source.root.apply_workspace_rewrite(conversation);
+        }
+        file.check(body, sidecar)?;
+        Ok(conversation)
     }
 
     fn parse_session_lines(
@@ -501,76 +511,49 @@ impl Connector for VibeConnector {
             if path_is_excluded(&source.root.path, &excluded_paths) {
                 continue;
             }
-            let files = Self::session_files(&source.root.path);
-            for file in files {
-                if path_is_excluded(&file, &excluded_paths) {
+            for file in metadata::files(&source, ctx, &excluded_paths) {
+                let path = &file.primary.source_path;
+                if !seen_files.insert(dedupe_path_key(path)) {
                     continue;
                 }
-                if !seen_files.insert(dedupe_path_key(&file)) {
-                    continue;
-                }
-                if !file_modified_since(&file, ctx.since_ts) {
-                    continue;
-                }
-
-                let discovered = DiscoveredSourceFile::new(
-                    "vibe",
-                    &source.root,
-                    file.clone(),
-                    DiscoveredSourceRole::PrimarySessionLog,
-                    true,
-                )
-                .with_fs_metadata();
-                let snapshot = SourceSnapshot::capture(&discovered);
-                if !hooks.should_scan(&discovered) {
+                // Both observations precede either host ledger callback.
+                let snapshot = SourceSnapshot::capture(&file.primary);
+                let sidecar = file
+                    .sidecar
+                    .as_ref()
+                    .map(SourceSnapshot::capture)
+                    .transpose();
+                let read_body = hooks.should_scan(&file.primary);
+                let read_sidecar = file
+                    .sidecar
+                    .as_ref()
+                    .is_some_and(|source| hooks.should_scan(source));
+                if !read_body && !read_sidecar && !file.removed_sidecar {
                     continue;
                 }
                 ctx.tick();
-
-                let snapshot = match snapshot.and_then(|snapshot| {
-                    snapshot.check(&file)?;
-                    Ok(snapshot)
-                }) {
-                    Ok(snapshot) => snapshot,
+                let read = snapshot.and_then(|body| {
+                    let sidecar = sidecar?;
+                    let conversation =
+                        Self::read_session(&source, &file, &body, sidecar.as_ref())?;
+                    Ok((conversation, body, sidecar))
+                });
+                let (conversation, body, sidecar) = match read {
+                    Ok(read) => read,
                     Err(error) => {
-                        failures.record(&file, error);
+                        failures.record(path, error);
                         continue;
                     }
                 };
-
-                let file_handle = match fs::File::open(&file) {
-                    Ok(f) => f,
-                    Err(error) => {
-                        failures.record(&file, error.into());
-                        continue;
-                    }
-                };
-                let reader = std::io::BufReader::new(file_handle);
-                let parsed = match Self::parse_session_reader(&source, &file, reader) {
-                    Ok(parsed) => parsed,
-                    Err(error) => {
-                        failures.record(&file, error);
-                        continue;
-                    }
-                };
-                if let Err(error) = snapshot.check(&file) {
-                    failures.record(&file, error);
-                    continue;
-                }
-                if let Some(mut conv) = parsed {
-                    source.root.apply_workspace_rewrite(&mut conv);
-                    if let Err(error) = snapshot.check(&file) {
-                        failures.record(&file, error);
-                        continue;
-                    }
-                    on_conversation(conv)?;
-                    if let Err(error) = snapshot.check(&file) {
-                        failures.record(&file, error);
+                if let Some(conversation) = conversation {
+                    on_conversation(conversation)?;
+                    if let Err(error) = file.check(&body, sidecar.as_ref()) {
+                        failures.record(path, error);
                         continue;
                     }
                     hooks.complete(&SourceCompletion {
-                        source: discovered,
-                        required_sidecars: Vec::new(),
+                        source: file.primary,
+                        required_sidecars: file.sidecar.into_iter().collect(),
                         conversations_emitted: 1,
                     })?;
                 }

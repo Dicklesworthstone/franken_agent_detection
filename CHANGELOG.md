@@ -78,6 +78,15 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **Vibe: recover native session metadata.** Read `metadata.json` alongside
+  the transcript to restore full session identity, saved titles, workspace,
+  lineage, session times and cumulative API counters without assigning
+  session totals or model selections to individual messages. Whitelist
+  display fields instead of exposing prompt/configuration state. Include
+  metadata in discovery, freshness and completion fingerprints, handle
+  creation/deletion and exact watch events, and preserve scoped remote copies.
+  Missing or malformed optional metadata retains the readable transcript.
+
 - **Grok: ingest unified Build agent-host sessions (#38).** Enable
   `grok-sqlite` (also in `all-connectors`) to read the local
   `agent-host/sessions/<uuid>` SQLite stores. Reconstruct the root's ordered

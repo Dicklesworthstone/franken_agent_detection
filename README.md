@@ -550,6 +550,26 @@ Larger arguments remain in the original `extra` record, and opaque reasoning
 and image payloads do not enter searchable content. Each source row remains
 one normalized message. Per-message token usage remains estimated because
 Vibe stores its API counters separately as cumulative session statistics.
+
+Vibe also reads the native `metadata.json` beside each transcript. Valid
+metadata supplies the full session ID, saved title, recorded workspace,
+parent session and session-level time bounds when message timestamps are absent.
+Cumulative counters are retained under `conversation.metadata.usage`; they are
+never copied onto individual messages. The selected model stays session-level
+metadata. System prompts, private configuration and tool schemas are omitted.
+Missing, malformed, foreign or oversized optional metadata preserves the
+readable transcript and its existing fallbacks.
+
+Metadata changes participate in incremental discovery and source completion.
+Both source fingerprints are checked before a resume skip, so newly created
+metadata refreshes an older transcript-only receipt. An exact `metadata.json`
+watch event refreshes only its owner, including after deletion. Complete
+session copies preserve metadata and workspace mappings; an individually
+copied transcript keeps its original source identity without importing
+neighboring metadata. The schema follows the pinned
+[Vibe session types](https://github.com/mistralai/mistral-vibe/blob/4ae5c5955da8e761318916bdb1a7f46f0b50c7d0/vibe/core/types.py)
+and [session writer](https://github.com/mistralai/mistral-vibe/blob/4ae5c5955da8e761318916bdb1a7f46f0b50c7d0/vibe/core/session/session_logger.py).
+
 Similarly, Crush and Muse record API token counters at the session level in
 `conversation.metadata` (`prompt_tokens`/`completion_tokens` for Crush;
 `usage.input_tokens`/`output_tokens` for Muse), so per-message token extraction
