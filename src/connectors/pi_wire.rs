@@ -214,6 +214,8 @@ fn is_session_transcript(path: &Path, sessions: &Path) -> bool {
 ///   - `ToolCall`: `{type: "toolCall", name: "...", arguments: {...}}`
 ///   - `ImageContent`: `{type: "image", data: ..., mimeType: "image/..."}`
 ///     (a bounded image placeholder, never its encoded payload)
+///   - `MediaContent`: `{type: "media", data: ..., mimeType: "audio/..." | "video/..."}`
+///     (a bounded native media placeholder, never its encoded payload)
 #[must_use]
 pub fn flatten_message_content(content: &Value) -> String {
     // Direct string content (simple user messages)
@@ -262,6 +264,7 @@ pub fn flatten_message_content(content: &Value) -> String {
                         }
                     }
                     Some("image") => attachments::image(item).map(|image| image.label),
+                    Some("media") => attachments::media(item).map(|media| media.label),
                     _ => None, // Skip unsupported content blocks
                 }
             })

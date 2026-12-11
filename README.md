@@ -1437,6 +1437,13 @@ content index; native SQLite references also retain their recorded digest and
 size without loading the image bytes. Searchable text and these descriptors
 contain no encoded image data. Existing raw `extra` message content is preserved.
 
+Native Pi audio and video blocks also retain media-only prompts, assistant
+replies and tool results, including durable model messages. Searchable
+placeholders carry the MIME type and an optional printable filename, bounded
+to 120 characters. `extra.cass.attachments` preserves their content positions
+and recorded blob references without reading external media. Mixed text,
+images, audio and video keep their original order and tool-call association.
+
 Pi and OMP preserve standalone operation usage, including cache warming, as
 empty-content system messages marked `extra.cass.usage_only`, with their category
 in `extra.cass.usage_kind`. Their own model, provider and counters remain in
