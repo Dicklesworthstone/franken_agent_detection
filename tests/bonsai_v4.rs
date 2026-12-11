@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use franken_agent_detection::{
     BonsaiConnector, Connector, DiscoveredSourceRole, PiAgentConnector, ScanContext, ScanRoot,
-    extract_tokens_for_agent,
+    TokenDataSource, extract_tokens_for_agent,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -53,13 +53,27 @@ fn archived_v4_turns_preserve_branch_identity_calls_usage_and_source_lines() {
         assert_eq!(conversation.metadata["store"]["format_version"], 4);
         assert_eq!(conversation.metadata["parent_session"], "previous");
         assert_eq!(conversation.metadata["tree"]["active_leaf_id"], "s");
-        assert_eq!(conversation.messages.len(), 5);
-        let m = &conversation.messages;
+        assert_eq!(conversation.messages.len(), 6);
+        let m: Vec<_> = conversation
+            .messages
+            .iter()
+            .filter(|message| message.extra["cass"]["entry_kind"] != "usage")
+            .collect();
         assert_eq!(m[0].content, "What changed?");
         assert_eq!(m[0].extra["cass"]["source_line"], 2);
         assert_eq!(m[1].invocations[0].call_id.as_deref(), Some("tc"));
         assert_eq!(m[1].invocations[0].name, "read");
         let usage = extract_tokens_for_agent("bonsai", &m[1].extra, &m[1].content, &m[1].role);
+        assert_eq!(usage.data_source, TokenDataSource::Suppressed);
+        assert_eq!(usage.model_name.as_deref(), Some("model-1"));
+        assert_eq!(usage.tool_call_count, 1);
+        let bill = &conversation.messages[2];
+        assert_eq!(bill.extra["id"], "bill");
+        assert_eq!(bill.extra["entryId"], "a");
+        assert_eq!(bill.extra["cass"]["source_line"], 3);
+        assert!(bill.created_at.is_none());
+        let usage = extract_tokens_for_agent("bonsai", &bill.extra, &bill.content, &bill.role);
+        assert_eq!(usage.data_source, TokenDataSource::Api);
         assert_eq!(
             (usage.input_tokens, usage.output_tokens),
             (Some(11), Some(3))
@@ -118,7 +132,7 @@ fn incomplete_append_is_ignored_but_invalid_committed_transaction_discards_the_s
     let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
     write!(file, "{batch}").unwrap();
     let sessions = connector.scan(&context(&path)).unwrap();
-    assert_eq!(sessions[0].messages.len(), 5);
+    assert_eq!(sessions[0].messages.len(), 6);
     assert_eq!(
         connector.store_diagnostics(&context(&path))[0].code,
         "torn_final_marker"

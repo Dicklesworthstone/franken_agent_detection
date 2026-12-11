@@ -78,6 +78,14 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **Bonsai: reconstruct native v4 usage accounting.** Read committed ledger
+  rows for linked model calls, standalone summary attempts, manual adjustments
+  and legacy-import totals. Preserve zero and cache-only charges and signed
+  adjustments. Keep transcript copies searchable while suppressing their
+  repeated counters and estimates, including forks with an empty ledger.
+  Billing records retain their sequence, source line and native identity
+  without changing branch selection or inventing model attribution and times.
+
 - **Qwen: reconstruct Managed Session committed history.** Enable
   `qwen-managed` (also in `all-connectors`) for journal commit-chain validation,
   verified message and chunk resources, native branch selection, reasoning,

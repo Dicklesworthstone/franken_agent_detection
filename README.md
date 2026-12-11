@@ -1519,6 +1519,16 @@ unmigrated v4 JSONL files (storage version 1) are readable with `connectors`.
 The archive reader replays complete transactions. When a migrated SQLite twin
 exists it owns that session, including scans triggered by its old JSONL path.
 
+Historical Bonsai v4 accounting follows the committed usage ledger. Linked
+calls, standalone summary attempts, manual adjustments and legacy-import totals
+each produce one empty-content system record marked `extra.cass.usage_only`.
+Transcript messages keep their original content and attribution, while token
+extraction returns `TokenDataSource::Suppressed` for their repeated counters and
+estimates. A fork's copied replies therefore add no charges when its ledger is
+empty. Billing records stay outside branch/context selection; standalone rows
+have no inferred model, and the format supplies no billing timestamp. Malformed
+committed counters require a retry instead of authorizing incomplete totals.
+
 ## Design goals
 
 1. Keep output stable for downstream tooling and snapshot tests.

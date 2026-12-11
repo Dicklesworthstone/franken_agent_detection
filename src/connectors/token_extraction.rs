@@ -1713,10 +1713,18 @@ pub fn extract_tokens_for_agent(
         ) || slug.starts_with("openclaw/") =>
         {
             let entry_type = extra.get("type").and_then(Value::as_str);
+            let usage_scope = extra
+                .pointer("/cass/token_usage_scope")
+                .and_then(Value::as_str);
+            let display_only = slug == "bonsai" && usage_scope == Some("bonsai_v4_display");
+            let ledger_adjustment = slug == "bonsai"
+                && usage_scope == Some("bonsai_v4_ledger")
+                && extra.get("adjustment").and_then(Value::as_bool) == Some(true);
             let is_assistant =
                 extra.pointer("/message/role").and_then(Value::as_str) == Some("assistant");
-            let usage = match entry_type {
-                Some("compaction" | "branch_summary" | "usage" | "model_usage") => {
+            let usage = match (display_only, entry_type) {
+                (true, _) => None,
+                (false, Some("compaction" | "branch_summary" | "usage" | "model_usage")) => {
                     extra.get("usage")
                 }
                 _ if is_assistant => extra.pointer("/message/usage"),
@@ -1737,7 +1745,7 @@ pub fn extract_tokens_for_agent(
                 usage
                     .and_then(|u| u.get(key))
                     .and_then(Value::as_i64)
-                    .filter(|count| *count >= 0)
+                    .filter(|count| *count >= 0 || ledger_adjustment)
             };
             let input_tokens = read("input");
             let output_tokens = read("output");
@@ -1776,7 +1784,9 @@ pub fn extract_tokens_for_agent(
                 cache_creation_tokens,
                 has_tool_calls: tool_call_count > 0,
                 tool_call_count,
-                data_source: if has_api_data {
+                data_source: if display_only {
+                    TokenDataSource::Suppressed
+                } else if has_api_data {
                     TokenDataSource::Api
                 } else {
                     TokenDataSource::Estimated
