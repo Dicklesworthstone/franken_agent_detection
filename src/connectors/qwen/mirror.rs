@@ -34,10 +34,27 @@ impl QwenSourceRoot {
                 // This path represents provider layout for classification and ID checks.
                 // It is never opened, nor is it joined onto the transport path.
                 let logical_root = Path::new(store).join(suffix.iter().collect::<PathBuf>());
+                #[cfg(feature = "qwen-managed")]
+                let managed_runtime = if relative.as_ref().is_none_or(Vec::is_empty) {
+                    selection.mirrored_store(&[".qwen"]).or_else(|| {
+                        // The shared home resolver admits provider store paths,
+                        // not bare application roots. Its checked projects/tmp
+                        // result still identifies the copied .qwen parent.
+                        let parent = root.path.parent()?;
+                        (relative.is_none()
+                            && root.path.file_name().is_some_and(|name| name == store)
+                            && parent.file_name().is_some_and(|name| name == ".qwen"))
+                        .then(|| parent.to_path_buf())
+                    })
+                } else {
+                    None
+                };
                 roots.push(Self {
                     root,
                     include_legacy: store == "tmp",
                     mirror_layout: Some(logical_root),
+                    #[cfg(feature = "qwen-managed")]
+                    managed_runtime,
                 });
             }
         }

@@ -15,6 +15,8 @@
 //! `user`, `assistant`, `tool_result` and parent-linked `system` records.
 
 mod attachments;
+#[cfg(feature = "qwen-managed")]
+mod managed;
 mod mirror;
 
 use std::collections::{HashMap, HashSet};
@@ -56,6 +58,16 @@ struct QwenSourceRoot {
     root: ScanRoot,
     include_legacy: bool,
     mirror_layout: Option<PathBuf>,
+    #[cfg(feature = "qwen-managed")]
+    managed_runtime: Option<PathBuf>,
+}
+
+struct QwenSource {
+    transcript: DiscoveredSourceFile,
+    sidecar: Option<DiscoveredSourceFile>,
+    absent_sidecar: Option<PathBuf>,
+    #[cfg(feature = "qwen-managed")]
+    managed: Option<managed::Prepared>,
 }
 
 pub struct QwenConnector;
@@ -94,6 +106,8 @@ impl QwenConnector {
             roots.push(QwenSourceRoot {
                 root: scan_root.clone(),
                 mirror_layout: None,
+                #[cfg(feature = "qwen-managed")]
+                managed_runtime: None,
                 include_legacy: true,
             });
             return;
@@ -104,6 +118,8 @@ impl QwenConnector {
             roots.push(QwenSourceRoot {
                 root: scan_root.with_path(candidate),
                 mirror_layout: None,
+                #[cfg(feature = "qwen-managed")]
+                managed_runtime: None,
                 include_legacy: true,
             });
         }
@@ -114,6 +130,8 @@ impl QwenConnector {
             roots.push(QwenSourceRoot {
                 root: scan_root.clone(),
                 mirror_layout: None,
+                #[cfg(feature = "qwen-managed")]
+                managed_runtime: None,
                 include_legacy: false,
             });
         }
@@ -221,6 +239,10 @@ impl QwenConnector {
     }
 
     fn looks_like_native_root(path: &Path) -> bool {
+        #[cfg(feature = "qwen-managed")]
+        if managed::is_resource_event(path) {
+            return true;
+        }
         Self::is_native_session_file(path)
             || Self::is_subagent_session_file(path)
             || Self::subagent_for_metadata(path).is_some()
@@ -247,9 +269,16 @@ impl QwenConnector {
             })
     }
 
-    /// Discovery stays pre-parse so malformed source artifacts can be mirrored.
+    /// Admit transcript paths before parsing so malformed artifacts can still
+    /// be mirrored. Managed resource dependencies are resolved by visit_sources.
     fn session_files(source: &QwenSourceRoot) -> Vec<PathBuf> {
         let root = &source.root.path;
+        #[cfg(feature = "qwen-managed")]
+        if !source.root.origin.is_remote()
+            && let Some(files) = managed::resource_event_sessions(root)
+        {
+            return files;
+        }
         if source.mirror_layout.is_none() && Self::is_metadata_event(root, source.include_legacy) {
             return Self::metadata_event_sessions(root);
         }
@@ -296,6 +325,8 @@ impl QwenConnector {
                     roots.push(QwenSourceRoot {
                         root: ScanRoot::local(root),
                         mirror_layout: None,
+                        #[cfg(feature = "qwen-managed")]
+                        managed_runtime: None,
                         include_legacy: true,
                     });
                 }
@@ -318,12 +349,7 @@ impl QwenConnector {
 
     fn visit_sources(
         ctx: &ScanContext,
-        mut visit: impl FnMut(
-            &QwenSourceRoot,
-            DiscoveredSourceFile,
-            Option<DiscoveredSourceFile>,
-            Option<PathBuf>,
-        ) -> Result<bool>,
+        mut visit: impl FnMut(&QwenSourceRoot, QwenSource) -> Result<bool>,
     ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut seen_files = HashSet::new();
@@ -380,7 +406,29 @@ impl QwenConnector {
                     ),
                     absent => (None, absent),
                 };
+                let transcript = DiscoveredSourceFile::new(
+                    "qwen",
+                    root,
+                    path.clone(),
+                    DiscoveredSourceRole::PrimarySessionLog,
+                    true,
+                )
+                .with_fs_metadata();
+                #[cfg(feature = "qwen-managed")]
+                let managed = managed::prepare(&source_root, &transcript, &excluded_paths);
+                #[cfg(feature = "qwen-managed")]
+                if managed.as_ref().is_some_and(managed::Prepared::excluded) {
+                    continue;
+                }
+                #[cfg(feature = "qwen-managed")]
+                let managed_changed = managed
+                    .as_ref()
+                    .is_some_and(|source| source.modified_since(ctx))
+                    || (!root.origin.is_remote() && managed::is_resource_event(&root.path));
+                #[cfg(not(feature = "qwen-managed"))]
+                let managed_changed = false;
                 if !metadata_event
+                    && !managed_changed
                     && !file_modified_since(&path, ctx.since_ts)
                     && !sidecar
                         .as_ref()
@@ -388,18 +436,19 @@ impl QwenConnector {
                 {
                     continue;
                 }
-                let transcript = DiscoveredSourceFile::new(
-                    "qwen",
-                    root,
-                    path,
-                    DiscoveredSourceRole::PrimarySessionLog,
-                    true,
-                )
-                .with_fs_metadata();
                 // An older exact copy may be ineligible while a broader selection
                 // also owns fresh metadata. Conflicting copied subagent parent
                 // names are resolved by the transcript's native identity check.
-                if visit(&source_root, transcript, sidecar, absent_sidecar)? {
+                if visit(
+                    &source_root,
+                    QwenSource {
+                        transcript,
+                        sidecar,
+                        absent_sidecar,
+                        #[cfg(feature = "qwen-managed")]
+                        managed,
+                    },
+                )? {
                     seen_files.insert(key);
                 }
             }
@@ -432,8 +481,35 @@ impl Connector for QwenConnector {
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
         let mut failures = SourceFailures::default();
-        Self::visit_sources(ctx, |root, transcript, sidecar, absent_sidecar| {
+        Self::visit_sources(ctx, |root, source| {
+            let QwenSource {
+                transcript,
+                sidecar,
+                absent_sidecar,
+                #[cfg(feature = "qwen-managed")]
+                managed,
+            } = source;
             let path = &transcript.source_path;
+            #[cfg(feature = "qwen-managed")]
+            if let Some(mut managed) = managed {
+                ctx.tick();
+                let parsed = managed.check().and_then(|()| managed.take_conversation());
+                match parsed.and_then(|conversation| {
+                    managed.check()?;
+                    Ok(conversation)
+                }) {
+                    Ok(Some(mut conversation)) => {
+                        root.root.apply_workspace_rewrite(&mut conversation);
+                        on_conversation(conversation)?;
+                        if let Err(error) = managed.check() {
+                            failures.record(path, error);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => failures.record(path, error),
+                }
+                return Ok(true);
+            }
             let snapshots = SourceSnapshot::capture(&transcript).and_then(|primary| {
                 let metadata = sidecar.as_ref().map(SourceSnapshot::capture).transpose()?;
                 Ok((primary, metadata))
@@ -497,12 +573,20 @@ impl Connector for QwenConnector {
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let mut files = Vec::new();
         let mut seen_sidecars = HashSet::new();
-        Self::visit_sources(ctx, |_, transcript, sidecar, _| {
-            files.push(transcript);
-            if let Some(sidecar) = sidecar
+        Self::visit_sources(ctx, |_, source| {
+            files.push(source.transcript);
+            if let Some(sidecar) = source.sidecar
                 && seen_sidecars.insert(qwen_source_key(&sidecar.source_path))
             {
                 files.push(sidecar);
+            }
+            #[cfg(feature = "qwen-managed")]
+            if let Some(managed) = source.managed {
+                for file in managed.files() {
+                    if seen_sidecars.insert(qwen_source_key(&file.source_path)) {
+                        files.push(file.clone());
+                    }
+                }
             }
             Ok(true)
         })?;
@@ -639,13 +723,22 @@ impl QwenHistory {
 }
 
 fn read_qwen_jsonl(reader: impl BufRead, subagent_path: Option<&Path>) -> Result<QwenHistory> {
+    let records = JsonlLines::new(reader).filter_map(|line| match line {
+        Ok(line) => serde_json::from_str::<Value>(line.trim_start_matches('\u{feff}'))
+            .ok()
+            .map(Ok),
+        Err(error) => Some(Err(error.into())),
+    });
+    read_qwen_records(records, subagent_path)
+}
+
+fn read_qwen_records(
+    records: impl IntoIterator<Item = Result<Value>>,
+    subagent_path: Option<&Path>,
+) -> Result<QwenHistory> {
     let mut history = QwenHistory::default();
-    for line in JsonlLines::new(reader) {
-        let line = line?;
-        let Ok(mut record) = serde_json::from_str::<Value>(line.trim_start_matches('\u{feff}'))
-        else {
-            continue;
-        };
+    for record in records {
+        let mut record = record?;
         if record["subtype"]
             .as_str()
             .is_some_and(|subtype| subtype.starts_with("managed_session_"))
@@ -745,6 +838,16 @@ fn parse_qwen_jsonl(
     sidecar: Option<&Path>,
     subagent_layout: Option<&Path>,
 ) -> Result<Option<NormalizedConversation>> {
+    let history = read_qwen_jsonl(reader, subagent_layout)?;
+    project_qwen_history(history, path, compact, sidecar)
+}
+
+fn project_qwen_history(
+    history: QwenHistory,
+    path: &Path,
+    compact: bool,
+    sidecar: Option<&Path>,
+) -> Result<Option<NormalizedConversation>> {
     let QwenHistory {
         records,
         leaf,
@@ -754,7 +857,7 @@ fn parse_qwen_jsonl(
         ended_at,
         native_signature,
         agent_id,
-    } = read_qwen_jsonl(reader, subagent_layout)?;
+    } = history;
     if !native_signature {
         return Ok(None);
     }
@@ -1204,6 +1307,12 @@ fn compact_qwen_record(record: &Value, tool_call_count: usize) -> Value {
         .filter(|value| value.as_u64().is_some())
     {
         cass.insert("agent_round".into(), value.clone());
+    }
+    if let Some(commit) = record
+        .get("managedCommit")
+        .filter(|value| value.is_object())
+    {
+        cass.insert("managed_commit".into(), commit.clone());
     }
     let mut usage = serde_json::Map::new();
     for key in QWEN_USAGE_KEYS {

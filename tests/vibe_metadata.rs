@@ -540,7 +540,9 @@ fn excluded_metadata_never_supplies_fields_or_refreshes_an_old_transcript() {
     let temp = tempfile::tempdir().unwrap();
     let file = transcript(temp.path(), FOLDER);
     let sidecar = put_metadata(&file, &native_metadata());
-    modified_at(&file, START - 1_000);
+    // Freshness includes the preceding second; keep this transcript strictly
+    // outside that tolerance so only the excluded metadata would refresh it.
+    modified_at(&file, START - 2_000);
     modified_at(&sidecar, START + 1_000);
     let result = Command::new(std::env::current_exe().unwrap())
         .args([

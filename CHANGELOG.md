@@ -78,6 +78,17 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **Qwen: reconstruct Managed Session committed history.** Enable
+  `qwen-managed` (also in `all-connectors`) for journal commit-chain validation,
+  verified message and chunk resources, native branch selection, reasoning,
+  tool activity, usage and committed titles. Discover consumed resources and
+  follow their freshness and exact watch events; preserve complete copied
+  runtimes without widening transcript-only copies. Required excluded bodies
+  omit the source bundle, optional title failures retain the dialogue, and
+  changed or corrupt sources require a retry. Uncommitted tails are ignored.
+  Physical snapshot-base journals and non-integer canonical journal payloads
+  explicitly remain unsupported in this initial adapter.
+
 - **Vibe: recover native session metadata.** Read `metadata.json` alongside
   the transcript to restore full session identity, saved titles, workspace,
   lineage, session times and cumulative API counters without assigning

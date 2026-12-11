@@ -796,8 +796,39 @@ from reasoning already included in OpenAI-compatible output. Ambiguous
 reasoning stays in metadata; total-only records retain estimation instead
 of receiving a guessed input/output split. Native transcript I/O failures
 discard the incomplete conversation. Qwen streams completed conversations;
-per-source completion hooks and the distinct managed-session format are not
-supported.
+per-source completion hooks remain unsupported.
+
+With `qwen-managed` (included in `all-connectors`), Qwen also reconstructs
+Managed Session v1 journals in the same UUID-named chat locations. The reader
+verifies contiguous event sequences, complete transaction coverage, canonical
+event SHA-256 digests and the commit-marker hash chain before projecting any
+history. Uncommitted events and a torn final row remain outside the committed
+history. Message bodies come from the owning runtime's
+`resources/<sessionId>/<kind>/<resourceId>` files, with recorded byte lengths,
+SHA-256 verification, 64 MiB per-resource and 100 MiB cumulative read limits.
+Chunked replies are reassembled as bytes before UTF-8 decoding. Reasoning,
+tool activity, usage, native parent links and active-branch selection use the
+same normalization as ordinary Qwen histories; committed manual or generated
+titles take precedence over the first prompt.
+
+Discovery includes the resources actually consulted, so a resource-only change
+can refresh an old journal. Exact resource events select only their owning
+session, including removal of an optional title. Excluding a required body
+omits the whole conversation; an absent, invalid or excluded optional title
+leaves the dialogue readable. Complete runtime and home mirrors retain their
+resource ownership, while a copied transcript or project cannot borrow
+neighboring transport resources. Source changes during projection or delivery
+require a retry. The format follows the pinned
+[Managed Session storage](https://github.com/QwenLM/qwen-code/blob/635a76be0bbd924ef41f606ed6e7fb63ee0af200/packages/core/src/managed-runtime/managed-session-storage.ts)
+and [message projection](https://github.com/QwenLM/qwen-code/blob/635a76be0bbd924ef41f606ed6e7fb63ee0af200/packages/core/src/managed-runtime/managed-session-message-projection.ts).
+
+This initial Managed reader explicitly rejects physically compacted
+`managed_session_snapshot_base_v1` journals instead of emitting an incomplete
+tail. Canonical journal proofs currently accept safe integer numbers only;
+unsupported fractional or unsafe-integer journal payloads return an error.
+Ordinary fractional values inside verified message resources remain readable.
+Without `qwen-managed`, Managed journals remain unsupported and ordinary native
+and legacy histories continue to work with `connectors`.
 
 Claude Code streaming scans continue to deliver healthy sources after a source
 open/read failure, then return an error with the failure count and the first
@@ -1129,6 +1160,7 @@ scan reports the source failure.
 | `pi-durable` | SQLite stores of Pi's experimental durable harness |
 | `codebuff`, `grok-bot` | Codebuff / Freebuff shared history; Grok Bot desktop replicas |
 | `grok-sqlite` | Unified Grok Build agent-host SQLite sessions; reuses the `cursor` feature's wire reader |
+| `qwen-managed` | Qwen Managed Session committed journals and verified message resources; no SQLite required |
 | `all-connectors` | All of the above |
 
 DeepSeek Harness selects the latest session generation and reads each complete append.

@@ -649,7 +649,14 @@ fn malformed_lines_recover_but_mixed_and_managed_sessions_do_not_emit_partial_hi
                 json!({ "engine": "managed" }),
             ),
         ]);
-        assert!(managed.scan().is_empty());
+        let result = QwenConnector::new().scan(&managed.context(&managed.path));
+        if cfg!(feature = "qwen-managed") {
+            // These markers are not complete Managed headers. The format
+            // adapter must report an incomplete source, never emit its prefix.
+            assert!(result.is_err());
+        } else {
+            assert!(result.unwrap().is_empty());
+        }
     }
 }
 

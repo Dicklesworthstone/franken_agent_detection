@@ -48,6 +48,7 @@ base64 = { version = "0.23", optional = true }
 zip = { version = "~9.7.3", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
 aes-gcm = { version = "0.11", optional = true }
 sha2 = { version = "0.11", optional = true }
+unicode-normalization = { version = "0.1", optional = true }
 blake3 = { version = "1", optional = true }
 url = { version = "2", optional = true }
 
@@ -154,6 +155,8 @@ pi-sqlite = ["connectors", "dep:frankensqlite", "dep:asupersync"]
 # access to its WAL-mode session.sqlite stores. JSONL commit-log stores need no
 # SQLite and are read with the base `connectors` feature (#28).
 pi-durable = ["connectors", "dep:frankensqlite", "dep:asupersync"]
+# Qwen Managed Session committed journals and SHA-256-verified message resources.
+qwen-managed = ["connectors", "dep:sha2", "dep:unicode-normalization"]
 # All connectors enabled
 all-connectors = [
     "alma",
@@ -181,6 +184,7 @@ all-connectors = [
     "copilot-vscdb",
     "pi-durable",
     "pi-sqlite",
+    "qwen-managed",
 ]
 
 [dev-dependencies]
