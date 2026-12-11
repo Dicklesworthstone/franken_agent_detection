@@ -814,17 +814,31 @@ titles take precedence over the first prompt.
 Discovery includes the resources actually consulted, so a resource-only change
 can refresh an old journal. Exact resource events select only their owning
 session, including removal of an optional title. Excluding a required body
-omits the whole conversation; an absent, invalid or excluded optional title
-leaves the dialogue readable. Complete runtime and home mirrors retain their
-resource ownership, while a copied transcript or project cannot borrow
+omits the whole conversation; in ordinary journals, an absent, invalid or
+excluded optional title leaves the dialogue readable. Complete runtime and
+home mirrors retain their resource ownership, while a copied transcript or project cannot borrow
 neighboring transport resources. Source changes during projection or delivery
 require a retry. The format follows the pinned
 [Managed Session storage](https://github.com/QwenLM/qwen-code/blob/635a76be0bbd924ef41f606ed6e7fb63ee0af200/packages/core/src/managed-runtime/managed-session-storage.ts)
 and [message projection](https://github.com/QwenLM/qwen-code/blob/635a76be0bbd924ef41f606ed6e7fb63ee0af200/packages/core/src/managed-runtime/managed-session-message-projection.ts).
 
-This initial Managed reader explicitly rejects physically compacted
-`managed_session_snapshot_base_v1` journals instead of emitting an incomplete
-tail. Canonical journal proofs currently accept safe integer numbers only;
+Physically compacted `managed_session_snapshot_base_v1` journals are restored
+from their content-addressed manifest and ordered resource pages. The reader
+checks each page, the aggregate original bytes, the complete prefix's final
+commit proof and the exact producer ownership/header bytes, then continues the
+same commit chain through the newer physical tail. Pages are capped at 16 MiB
+and the complete logical journal at 100 MiB. Every retained manifest resource
+and each schema-declared dependency of a committed tail event must be present
+and verified; this includes metadata that is optional in ordinary journals.
+Opaque tool arguments, results and reply context do not create dependency
+edges merely by containing reference-shaped JSON. Discovery and change checks
+include the physical journal, manifest, pages and verified dependencies.
+The conversation reports `managed_session.journal_storage` as
+`snapshot_pages_v1` or `jsonl` while retaining the physical transcript's source
+path. This follows the pinned
+[snapshot reader](https://github.com/QwenLM/qwen-code/blob/635a76be0bbd924ef41f606ed6e7fb63ee0af200/packages/core/src/managed-runtime/local-managed-journal-snapshot.ts).
+
+Canonical journal proofs currently accept safe integer numbers only;
 unsupported fractional or unsafe-integer journal payloads return an error.
 Ordinary fractional values inside verified message resources remain readable.
 Without `qwen-managed`, Managed journals remain unsupported and ordinary native
@@ -1160,7 +1174,7 @@ scan reports the source failure.
 | `pi-durable` | SQLite stores of Pi's experimental durable harness |
 | `codebuff`, `grok-bot` | Codebuff / Freebuff shared history; Grok Bot desktop replicas |
 | `grok-sqlite` | Unified Grok Build agent-host SQLite sessions; reuses the `cursor` feature's wire reader |
-| `qwen-managed` | Qwen Managed Session committed journals and verified message resources; no SQLite required |
+| `qwen-managed` | Qwen Managed Session journals, including compacted snapshot pages, and verified message resources; no SQLite required |
 | `all-connectors` | All of the above |
 
 DeepSeek Harness selects the latest session generation and reads each complete append.

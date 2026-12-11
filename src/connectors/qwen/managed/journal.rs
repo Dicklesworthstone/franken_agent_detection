@@ -16,8 +16,8 @@ use unicode_normalization::UnicodeNormalization;
 const HEADER: &str = "managed_session_header_v1";
 const EVENT: &str = "managed_session_event_v1";
 const COMMIT: &str = "managed_session_commit_v1";
-const MAX_HEADER: usize = 64 * 1024;
-const MAX_LINE: usize = 1024 * 1024;
+pub(super) const MAX_HEADER: usize = 64 * 1024;
+pub(super) const MAX_LINE: usize = 1024 * 1024;
 const MAX_TRANSACTION: usize = 8 * 1024 * 1024;
 const MAX_EVENTS: usize = 256;
 const MAX_TIME: u64 = 8_640_000_000_000_000;
@@ -32,9 +32,29 @@ pub(super) struct Journal {
     pub header: Value,
 }
 
+/// Byte and envelope proofs used when restoring a physically compacted prefix.
+#[derive(Debug, Default)]
+pub(super) struct JournalProof {
+    pub header_start: usize,
+    pub header_end: usize,
+    pub committed_bytes: usize,
+    pub last_commit_digest: Option<String>,
+    pub last_record_uuid: Option<String>,
+}
+
+#[derive(Debug)]
+pub(super) struct ParsedJournal {
+    pub journal: Journal,
+    pub proof: JournalProof,
+}
+
 /// A final row without LF and complete events without a commit marker are
 /// uncommitted. Malformed complete rows and invalid commit proofs fail closed.
 pub(super) fn parse(bytes: &[u8]) -> Result<Option<Journal>> {
+    Ok(parse_with_proof(bytes)?.map(|parsed| parsed.journal))
+}
+
+pub(super) fn parse_with_proof(bytes: &[u8]) -> Result<Option<ParsedJournal>> {
     let managed = bytes.split(|byte| *byte == b'\n').any(|line| {
         serde_json::from_slice::<Value>(line).is_ok_and(|record| {
             record["subtype"]
@@ -57,11 +77,15 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Option<Journal>> {
     let mut previous_digest = Value::Null;
     let mut pending_bytes = 0usize;
     let mut tail = 0;
+    let mut proof = JournalProof::default();
+    let mut offset = 0usize;
     for (index, line) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
         if !line.ends_with(b"\n") {
             tail = 1;
             break;
         }
+        let start = offset;
+        offset += line.len();
         let line = &line[..line.len() - 1];
         ensure!(
             !line.is_empty(),
@@ -78,6 +102,9 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Option<Journal>> {
             record.is_object(),
             "qwen managed: journal line is not an object"
         );
+        if let Some(uuid) = record["uuid"].as_str() {
+            proof.last_record_uuid = Some(uuid.to_owned());
+        }
         let subtype = record["subtype"].as_str().unwrap_or_default();
         let body = &record["managedSession"];
         match subtype {
@@ -89,6 +116,8 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Option<Journal>> {
                 );
                 validate_header(body)?;
                 header = Some(body.clone());
+                proof.header_start = start;
+                proof.header_end = offset;
             }
             EVENT => {
                 let header: &Value = header
@@ -144,6 +173,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Option<Journal>> {
                 events.append(&mut pending);
                 pending_bytes = 0;
                 previous_digest = Value::String(canonical_digest(body, MAX_HEADER)?);
+                proof.committed_bytes = offset;
             }
             _ => {
                 // A compacted physical journal needs its resource-backed
@@ -160,7 +190,8 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Option<Journal>> {
         }
     }
     let header = header.context("qwen managed: journal has no complete header")?;
-    Ok(Some(Journal {
+    proof.last_commit_digest = previous_digest.as_str().map(str::to_owned);
+    let journal = Journal {
         session_id: header["sessionKey"]["sessionId"]
             .as_str()
             .expect("validated session ID")
@@ -170,7 +201,8 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Option<Journal>> {
         events,
         uncommitted_records: pending.len() + tail,
         header,
-    }))
+    };
+    Ok(Some(ParsedJournal { journal, proof }))
 }
 
 fn object_keys<'a>(value: &'a Value, allowed: &[&str]) -> Result<&'a Map<String, Value>> {
@@ -357,7 +389,7 @@ fn validate_subject(value: &Value) -> Result<()> {
 
 /// The producer's closed v1 payload schema. A suffix ? means optional;
 /// nullability is checked separately by the field kind.
-fn payload_schema(kind: &str) -> Result<&'static str> {
+pub(super) fn payload_schema(kind: &str) -> Result<&'static str> {
     Ok(match kind {
         "input.accepted" => {
             "inputId:id turnId:id source:text contentRef:ref deadline:timeOrNull admissionRef:ref notBefore?:timeOrNull"
@@ -692,7 +724,7 @@ fn validate_payload_rules(kind: &str, p: &Value, event_id: &Value) -> Result<()>
     Ok(())
 }
 
-const DOMAINS: &[&str] = &[
+pub(super) const DOMAINS: &[&str] = &[
     "config_install",
     "workspace_initialization",
     "skill_activation",

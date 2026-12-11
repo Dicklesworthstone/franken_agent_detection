@@ -86,8 +86,12 @@ window is since `v0.4.1` (2026-11-21).
   runtimes without widening transcript-only copies. Required excluded bodies
   omit the source bundle, optional title failures retain the dialogue, and
   changed or corrupt sources require a retry. Uncommitted tails are ignored.
-  Physical snapshot-base journals and non-integer canonical journal payloads
-  explicitly remain unsupported in this initial adapter.
+  Restore physically compacted journals from verified snapshot pages, matching
+  the original prefix's commit proof and ownership bytes before continuing its
+  digest chain through the newer tail. Retained resources and schema-declared
+  tail dependencies remain required, including non-message resources, with
+  source discovery and lifecycle checks for the complete bundle. Non-integer
+  canonical journal payloads explicitly remain unsupported.
 
 - **Vibe: recover native session metadata.** Read `metadata.json` alongside
   the transcript to restore full session identity, saved titles, workspace,

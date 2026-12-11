@@ -8,10 +8,12 @@
 mod journal;
 mod projection;
 mod resources;
+mod snapshot;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -143,29 +145,18 @@ impl Prepared {
         BudgetReader::new(file, MAX_SCAN_FILE_BYTES)
             .read_to_end(&mut bytes)
             .with_context(|| format!("read Qwen Managed journal {}", self.path.display()))?;
-        let journal = journal::parse(&bytes)?
+        let snapshot_owner = snapshot::session_id(&bytes)?;
+        if let Some(session_id) = &snapshot_owner {
+            self.initialize_resources(root, source, excluded, session_id)?;
+        }
+        let journal = snapshot::parse(&bytes, &mut |reference| self.read_resource(reference))?
             .ok_or_else(|| anyhow::anyhow!("Qwen Managed journal has no supported header"))?;
         drop(bytes);
-        resources::validate_component(&journal.session_id)?;
-        let runtime = runtime_for(root, &source.source_path);
-        if let Some(runtime) = runtime {
-            self.resources = Some(resources::ResourceReader::new(
-                runtime.join("resources").join(&journal.session_id),
-                root.root.clone(),
-                excluded.to_vec(),
-            ));
+        if snapshot_owner.is_none() {
+            self.initialize_resources(root, source, excluded, &journal.session_id)?;
         }
-        let projection = projection::project(&journal, &mut |reference| {
-            self.resources
-                .as_mut()
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Qwen Managed history requires its owning runtime/resources directory; \
-                     a transcript-only copy cannot reconstruct this session"
-                    )
-                })?
-                .read(reference)
-        })?;
+        let projection =
+            projection::project(&journal, &mut |reference| self.read_resource(reference))?;
         self.check()?;
         let history = super::read_qwen_records(projection.records.into_iter().map(Ok), None)?;
         let compact =
@@ -185,8 +176,43 @@ impl Prepared {
             "committed_sequence": journal.committed_sequence,
             "uncommitted_records": journal.uncommitted_records,
             "title_source": projection.title_source,
+            "journal_storage": if snapshot_owner.is_some() {
+                "snapshot_pages_v1"
+            } else {
+                "jsonl"
+            },
         });
         Ok(Some(conversation))
+    }
+
+    fn initialize_resources(
+        &mut self,
+        root: &QwenSourceRoot,
+        source: &DiscoveredSourceFile,
+        excluded: &[PathBuf],
+        session_id: &str,
+    ) -> Result<()> {
+        resources::validate_component(session_id)?;
+        if let Some(runtime) = runtime_for(root, &source.source_path) {
+            self.resources = Some(resources::ResourceReader::new(
+                runtime.join("resources").join(session_id),
+                root.root.clone(),
+                excluded.to_vec(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_resource(&mut self, reference: &Value) -> Result<Arc<Vec<u8>>> {
+        self.resources
+            .as_mut()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Qwen Managed history requires its owning runtime/resources directory; \
+                     a transcript-only copy cannot reconstruct this session"
+                )
+            })?
+            .read(reference)
     }
 }
 

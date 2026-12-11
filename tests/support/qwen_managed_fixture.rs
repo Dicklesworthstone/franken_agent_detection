@@ -21,6 +21,10 @@ pub const SESSION_ID: &str = "47c09e1e-9b87-401c-bdeb-6c357ab925f9";
 pub const HEADER: &str = "managed_session_header_v1";
 pub const EVENT: &str = "managed_session_event_v1";
 pub const COMMIT: &str = "managed_session_commit_v1";
+pub const SNAPSHOT_BASE: &str = "managed_session_snapshot_base_v1";
+pub const SNAPSHOT_FORMAT: &str = "qwen-managed-local-journal-snapshot/1";
+pub const SNAPSHOT_KIND: &str = "managed-local-journal-snapshot";
+pub const SNAPSHOT_PAGE_KIND: &str = "managed-local-journal-snapshot-page";
 
 pub fn record(id: &str, parent: Option<&str>, kind: &str, parts: &[Value]) -> Value {
     json!({
@@ -78,6 +82,151 @@ fn digest(bytes: &[u8]) -> String {
         write!(&mut result, "{byte:02x}").unwrap();
     }
     result
+}
+
+/// A frozen, committed logical prefix and its content-addressed resources.
+/// Keep `Fixture.rows` logical so ordinary commits can append a native tail.
+pub struct JournalSnapshot {
+    pub prefix: Vec<u8>,
+    pub pages: Vec<Value>,
+    pub manifest: Value,
+    pub manifest_ref: Value,
+    prefix_rows: usize,
+}
+
+impl JournalSnapshot {
+    /// Republish the prefix pages and aggregate hash after an intentional
+    /// mutation. Commit-proof fields remain untouched for negative tests.
+    pub fn replace_prefix(&mut self, fixture: &Fixture, bytes: &[u8], page_bytes: usize) {
+        assert!(page_bytes > 0);
+        self.prefix = bytes.to_vec();
+        self.pages = bytes
+            .chunks(page_bytes)
+            .map(|page| fixture.put(&digest(page), SNAPSHOT_PAGE_KIND, page))
+            .collect();
+        self.manifest["pages"] = json!(self.pages);
+        self.manifest["byteLength"] = json!(bytes.len());
+        self.manifest["digest"] = json!(digest(bytes));
+    }
+
+    /// Match the producer's physical-prefix rewrite, then append the original
+    /// logical tail without renumbering events or resetting the digest chain.
+    pub fn write(&mut self, fixture: &Fixture) {
+        let manifest_bytes = serde_json::to_vec(&self.manifest).unwrap();
+        self.manifest_ref = fixture.put(&digest(&manifest_bytes), SNAPSHOT_KIND, &manifest_bytes);
+        let header = fixture
+            .rows
+            .iter()
+            .find(|row| row["subtype"] == HEADER)
+            .unwrap();
+        let base = json!({
+            "uuid":"snapshot-base","parentUuid":header["uuid"],"type":"system",
+            "subtype":SNAPSHOT_BASE,"sessionId":SESSION_ID,
+            "managedSessionSnapshot":{
+                "format":SNAPSHOT_FORMAT,"sessionKey":fixture.session_key(),
+                "manifest":self.manifest_ref,
+            },
+        });
+        let mut physical = physical_prefix(&fixture.rows);
+        serde_json::to_writer(&mut physical, &base).unwrap();
+        physical.push(b'\n');
+        physical.extend_from_slice(&journal_bytes(&fixture.rows[self.prefix_rows..]));
+        fs::write(&fixture.path, physical).unwrap();
+    }
+}
+
+fn journal_bytes(rows: &[Value]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for row in rows {
+        serde_json::to_writer(&mut bytes, row).unwrap();
+        bytes.push(b'\n');
+    }
+    bytes
+}
+
+/// `localJournalPhysicalPrefix` replaces the parsed header body in typed
+/// producer field order. Alphabetical serde_json map order is not equivalent:
+/// the producer compares these ownership bytes exactly with the frozen pages.
+fn physical_prefix(rows: &[Value]) -> Vec<u8> {
+    fn ordered(value: &Value, keys: &[&str]) -> String {
+        format!(
+            "{{{}}}",
+            keys.iter()
+                .map(|key| format!(
+                    "{}:{}",
+                    serde_json::to_string(key).unwrap(),
+                    serde_json::to_string(&value[*key]).unwrap(),
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+    fn reference(value: &Value) -> String {
+        ordered(
+            value,
+            &[
+                "resourceId",
+                "kind",
+                "schemaVersion",
+                "byteLength",
+                "digest",
+            ],
+        )
+    }
+    let mut bytes = Vec::new();
+    for row in rows {
+        if row["subtype"] != HEADER {
+            serde_json::to_writer(&mut bytes, row).unwrap();
+            bytes.push(b'\n');
+            continue;
+        }
+        let header = &row["managedSession"];
+        let mut fields = vec![format!("\"formatVersion\":{}", header["formatVersion"])];
+        if header.get("minimumReader").is_some() {
+            fields.push("\"minimumReader\":\"managed-session/2\"".to_owned());
+        }
+        fields.push(format!(
+            "\"sessionKey\":{}",
+            ordered(
+                &header["sessionKey"],
+                &["tenantId", "workspaceId", "sessionId"],
+            )
+        ));
+        fields.push(format!("\"engine\":{}", header["engine"]));
+        fields.push(format!(
+            "\"definitionRef\":{}",
+            reference(&header["definitionRef"])
+        ));
+        fields.push(format!(
+            "\"rootSnapshotRef\":{}",
+            reference(&header["rootSnapshotRef"])
+        ));
+        fields.push(format!("\"createdBy\":{}", header["createdBy"]));
+        if let Some(proof) = header.get("baseTranscriptProof") {
+            fields.push(format!("\"baseTranscriptProof\":{}", reference(proof)));
+        }
+        if header.get("minimumReader").is_none() {
+            fields.push("\"minimumReader\":\"managed-session/2\"".to_owned());
+        }
+        let body = format!("{{{}}}", fields.join(","));
+        let outer = row
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| {
+                let value = if key == "managedSession" {
+                    body.clone()
+                } else {
+                    serde_json::to_string(value).unwrap()
+                };
+                format!("{}:{value}", serde_json::to_string(key).unwrap())
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        bytes.extend_from_slice(format!("{{{outer}}}\n").as_bytes());
+        return bytes;
+    }
+    panic!("snapshot fixture has no header")
 }
 
 pub struct Fixture {
@@ -192,6 +341,71 @@ impl Fixture {
             "domain":"session_metadata","version":1,"operationId":format!("set-{id}"),"recordRef":reference,
         }))]);
         reference
+    }
+
+    /// Freeze the current complete commit prefix. `resources` contains the
+    /// retained prefix closure; mandatory header and title/source refs are
+    /// supplied automatically, exactly as the native compaction publisher does.
+    pub fn compact_prefix(&self, page_bytes: usize, resources: &[Value]) -> JournalSnapshot {
+        let last = self.rows.last().unwrap();
+        assert_eq!(
+            last["subtype"], COMMIT,
+            "prefix must end at a complete commit"
+        );
+        let header = &self
+            .rows
+            .iter()
+            .find(|row| row["subtype"] == HEADER)
+            .unwrap()["managedSession"];
+        let mut retained = vec![
+            header["definitionRef"].clone(),
+            header["rootSnapshotRef"].clone(),
+        ];
+        if let Some(proof) = header.get("baseTranscriptProof") {
+            retained.push(proof.clone());
+        }
+        for reference in resources {
+            if !retained.contains(reference) {
+                retained.push(reference.clone());
+            }
+        }
+        let latest_domain = |domain: &str| {
+            self.rows
+                .iter()
+                .rev()
+                .find(|row| {
+                    row["subtype"] == EVENT
+                        && row["managedSession"]["kind"] == "domain.committed"
+                        && row["managedSession"]["payload"]["domain"] == domain
+                })
+                .map_or(Value::Null, |row| {
+                    row["managedSession"]["payload"]["recordRef"].clone()
+                })
+        };
+        let title = latest_domain("session_metadata");
+        let source = latest_domain("session_source");
+        for reference in [&title, &source] {
+            if !reference.is_null() && !retained.contains(reference) {
+                retained.push(reference.clone());
+            }
+        }
+        let mut snapshot = JournalSnapshot {
+            prefix: Vec::new(),
+            pages: Vec::new(),
+            manifest: json!({
+                "format":SNAPSHOT_FORMAT,"sessionKey":self.session_key(),"pages":[],
+                "byteLength":0,"digest":"0".repeat(64),
+                "committedSequence":last["managedSession"]["lastSequence"],
+                "lastCommitDigest":canonical_digest(&last["managedSession"]),
+                "lastRecordUuid":last["uuid"],"resources":retained,
+                "titleRef":title,"sourceRef":source,
+            }),
+            manifest_ref: Value::Null,
+            prefix_rows: self.rows.len(),
+        };
+        snapshot.replace_prefix(self, &journal_bytes(&self.rows), page_bytes);
+        snapshot.write(self);
+        snapshot
     }
 
     /// Commit the full event batch with the actual producer digest chain.
