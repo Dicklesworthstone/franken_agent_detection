@@ -733,6 +733,12 @@ Kiro retain their conservative streaming boundary fallback. Malformed records
 and invalid UTF-8 content keep their established tolerant parsing behavior.
 
 Gemini CLI JSONL sessions are replayed into their final message history.
+
+Native main and subagent journals can exceed 100 MiB in aggregate; each physical
+record remains bounded, and reads are limited to the opened source's length.
+Repeated message versions are discarded during replay, so a long append log
+does not retain every superseded payload. Legacy whole-document JSON sessions
+retain their existing size limit.
 Repeated native message IDs replace earlier versions in place; `$patch`
 updates content and tool results, removes messages, or reorders surviving
 IDs. `$rewindTo` removes its target and later messages, while `$set.messages`

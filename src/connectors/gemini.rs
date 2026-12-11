@@ -611,23 +611,26 @@ impl GeminiConnector {
 
     /// Replay the final Gemini CLI history, including replacements, patches
     /// and rewinds. See chatRecordingService.ts at gemini-cli 9b6e0265d16b.
+    /// Bound each physical record, not the append log: repeated message
+    /// versions may make the source much larger than the retained history.
     /// Malformed physical records are skipped; a real reader failure discards
     /// the whole source so an incomplete history cannot be marked complete.
     fn replay_jsonl_session(reader: impl BufRead, file: &Path) -> io::Result<Value> {
-        Self::replay_jsonl_session_with_limit(reader, file, MAX_SCAN_FILE_BYTES)
+        Self::replay_jsonl_session_with_line_limit(reader, file, MAX_SCAN_FILE_BYTES)
     }
 
-    fn replay_jsonl_session_with_limit(
+    fn replay_jsonl_session_with_line_limit(
         reader: impl BufRead,
         file: &Path,
-        byte_limit: u64,
+        line_byte_limit: u64,
     ) -> io::Result<Value> {
         let mut session = Map::new();
         let mut messages = ReplayedMessages::default();
         let subagent = crate::gemini_subagent_path_identity(file).is_some();
         let mut subagent_identity: Option<subagents::Identity> = None;
 
-        for (line_index, line_result) in JsonlLines::with_byte_limit(reader, byte_limit).enumerate()
+        for (line_index, line_result) in
+            JsonlLines::with_line_byte_limit(reader, line_byte_limit).enumerate()
         {
             let line_number = line_index + 1;
             let line = line_result?;
@@ -738,10 +741,27 @@ impl GeminiConnector {
     }
 
     fn parse_session_file(file: &Path) -> Result<Option<Value>> {
-        // Legacy whole-file sessions load into a full JSON DOM (~4-10x the
-        // file size in RAM); enforce the project's 100MB scan cap.
         let file_handle = fs::File::open(file)?;
-        if file_handle.metadata()?.len() > MAX_SCAN_FILE_BYTES {
+        let opened_size = file_handle.metadata()?.len();
+        let is_jsonl = file
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"));
+
+        if is_jsonl {
+            // Read precisely the opened snapshot and probe EOF. A growing
+            // journal must fail for retry, never emit a truncated history or
+            // keep reading indefinitely. ReplayedMessages drops superseded
+            // payloads as it applies native replacements, rewinds and patches.
+            let reader = std::io::BufReader::new(BudgetReader::new(file_handle, opened_size));
+            return Self::replay_jsonl_session(reader, file)
+                .map(Some)
+                .map_err(Into::into);
+        }
+
+        // Legacy whole-file sessions load into a full JSON DOM (~4-10x the
+        // file size in RAM); retain the project's 100 MiB scan cap for them.
+        if opened_size > MAX_SCAN_FILE_BYTES {
             tracing::warn!(
                 path = %file.display(),
                 "gemini: session exceeds the scan size cap; skipping"
@@ -749,17 +769,6 @@ impl GeminiConnector {
             return Ok(None);
         }
         let reader = std::io::BufReader::new(BudgetReader::new(file_handle, MAX_SCAN_FILE_BYTES));
-        let is_jsonl = file
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"));
-
-        if is_jsonl {
-            return Self::replay_jsonl_session(reader, file)
-                .map(Some)
-                .map_err(Into::into);
-        }
-
         match serde_json::from_reader(reader) {
             Ok(value) => Ok(Some(value)),
             Err(error) if error.is_io() => Err(json_read_error(error)),
@@ -1467,8 +1476,8 @@ mod tests {
     }
 
     #[test]
-    fn jsonl_byte_limit_discards_a_valid_prefix_instead_of_returning_partial_history() {
-        use std::io::Cursor;
+    fn jsonl_snapshot_budget_discards_a_valid_prefix_instead_of_returning_partial_history() {
+        use std::io::{BufReader, Cursor};
 
         let path = Path::new("session-growing.jsonl");
         let prefix = concat!(
@@ -1478,22 +1487,57 @@ mod tests {
             "\n",
         );
         let byte_limit = prefix.len() as u64;
-        let complete =
-            GeminiConnector::replay_jsonl_session_with_limit(Cursor::new(prefix), path, byte_limit)
-                .unwrap();
+        let reader = BufReader::new(BudgetReader::new(Cursor::new(prefix), byte_limit));
+        let complete = GeminiConnector::replay_jsonl_session(reader, path).unwrap();
         assert_eq!(complete["messages"][0]["content"], "valid prefix");
 
-        // Blank and corrupt records still consume the source budget. A file
-        // can grow by any of these after an initial metadata size check.
+        // Blank and corrupt records still consume the opened snapshot budget.
+        // A file can grow by any of these after its metadata was captured.
         for suffix in [b"\n".as_slice(), b"\xff\n", b"unfinished"] {
             let mut bytes = prefix.as_bytes().to_vec();
             bytes.extend_from_slice(suffix);
             let mut reader = Cursor::new(bytes);
-            let error =
-                GeminiConnector::replay_jsonl_session_with_limit(&mut reader, path, byte_limit)
-                    .unwrap_err();
+            let bounded = BufReader::new(BudgetReader::new(&mut reader, byte_limit));
+            let error = GeminiConnector::replay_jsonl_session(bounded, path).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert_eq!(reader.position(), byte_limit + 1);
+        }
+    }
+
+    #[test]
+    fn jsonl_record_limit_accepts_long_histories_but_discards_an_oversized_record() {
+        use std::io::Cursor;
+
+        let path = Path::new("session-record-bound.jsonl");
+        let prefix = concat!(
+            r#"{"sessionId":"session","projectHash":"project"}"#,
+            "\n",
+            r#"{"id":"reply","type":"gemini","content":"valid prefix"}"#,
+            "\n",
+        );
+        let line_limit = prefix.split_inclusive('\n').map(str::len).max().unwrap() as u64;
+        assert!(prefix.len() as u64 > line_limit);
+        let complete = GeminiConnector::replay_jsonl_session_with_line_limit(
+            Cursor::new(prefix),
+            path,
+            line_limit,
+        )
+        .unwrap();
+        assert_eq!(complete["messages"][0]["content"], "valid prefix");
+
+        for byte in [b' ', b'\xff'] {
+            let mut bytes = prefix.as_bytes().to_vec();
+            bytes.extend(std::iter::repeat_n(byte, line_limit as usize + 100));
+            let mut reader = Cursor::new(bytes);
+            let error = GeminiConnector::replay_jsonl_session_with_line_limit(
+                &mut reader,
+                path,
+                line_limit,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("JSONL line"));
+            assert_eq!(reader.position(), prefix.len() as u64 + line_limit + 1);
         }
     }
 
