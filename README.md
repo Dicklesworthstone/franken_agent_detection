@@ -639,6 +639,11 @@ Cross-conversation fork reconciliation remains the consumer's responsibility:
 Amp can retain a stale fork index after edits and reuse descendant message IDs,
 so those fields alone cannot safely suppress copied usage.
 
+Amp discovery reports unreadable selected subtrees. During streaming, directory
+traversal failures remain retryable errors after healthy sibling threads have
+been delivered. Excluded subtrees are pruned, and consumer cancellation stops
+immediately even when an earlier source has failed.
+
 Kimi discovery and scanning select the same transcript and optional state files.
 A change to `state.json` refreshes its legacy session or all agents in its modern
 session. Exact state-file events also refresh after deletion. Exact
@@ -1271,8 +1276,12 @@ The base `connectors` feature reads standalone manifest/transcript pairs.
 Enable `mcode` to scan a live store with `v2/sqlite/runtime-state.sqlite`.
 The catalog supplies visibility, parentage, title, workspace, and unambiguous
 per-turn usage. Live visibility comes from the producer’s version 3 columnar
-session records. A catalog change during delivery requires a retry. Hidden
-sessions and unrecognized catalog records are skipped. Set `CASS_SKIP_SUBAGENTS=1` to
+session records. Manifest, transcript and catalog observations are checked
+through successful delivery, including the only or last callback and newly
+appearing SQLite sidecars. Changes require a retry after independent healthy
+sessions have streamed; consumer cancellation stops immediately. Empty
+projections also recheck catalog visibility. Hidden sessions and unrecognized
+catalog records are skipped. Set `CASS_SKIP_SUBAGENTS=1` to
 omit child sessions. Detached transcripts carry only the metadata in their files.
 
 Discovery returns admitted `messages.jsonl` and sibling `manifest.json` files.

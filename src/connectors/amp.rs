@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::Value;
 use walkdir::WalkDir;
 
@@ -332,8 +332,14 @@ impl AmpConnector {
             for entry in WalkDir::new(&root.path)
                 .sort_by_file_name()
                 .into_iter()
-                .flatten()
+                .filter_entry(|entry| !path_is_excluded(entry.path(), &excluded_paths))
             {
+                let entry = entry.with_context(|| {
+                    format!(
+                        "could not discover Amp histories under {}",
+                        root.path.display()
+                    )
+                })?;
                 if !entry.file_type().is_file() {
                     continue;
                 }
@@ -410,8 +416,16 @@ impl Connector for AmpConnector {
             for entry in WalkDir::new(&root.path)
                 .sort_by_file_name()
                 .into_iter()
-                .flatten()
+                .filter_entry(|entry| !path_is_excluded(entry.path(), &excluded_paths))
             {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        let path = error.path().unwrap_or(&root.path).to_path_buf();
+                        failures.record(&path, error.into());
+                        continue;
+                    }
+                };
                 if !entry.file_type().is_file() {
                     continue;
                 }

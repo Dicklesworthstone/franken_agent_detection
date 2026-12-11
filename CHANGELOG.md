@@ -111,6 +111,18 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **MiniMax Code: retry changes during the final delivery.** Keep the original
+  manifest and transcript observations through each consumer callback, then
+  recheck both files and the runtime catalog, including previously absent
+  sidecars. The only or last session can no longer complete a stale scan.
+  Empty projections also check catalog visibility. Healthy sibling sessions
+  still stream after source failures; consumer cancellation stops immediately.
+
+- **Amp: surface incomplete directory traversal.** Discovery returns failures
+  for unreadable selected subtrees, and scans retain traversal errors while
+  streaming healthy sibling threads. Excluded subtrees are pruned and consumer
+  cancellation keeps priority over deferred source failures.
+
 - **Pi: preserve image-only prompts and tool results.** Render valid native
   image blocks as bounded placeholders in their original content order, with
   payload-free attachment descriptors in `extra.cass.attachments`. Retain

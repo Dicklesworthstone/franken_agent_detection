@@ -42,6 +42,34 @@ struct Source {
     messages: DiscoveredSourceFile,
 }
 
+/// Retain both filesystem observations through conversation delivery.
+/// A final callback can change either file without a later source to notice.
+struct SessionSnapshots {
+    manifest: SourceSnapshot,
+    messages: SourceSnapshot,
+}
+
+impl SessionSnapshots {
+    fn check(&self, source: &Source) -> Result<()> {
+        self.manifest
+            .check(&source.manifest.source_path)
+            .with_context(|| {
+                format!(
+                    "check MiniMax manifest {}",
+                    source.manifest.source_path.display()
+                )
+            })?;
+        self.messages
+            .check(&source.messages.source_path)
+            .with_context(|| {
+                format!(
+                    "check MiniMax transcript {}",
+                    source.messages.source_path.display()
+                )
+            })
+    }
+}
+
 impl Source {
     fn new(root: &ScanRoot, session: Session) -> Self {
         let file = |path, role| {
@@ -61,9 +89,11 @@ impl Source {
         }
     }
 
-    fn read(&self) -> Result<Option<NormalizedConversation>> {
-        let manifest = SourceSnapshot::capture(&self.manifest)?;
-        let transcript = SourceSnapshot::capture(&self.messages)?;
+    fn read(&self) -> Result<(Option<NormalizedConversation>, SessionSnapshots)> {
+        let snapshots = SessionSnapshots {
+            manifest: SourceSnapshot::capture(&self.manifest)?,
+            messages: SourceSnapshot::capture(&self.messages)?,
+        };
         let path = &self.session.messages;
         let dir = path
             .parent()
@@ -72,17 +102,16 @@ impl Source {
             .filter(|s| s.session_id == self.session.session_id)
             .context("MiniMax session identity changed before scanning")?;
         let messages = transcript::read_messages(path)?;
-        manifest.check(&self.manifest.source_path)?;
-        transcript.check(path)?;
+        snapshots.check(self)?;
         if messages.is_empty() {
-            return Ok(None);
+            return Ok((None, snapshots));
         }
         let title = messages
             .iter()
             .find(|m| m.role == "user")
             .and_then(|m| m.content.lines().find(|line| !line.trim().is_empty()))
             .map(|line| line.trim().chars().take(120).collect());
-        Ok(Some(NormalizedConversation {
+        let conversation = NormalizedConversation {
             agent_slug: "mcode".into(),
             external_id: Some(session.session_id),
             title,
@@ -96,7 +125,8 @@ impl Source {
                 .or_else(|| messages.iter().filter_map(|m| m.created_at).max()),
             metadata: json!({"origin": self.root.origin}),
             messages,
-        }))
+        };
+        Ok((Some(conversation), snapshots))
     }
 }
 
@@ -406,16 +436,22 @@ impl Connector for McodeConnector {
     ) -> Result<()> {
         visit_sources(ctx, |source, catalog, failures| {
             match source.read() {
-                Ok(Some(mut conversation)) => {
+                Ok((conversation, snapshots)) => {
                     if let Err(error) = catalog.check() {
                         failures.record(&source.messages.source_path, error);
                         return Ok(());
                     }
-                    catalog.enrich(&mut conversation);
-                    source.root.apply_workspace_rewrite(&mut conversation);
-                    emit(conversation)?;
+                    if let Some(mut conversation) = conversation {
+                        catalog.enrich(&mut conversation);
+                        source.root.apply_workspace_rewrite(&mut conversation);
+                        emit(conversation)?;
+                    }
+                    // Recheck after delivery even for the last selected source.
+                    // Consumer errors above take precedence over retry failures.
+                    if let Err(error) = snapshots.check(&source).and_then(|()| catalog.check()) {
+                        failures.record(&source.messages.source_path, error);
+                    }
                 }
-                Ok(None) => {}
                 Err(error) => failures.record(&source.messages.source_path, error),
             }
             Ok(())
