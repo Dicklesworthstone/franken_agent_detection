@@ -677,7 +677,14 @@ fn fenced_line(line: &str, fence: &mut Option<(u8, usize)>) -> bool {
 /// applies to subsequent replies until the next announcement or run header.
 fn parse_history_messages(content: &str) -> (Vec<NormalizedMessage>, Option<String>) {
     let mut messages = Vec::new();
-    let mut block = HistoryBlock::Preamble;
+    // A copied tail can start at a status record with no launch header.
+    // The following plain Markdown is already the model's reply. Preserve
+    // the preamble for full launches and unmarked introductory text.
+    let mut block = if content.trim_start_matches(['\r', '\n']).starts_with('>') {
+        HistoryBlock::Status
+    } else {
+        HistoryBlock::Preamble
+    };
     let mut text = String::new();
     let mut fence = None;
     let mut blank_separator = false;

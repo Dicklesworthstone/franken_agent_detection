@@ -414,3 +414,32 @@ fn same_size_replacement_during_delivery_never_receives_completion() {
         assert!(format!("{error:#}").contains("retry required"));
     }
 }
+
+#[test]
+fn headerless_aider_status_keeps_the_reply_and_model_before_the_next_launch() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join(".aider.chat.history.md");
+    fs::write(
+        &file,
+        "\n> Model: first-model with diff edit format\n> Applied edit to example.rs\n\n\
+         Here is the reply.\n\n# aider chat started at 2026-01-01 10:00:00\n\
+         > Aider v0.86.1\n#### Next prompt\nNext reply\n",
+    )
+    .unwrap();
+    let rows = AiderConnector::new()
+        .scan(&ScanContext::local_default(file, None))
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    let first = &rows[0].messages;
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].role, "system");
+    assert_eq!(first[1].role, "assistant");
+    assert_eq!(first[1].content, "Here is the reply.");
+    assert_eq!(first[1].extra["model"], "first-model");
+    let next = &rows[1].messages;
+    assert_eq!(next.len(), 3);
+    assert_eq!(next[0].role, "system");
+    assert_eq!(next[1].role, "user");
+    assert_eq!(next[2].role, "assistant");
+    assert!(next[2].extra.get("model").is_none());
+}
