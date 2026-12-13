@@ -213,6 +213,13 @@ while preserving model, provider (`anthropic`, `openai`, `google`, `mistral`,
 qualified `openclaw/<agent>` multi-agent slugs and all canonical connector
 aliases).
 
+Claude print-mode captures support a result object, a verbose SDK event
+array in JSON, or a completed `--output-format stream-json` run in JSONL.
+The stream reader retains matching user and assistant events, subagent
+ownership and terminal structured output, and records run totals separately
+from message usage. Incomplete captures get no completion receipt. Ordinary
+project logs remain readable while the session is active.
+
 Claude Code session files of **32 MiB or larger** retain compact metadata in
 `extra.cass` instead of duplicating the full raw record. Reply identifiers are
 preserved as strings at these locations:
@@ -270,10 +277,28 @@ Beyond `scan`:
 | `discover_source_files` | Pre-parse list of the files a scan will read (role, origin, size/mtime), so hosts can mirror sources before parsing |
 | `scan_with_callback` / `supports_streaming_scan` | Emit conversations incrementally instead of materializing the corpus (supported by all 34 connectors) |
 | `scan_with_source_boundaries` / `supports_source_boundaries` | Resumable ingestion: a pre-parse skip predicate and a per-source completion event (with required sidecars such as SQLite WALs), available when complete reconstruction sources can be certified |
+| `scan_with_source_groups` / `supports_source_groups` | Resume from the current transcript and all selected dependencies, including optional files that appeared since the previous scan |
 | `ScanRoot::remote` + `Origin` + `with_mirrored_source_path` | Scan synced copies of remote machines across all 30 store-based connectors (`ScanRoot::mirrored_store`), keeping host provenance |
 | `ScanRoot::with_rewrite` / `with_agent_rewrite` / `with_mapping` (`apply_workspace_rewrite`) | Rewrite remote workspace prefixes (`from -> to`, optionally scoped to canonical agent slugs/aliases) and record `metadata.cass.workspace_original` across all 34 connectors |
 | `ScanContext::with_progress_tick` (`progress_tick`) | Host stall-watchdog liveness callback (`cass#373 Variant A`), invoked per scanned source/session across all 34 connectors |
 | `CASS_EXCLUDE_PATHS` | Comma/newline-separated files or directories that all 34 connectors skip before opening or parsing them. Entries match whole path components; relative, `..` and symlinked spellings of an existing directory match too. Exact Codex JSONL exclusions cover both the plain and compressed (`.jsonl.zst`) representation |
+
+Factory, Kimi and OpenHands support group checkpoints through
+`SourceGroupHooks`. Kiro also supports them without `kiro-sqlite`, and Qwen
+without `qwen-managed`. In those two feature builds the respective connector
+streams normally because reconstruction can depend on other stores or
+resources identified during parsing.
+
+Save the entire serializable `SourceGroup` from `on_group_complete` alongside
+the committed conversations. In `should_scan_group`, skip only when the new
+group equals the saved value. Adding a new event, replacing a settings file
+or removing a sidecar invalidates the previous group. Shared state belongs
+to every dependent session. Use `since_ts: None` for a full membership check
+and invalidate checkpoints when the connector version, mappings or scan
+configuration change. The comparison uses filesystem metadata. Explicit
+file candidates may be rejected during parsing. Empty, skipped, failed and
+unstable groups get no completion. Single-source hooks keep their existing
+behavior.
 
 Workspace rewrites use literal path prefixes with separator boundaries. The
 longest applicable prefix wins; equal prefixes keep the first applicable rule
@@ -777,6 +802,11 @@ cannot return a successful partial result. Callback cancellation takes effect
 immediately. Gemini withholds completion for changed sources, while Qwen and
 Kiro retain their conservative streaming boundary fallback. Malformed records
 and invalid UTF-8 content keep their established tolerant parsing behavior.
+
+Gemini keeps media-only turns with searchable labels such as
+`[image: image/png]`. Mixed messages keep their text. Supported parts have
+compact descriptors in `extra.cass.attachments` without inline media bytes
+or file URIs. Visible prompts take precedence over expanded model input.
 
 Gemini CLI JSONL sessions are replayed into their final message history.
 

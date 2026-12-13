@@ -16,8 +16,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use super::super::source_read::{BudgetReader, SourceFailures, SourceSnapshot};
+use super::super::source_read::{BudgetReader, GroupSnapshot, SourceFailures};
 use super::super::utils::{MAX_SCAN_FILE_BYTES, flatten_content, unwrap_skill_invocations};
+use super::SourceGroupHooks;
 use super::{
     DiscoveredSourceFile, DiscoveredSourceRole, JsonlLines, NormalizedConversation,
     NormalizedInvocation, NormalizedMessage, ScanContext, file_mtime_ms, first_line_capped,
@@ -56,41 +57,41 @@ fn descriptor(source: &sources::Source, metadata: bool) -> DiscoveredSourceFile 
 }
 
 struct Snapshot {
-    primary: SourceSnapshot,
-    metadata: Option<SourceSnapshot>,
+    files: GroupSnapshot,
+    missing: bool,
 }
 
 impl Snapshot {
     fn capture(source: &sources::Source) -> Result<Self> {
-        let primary = SourceSnapshot::capture(&descriptor(source, false))?;
-        let metadata = match &source.metadata {
-            Some(path) => match fs::metadata(path) {
-                Ok(_) => Some(SourceSnapshot::capture(&descriptor(source, true))?),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        let mut files = vec![descriptor(source, false)];
+        let mut missing = false;
+        if let Some(path) = &source.metadata {
+            match fs::metadata(path) {
+                Ok(_) => files.push(descriptor(source, true)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => missing = true,
                 Err(error) => return Err(error.into()),
-            },
-            None => None,
-        };
-        Ok(Self { primary, metadata })
+            }
+        }
+        Ok(Self {
+            files: GroupSnapshot::capture(files)?,
+            missing,
+        })
     }
 
     fn check(&self, source: &sources::Source) -> Result<()> {
-        self.primary.check(&source.path)?;
-        if let Some(path) = &source.metadata {
-            match &self.metadata {
-                Some(snapshot) => snapshot
-                    .check(path)
-                    .with_context(|| format!("check Kiro V3 metadata {}", path.display()))?,
-                None => match fs::metadata(path) {
-                    Ok(_) => {
-                        return Err(io::Error::other(
-                            "Kiro V3 metadata appeared during scanning; retry required",
-                        )
-                        .into());
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                },
+        self.files.check()?;
+        if self.missing
+            && let Some(path) = &source.metadata
+        {
+            match fs::metadata(path) {
+                Ok(_) => {
+                    return Err(io::Error::other(
+                        "Kiro V3 metadata appeared during scanning; retry required",
+                    )
+                    .into());
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(())
@@ -349,10 +350,19 @@ pub(super) fn scan(
     ctx: &ScanContext,
     excluded: &[PathBuf],
     failures: &mut SourceFailures,
+    hooks: &mut SourceGroupHooks<'_>,
     on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
 ) -> Result<()> {
     for source in sources::collect(ctx, excluded) {
         let snapshot = Snapshot::capture(&source);
+        if let Ok(snapshot) = &snapshot
+            && !hooks.should_scan(&snapshot.files.group)
+        {
+            if let Err(error) = snapshot.check(&source) {
+                failures.record(&source.path, error);
+            }
+            continue;
+        }
         ctx.tick();
         let parsed = snapshot.and_then(|snapshot| {
             snapshot.check(&source)?;
@@ -365,6 +375,8 @@ pub(super) fn scan(
                 on_conversation(conversation)?;
                 if let Err(error) = snapshot.check(&source) {
                     failures.record(&source.path, error);
+                } else {
+                    hooks.complete(&snapshot.files.group, 1)?;
                 }
             }
             Ok((_, None)) => {}

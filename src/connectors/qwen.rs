@@ -29,8 +29,10 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use super::jsonl::JsonlLines;
-use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
-use super::source_read::{SourceFailures, SourceSnapshot};
+use super::scan::{
+    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceGroupHooks,
+};
+use super::source_read::{GroupSnapshot, SourceFailures};
 use super::utils::{
     dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, read_capped,
     unwrap_skill_invocations,
@@ -480,6 +482,27 @@ impl Connector for QwenConnector {
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
+        self.scan_with_source_groups(ctx, &mut SourceGroupHooks::default(), on_conversation)
+    }
+
+    fn supports_source_groups(&self) -> bool {
+        // Managed journals need a content probe and resource resolution
+        // before the full set of inputs can be known.
+        !cfg!(feature = "qwen-managed")
+    }
+
+    fn scan_with_source_groups(
+        &self,
+        ctx: &ScanContext,
+        hooks: &mut SourceGroupHooks<'_>,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
+        let mut fallback = SourceGroupHooks::default();
+        let hooks = if self.supports_source_groups() {
+            hooks
+        } else {
+            &mut fallback
+        };
         let mut failures = SourceFailures::default();
         Self::visit_sources(ctx, |root, source| {
             let QwenSource {
@@ -510,34 +533,26 @@ impl Connector for QwenConnector {
                 }
                 return Ok(true);
             }
-            let snapshots = SourceSnapshot::capture(&transcript).and_then(|primary| {
-                let metadata = sidecar.as_ref().map(SourceSnapshot::capture).transpose()?;
-                Ok((primary, metadata))
-            });
-            ctx.tick();
-            let (primary, metadata) = match snapshots {
-                Ok(pair) => pair,
+            let files = std::iter::once(transcript.clone())
+                .chain(sidecar.iter().cloned())
+                .collect();
+            let snapshot = match GroupSnapshot::capture(files) {
+                Ok(snapshot) => snapshot,
                 Err(error) => {
+                    ctx.tick();
                     failures.record(path, error);
                     return Ok(true);
                 }
             };
+            let check = || snapshot.check_with_missing(absent_sidecar.as_deref());
+            if !hooks.should_scan(&snapshot.group) {
+                if let Err(error) = check() {
+                    failures.record(path, error);
+                }
+                return Ok(true);
+            }
+            ctx.tick();
             let sidecar = sidecar.as_ref().map(|file| file.source_path.as_path());
-            let check = || -> Result<()> {
-                primary.check(path)?;
-                if let Some((snapshot, path)) = metadata.as_ref().zip(sidecar) {
-                    snapshot
-                        .check(path)
-                        .with_context(|| format!("check Qwen metadata {}", path.display()))?;
-                }
-                if absent_sidecar.as_ref().is_some_and(|file| file.is_file()) {
-                    return Err(std::io::Error::other(
-                        "Qwen metadata appeared during scanning; retry required",
-                    )
-                    .into());
-                }
-                Ok(())
-            };
             let parsed = match check()
                 .and_then(|()| parse_qwen_session(path, &root.layout_for(path), sidecar))
             {
@@ -555,8 +570,9 @@ impl Connector for QwenConnector {
                 Ok(Some(mut conversation)) => {
                     root.root.apply_workspace_rewrite(&mut conversation);
                     on_conversation(conversation)?;
-                    if let Err(error) = check() {
-                        failures.record(path, error);
+                    match check() {
+                        Ok(()) => hooks.complete(&snapshot.group, 1)?,
+                        Err(error) => failures.record(path, error),
                     }
                 }
                 Ok(None) => return Ok(root.mirror_layout.is_none()),

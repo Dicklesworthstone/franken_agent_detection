@@ -13,8 +13,9 @@ use serde::{Deserialize, Deserializer};
 use super::super::utils::{read_capped_bytes, source_file_modified_since};
 use super::legacy::Saved;
 use super::{
-    DiscoveredSourceFile, DiscoveredSourceRole, KiroConnector, NormalizedConversation, ScanContext,
-    ScanRoot, SourceFailures, SourceSnapshot, path_is_excluded, v3,
+    DiscoveredSourceFile, DiscoveredSourceRole, GroupSnapshot, KiroConnector,
+    NormalizedConversation, ScanContext, ScanRoot, SourceFailures, SourceGroupHooks,
+    path_is_excluded, v3,
 };
 
 #[derive(Deserialize)]
@@ -140,23 +141,28 @@ fn selections(ctx: &ScanContext, excluded: &[PathBuf]) -> Vec<Source> {
 }
 
 impl Source {
-    fn check(&self, snapshot: &SourceSnapshot) -> Result<()> {
+    fn check(&self, snapshot: &GroupSnapshot) -> Result<()> {
         let path = &self.descriptor.source_path;
         if self.root.mirrored_source_path.is_some()
             && self.root.mirrored_file().as_ref() != Some(path)
         {
             bail!("Kiro export mirror changed during scanning; retry required");
         }
-        snapshot.check(path)
+        snapshot.check()
     }
 
     fn read_if_kiro<T>(
         &self,
         ctx: &ScanContext,
+        hooks: &mut SourceGroupHooks<'_>,
         decode: impl FnOnce(&[u8]) -> Result<Option<T>>,
-    ) -> Result<Option<(T, SourceSnapshot)>> {
+    ) -> Result<Option<(T, GroupSnapshot)>> {
         let path = &self.descriptor.source_path;
-        let snapshot = SourceSnapshot::capture(&self.descriptor)?;
+        let snapshot = GroupSnapshot::capture(vec![self.descriptor.clone()])?;
+        if !hooks.should_scan(&snapshot.group) {
+            self.check(&snapshot)?;
+            return Ok(None);
+        }
         ctx.tick();
         self.check(&snapshot)?;
         let bytes = read_capped_bytes(path)?;
@@ -190,15 +196,18 @@ pub(super) fn scan(
     ctx: &ScanContext,
     excluded: &[PathBuf],
     failures: &mut SourceFailures,
+    hooks: &mut SourceGroupHooks<'_>,
     emit: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
 ) -> Result<()> {
     for source in selections(ctx, excluded) {
         let path = &source.descriptor.source_path;
-        match source.read_if_kiro(ctx, |bytes| source.parse(bytes)) {
+        match source.read_if_kiro(ctx, hooks, |bytes| source.parse(bytes)) {
             Ok(Some((conversation, snapshot))) => {
                 emit(conversation)?;
                 if let Err(error) = source.check(&snapshot) {
                     failures.record(path, error);
+                } else {
+                    hooks.complete(&snapshot.group, 1)?;
                 }
             }
             Ok(None) => {}
@@ -214,7 +223,10 @@ pub(super) fn discover(
     out: &mut Vec<DiscoveredSourceFile>,
 ) -> Result<()> {
     for source in selections(ctx, excluded) {
-        if source.read_if_kiro(ctx, |_| Ok(Some(())))?.is_some() {
+        if source
+            .read_if_kiro(ctx, &mut SourceGroupHooks::default(), |_| Ok(Some(())))?
+            .is_some()
+        {
             out.push(source.descriptor);
         }
     }

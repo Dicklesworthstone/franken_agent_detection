@@ -54,10 +54,14 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use super::jsonl::JsonlLines;
-use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
-use super::source_read::{SourceFailures, SourceSnapshot};
+use super::scan::{
+    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceGroupHooks,
+};
+#[cfg(feature = "kiro-sqlite")]
+use super::source_read::SourceSnapshot;
+use super::source_read::{GroupSnapshot, SourceFailures};
 use super::utils::{
-    dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, read_capped,
+    dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, read_capped_bytes,
     unwrap_skill_invocations,
 };
 use super::{Connector, file_modified_since, franken_detection_for_connector, parse_timestamp};
@@ -317,8 +321,13 @@ impl KiroConnector {
         // Use only the metadata admitted by the scan's exclusion policy.
         // Rediscovering the sidecar here would reopen excluded files.
         let meta = sidecar
-            .and_then(|path| read_capped(path).ok().flatten())
-            .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok());
+            .map(read_capped_bytes)
+            .transpose()?
+            .flatten()
+            .and_then(|raw| {
+                let bytes = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+                serde_json::from_slice::<Value>(bytes).ok()
+            });
 
         let created_val = meta.as_ref().and_then(|m| m.get("created_at"));
         let conv_created_ms = created_val.and_then(parse_timestamp);
@@ -526,6 +535,27 @@ impl Connector for KiroConnector {
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
+        self.scan_with_source_groups(ctx, &mut SourceGroupHooks::default(), on_conversation)
+    }
+
+    fn supports_source_groups(&self) -> bool {
+        // SQLite deduplication needs the session IDs from every file, even
+        // when a host could otherwise skip an unchanged transcript.
+        !cfg!(feature = "kiro-sqlite")
+    }
+
+    fn scan_with_source_groups(
+        &self,
+        ctx: &ScanContext,
+        hooks: &mut SourceGroupHooks<'_>,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
+        let mut fallback = SourceGroupHooks::default();
+        let hooks = if self.supports_source_groups() {
+            hooks
+        } else {
+            &mut fallback
+        };
         #[cfg(feature = "kiro-sqlite")]
         let mut file_sessions = sqlite::FileSessions::default();
         #[cfg(feature = "kiro-sqlite")]
@@ -562,48 +592,47 @@ impl Connector for KiroConnector {
                 ) {
                     continue;
                 }
-                let discovered = DiscoveredSourceFile::new(
-                    "kiro",
-                    &root,
-                    file.clone(),
-                    DiscoveredSourceRole::PrimarySessionLog,
-                    true,
-                )
-                .with_fs_metadata();
-                let snapshot = SourceSnapshot::capture(&discovered);
-                ctx.tick();
-                let snapshot = match snapshot.and_then(|snapshot| {
-                    snapshot.check(&file)?;
-                    Ok(snapshot)
-                }) {
+                let candidate = file.with_extension("json");
+                let missing = (sidecar.is_none() && !path_is_excluded(&candidate, &excluded_paths))
+                    .then_some(candidate.as_path());
+                let snapshot = GroupSnapshot::transcript("kiro", &root, &file, sidecar.as_deref());
+                let snapshot = match snapshot {
                     Ok(snapshot) => snapshot,
                     Err(error) => {
+                        ctx.tick();
                         failures.record(&file, error);
                         continue;
                     }
                 };
-                let parsed = match Self::parse_session_file(&root, &file, sidecar.as_deref()) {
-                    Ok(parsed) => parsed,
-                    Err(error) => {
+                let check = || snapshot.check_with_missing(missing);
+                if !hooks.should_scan(&snapshot.group) {
+                    if let Err(error) = check() {
                         failures.record(&file, error);
-                        continue;
                     }
-                };
-                if let Err(error) = snapshot.check(&file) {
-                    failures.record(&file, error);
                     continue;
                 }
-                if let Some(mut conversation) = parsed {
-                    root.apply_workspace_rewrite(&mut conversation);
-                    emit_file(conversation)?;
-                    if let Err(error) = snapshot.check(&file) {
-                        failures.record(&file, error);
+                ctx.tick();
+                let parsed = check().and_then(|()| {
+                    let conversation = Self::parse_session_file(&root, &file, sidecar.as_deref())?;
+                    check()?;
+                    Ok(conversation)
+                });
+                match parsed {
+                    Ok(Some(mut conversation)) => {
+                        root.apply_workspace_rewrite(&mut conversation);
+                        emit_file(conversation)?;
+                        match check() {
+                            Ok(()) => hooks.complete(&snapshot.group, 1)?,
+                            Err(error) => failures.record(&file, error),
+                        }
                     }
+                    Ok(None) => {}
+                    Err(error) => failures.record(&file, error),
                 }
             }
         }
-        v3::scan(ctx, &excluded_paths, &mut failures, &mut emit_file)?;
-        exports::scan(ctx, &excluded_paths, &mut failures, &mut emit_file)?;
+        v3::scan(ctx, &excluded_paths, &mut failures, hooks, &mut emit_file)?;
+        exports::scan(ctx, &excluded_paths, &mut failures, hooks, &mut emit_file)?;
         #[cfg(feature = "kiro-sqlite")]
         sqlite::scan(
             ctx,
