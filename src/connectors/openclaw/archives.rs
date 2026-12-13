@@ -3,13 +3,19 @@
 //! Producer contract (including generation suffixes and runtime-only files):
 //! https://github.com/openclaw/openclaw/blob/ec37fc66b11eb589d4844adb670c5ec58aec3989/src/config/sessions/transcript-file-names.ts
 //! https://github.com/openclaw/openclaw/blob/ec37fc66b11eb589d4844adb670c5ec58aec3989/src/config/sessions/session-accessor.sqlite-archive-artifact.ts
+//! https://github.com/openclaw/openclaw/blob/ec37fc66b11eb589d4844adb670c5ec58aec3989/src/config/sessions/archive-compression.ts
 
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
+use super::super::scan::ScanProgressTick;
 use super::super::source_read::BudgetReader;
-use super::super::utils::{MAX_SCAN_FILE_BYTES, dedupe_path_key, file_modified_since};
+use super::super::utils::{dedupe_path_key, file_modified_since};
+
+// Match the producer's streaming archive reader. This bounds decoded work;
+// individual JSONL records keep the independent 100 MiB line limit.
+const MAX_DECODED_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Archive<'a> {
@@ -165,38 +171,63 @@ fn primary_stem(stem: &str) -> bool {
     true
 }
 
-pub(super) fn open(path: &Path, name: TranscriptName<'_>) -> io::Result<Box<dyn BufRead>> {
-    if name.archive.is_none() {
-        return Ok(Box::new(BufReader::new(fs::File::open(path)?)));
-    }
-    open_archive(path, name.compressed, MAX_SCAN_FILE_BYTES)
+pub(super) fn open(
+    path: &Path,
+    name: TranscriptName<'_>,
+    progress_tick: Option<&ScanProgressTick>,
+) -> io::Result<Box<dyn BufRead>> {
+    open_archive(path, name.compressed, MAX_DECODED_ARCHIVE_BYTES, progress_tick)
 }
 
-fn open_archive(path: &Path, compressed: bool, byte_limit: u64) -> io::Result<Box<dyn BufRead>> {
-    let file = BudgetReader::new(fs::File::open(path)?, byte_limit);
+fn open_archive(
+    path: &Path,
+    compressed: bool,
+    decoded_byte_limit: u64,
+    progress_tick: Option<&ScanProgressTick>,
+) -> io::Result<Box<dyn BufRead>> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "OpenClaw transcript is not a regular file",
+        ));
+    }
+    // Plain histories and encoded archives can exceed the old aggregate
+    // 100 MiB cutoff. Bound every handle to its opened length, plus an EOF
+    // probe, so a growing source cannot keep the scanner reading forever.
+    // The caller's SourceSnapshot also fences shrinkage and replacement.
+    let source = BudgetReader::new(file, metadata.len());
     if compressed {
         #[cfg(feature = "openclaw-zstd")]
         {
-            let mut decoder = zstd::stream::read::Decoder::new(file)?;
+            let mut decoder = zstd::stream::read::Decoder::new(source)?;
             // Do not trust a crafted frame's requested allocation. Ordinary
             // level-3 producer archives fit well within this 128 MiB window.
             decoder.window_log_max(27)?;
-            return Ok(Box::new(BufReader::new(BudgetReader::new(
-                decoder, byte_limit,
-            ))));
+            // Count progress on decoded bytes: a highly compressed archive
+            // can take a long time to replay despite a small physical file.
+            return Ok(Box::new(BufReader::new(
+                BudgetReader::new(decoder, decoded_byte_limit).with_progress_tick(progress_tick),
+            )));
         }
         #[cfg(not(feature = "openclaw-zstd"))]
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "compressed OpenClaw archives require the openclaw-zstd feature",
-        ));
+        {
+            let _ = decoded_byte_limit;
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "compressed OpenClaw archives require the openclaw-zstd feature",
+            ));
+        }
     }
-    Ok(Box::new(BufReader::new(file)))
+    Ok(Box::new(BufReader::new(
+        source.with_progress_tick(progress_tick),
+    )))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
+    use std::io::{Read, Write};
 
     use super::*;
 
@@ -237,17 +268,67 @@ mod tests {
     }
 
     #[test]
-    fn archive_reader_checks_eof_at_the_byte_budget() {
+    fn plain_archives_use_the_opened_length_without_a_decoded_limit() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("archive");
-        fs::write(&path, b"exact budget").unwrap();
+        fs::write(&path, b"complete archive").unwrap();
         let mut bytes = Vec::new();
-        open_archive(&path, false, 12)
+        open_archive(&path, false, 1, None)
             .unwrap()
             .read_to_end(&mut bytes)
             .unwrap();
-        assert_eq!(bytes, b"exact budget");
-        let error = open_archive(&path, false, 11)
+        assert_eq!(bytes, b"complete archive");
+    }
+
+    #[test]
+    fn archive_reader_rejects_input_growth_after_opening() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("archive");
+        fs::write(&path, b"original").unwrap();
+        let mut reader = open_archive(&path, false, 1, None).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"appended")
+            .unwrap();
+        let mut bytes = Vec::new();
+        let error = reader.read_to_end(&mut bytes).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(bytes, b"original");
+    }
+
+    #[cfg(feature = "openclaw-zstd")]
+    #[test]
+    fn compressed_archive_decoded_budget_is_independent_of_encoded_size() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("archive.zst");
+        let compressed = zstd::stream::encode_all(&b"x"[..], 3).unwrap();
+        assert!(compressed.len() > 1);
+        fs::write(&path, compressed).unwrap();
+        let mut bytes = Vec::new();
+        open_archive(&path, true, 1, None)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"x");
+    }
+
+    #[cfg(feature = "openclaw-zstd")]
+    #[test]
+    fn compressed_archive_reads_all_frames_with_one_decoded_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("archive.zst");
+        let mut compressed = zstd::stream::encode_all(&b"first\n"[..], 3).unwrap();
+        compressed.extend(zstd::stream::encode_all(&b"second\n"[..], 3).unwrap());
+        fs::write(&path, compressed).unwrap();
+        let mut bytes = Vec::new();
+        open_archive(&path, true, 13, None)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"first\nsecond\n");
+        let error = open_archive(&path, true, 12, None)
             .unwrap()
             .read_to_end(&mut Vec::new())
             .unwrap_err();
@@ -262,7 +343,7 @@ mod tests {
         let bytes = vec![b'x'; 1024];
         let compressed = zstd::stream::encode_all(bytes.as_slice(), 3).unwrap();
         fs::write(&path, &compressed).unwrap();
-        let error = open_archive(&path, true, 128)
+        let error = open_archive(&path, true, 128, None)
             .unwrap()
             .read_to_end(&mut Vec::new())
             .unwrap_err();
@@ -270,7 +351,7 @@ mod tests {
 
         fs::write(&path, &compressed[..compressed.len() - 1]).unwrap();
         assert!(
-            open_archive(&path, true, 2048)
+            open_archive(&path, true, 2048, None)
                 .unwrap()
                 .read_to_end(&mut Vec::new())
                 .is_err()

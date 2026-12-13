@@ -1136,6 +1136,12 @@ A native SQLite session with the same ID does not erase older generations.
 Plain and compressed copies of one generation are deduplicated. Runtime
 trajectories, compaction checkpoints, backups and staging files are excluded.
 
+Plain archives can exceed 100 MiB in aggregate. Compressed archives follow the
+producer's 4 GiB decoded-byte limit, while each JSONL record remains limited
+to 100 MiB. Reads are bounded to the opened file's length, retain the decoder's
+128 MiB window limit, and report progress during long reads. The normalized
+conversation still occupies memory proportional to its retained history.
+
 Archive timestamps refresh renamed histories whose file modification times
 remain old, and exact transcript-file events refresh their selected history.
 Archive reads enforce raw and decoded byte budgets and check the source before

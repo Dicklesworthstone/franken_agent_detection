@@ -78,6 +78,13 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **OpenClaw: retain complete large reset and deletion archives.** Plain
+  archives no longer inherit the 100 MiB aggregate cutoff; compressed archives
+  follow the native 4 GiB decoded-byte ceiling. Bound input to the opened file
+  length, retain per-record and decoder-window limits, and report progress on
+  decoded bytes. Source changes and incomplete frames still fail the source
+  while healthy siblings stream, without issuing failed completion receipts.
+
 - **Bonsai: ingest complete large v4 archives.** Remove the aggregate 100 MiB
   cutoff and project bounded transactions as they are read, so long screenshot
   histories retain their tail, images and usage ledger. Keep physical source

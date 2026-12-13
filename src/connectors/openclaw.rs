@@ -1554,7 +1554,7 @@ impl Connector for OpenClawConnector {
 
                 let parsed = snapshot.and_then(|snapshot| {
                     snapshot.check(&file)?;
-                    let reader = archives::open(&file, name)?;
+                    let reader = archives::open(&file, name, ctx.progress_tick.as_ref())?;
                     let conversation = Self::parse_session_reader(
                         &root.path,
                         &file,
