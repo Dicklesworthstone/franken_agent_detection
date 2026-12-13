@@ -336,7 +336,7 @@ impl OpenCodeConnector {
         let mut seen = HashSet::new();
 
         for root in Self::sqlite_source_roots(ctx) {
-            if !root.path.is_file() || is_zcode_container(&root.path) {
+            if !root.path.is_file() || !can_discover_database(&root.path) {
                 continue;
             }
             let canonical = std::fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
@@ -561,12 +561,9 @@ impl OpenCodeConnector {
         previously_owned_ids: &HashSet<String>,
         native_ids: &mut HashSet<String>,
     ) -> Result<Vec<NormalizedConversation>> {
-        // ZCode shares the v1 table names but its runtime-only user rows and
-        // privacy policy are different. Never claim it as OpenCode, even when
-        // an override or exported fixture names the file `opencode.db`.
-        if sqlite_table_exists(conn, "zcode_database_identity")? {
+        let Some(schema) = OpenCodeSchema::inspect(conn)? else {
             return Ok(Vec::new());
-        }
+        };
 
         // OpenCode 2.0.x keeps its sessions in `session_v2` and their transcripts in
         // `session_message`, next to the 1.x `session`/`message`/`part` tables; a
@@ -574,27 +571,11 @@ impl OpenCodeConnector {
         // 2.x sessions in `session` itself, still with `session_message`
         // transcripts (cass GH #504). `session_v2` rows come first so a migrated
         // session keeps its 2.x metadata when `seen_ids` below drops the 1.x row.
-        let has_session_v2 = sqlite_table_exists(conn, "session_v2")?;
-        let has_session_message = sqlite_table_exists(conn, "session_message")?;
-        let has_session_parts = has_session_message && {
-            let columns: Vec<String> = conn
-                .query_map_collect(r#"PRAGMA table_info("session_part")"#, params![], |row| {
-                    row.get_typed(1)
-                })
-                .context("failed to inspect OpenCode table session_part")?;
-            ["message_id", "ordinal", "data"].iter().all(|name| {
-                columns
-                    .iter()
-                    .any(|column| column.eq_ignore_ascii_case(name))
-            })
-        };
+        // Table names alone do not identify the transcript layout: OpenCode 1.x
+        // also creates `session_message`, without the 2.x `seq` column (#601).
         let mut sessions: Vec<SqliteSession> = Vec::new();
-        if has_session_v2 {
-            sessions.extend(Self::load_sqlite_sessions(conn, "session_v2")?);
-        }
-        // Without 2.x tables the 1.x `session` table is required, as before.
-        if !has_session_v2 || sqlite_table_exists(conn, "session")? {
-            sessions.extend(Self::load_sqlite_sessions(conn, "session")?);
+        for table in &schema.session_tables {
+            sessions.extend(Self::load_sqlite_sessions(conn, table)?);
         }
         native_ids.extend(sessions.iter().map(|session| session.id.clone()));
         if !emit {
@@ -602,8 +583,6 @@ impl OpenCodeConnector {
             // replace an unchanged preferred database's canonical messages.
             return Ok(Vec::new());
         }
-        let has_v1_messages = !has_session_message
-            || (sqlite_table_exists(conn, "message")? && sqlite_table_exists(conn, "part")?);
 
         // #372: on an incremental scan, restrict the (expensive) message/part
         // decode to the sessions that could possibly clear the cutoff, instead
@@ -634,15 +613,15 @@ impl OpenCodeConnector {
                     .collect()
             });
 
-        let mut messages_by_session = if has_v1_messages {
+        let mut messages_by_session = if schema.v1_messages {
             Self::load_sqlite_messages_by_session(conn, keep_session_ids.as_ref(), progress_tick)?
         } else {
             HashMap::new()
         };
-        let mut v2_messages_by_session = if has_session_message {
+        let mut v2_messages_by_session = if schema.v2_messages {
             Self::load_sqlite_v2_messages_by_session(
                 conn,
-                has_session_parts,
+                schema.v2_parts,
                 keep_session_ids.as_ref(),
                 progress_tick,
             )?
@@ -1568,35 +1547,90 @@ fn normalize_opencode_timestamp(ts: Option<i64>) -> Option<i64> {
     })
 }
 
-// Discovery must reject the mixed-content ZCode container before a host can
-// raw-mirror it under the otherwise permitted OpenCode provider policy.
-fn is_zcode_container(path: &Path) -> bool {
-    open_with_flags(
+struct OpenCodeSchema {
+    session_tables: Vec<&'static str>,
+    v1_messages: bool,
+    v2_messages: bool,
+    v2_parts: bool,
+}
+
+impl OpenCodeSchema {
+    /// A readable foreign or unsupported schema is skipped. Failure to inspect
+    /// the schema or read admitted rows means the scan is incomplete.
+    fn inspect(conn: &Connection) -> Result<Option<Self>> {
+        const SESSION: &[&str] = &[
+            "id",
+            "project_id",
+            "title",
+            "directory",
+            "time_created",
+            "time_updated",
+        ];
+
+        fn columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
+            conn.query_map_collect(
+                &format!(r#"PRAGMA table_info("{table}")"#),
+                params![],
+                |row| row.get_typed(1),
+            )
+            .with_context(|| format!("failed to inspect OpenCode table {table}"))
+        }
+
+        fn contains(columns: &[String], required: &[&str]) -> bool {
+            required
+                .iter()
+                .all(|name| columns.iter().any(|col| col.eq_ignore_ascii_case(name)))
+        }
+
+        // ZCode shares 1.x table names but has a separate raw-mirroring policy.
+        if !columns(conn, "zcode_database_identity")?.is_empty() {
+            return Ok(None);
+        }
+        let mut session_tables = Vec::new();
+        for table in ["session_v2", "session"] {
+            if contains(&columns(conn, table)?, SESSION) {
+                session_tables.push(table);
+            }
+        }
+        if session_tables.is_empty() {
+            return Ok(None);
+        }
+        let v1_messages = contains(
+            &columns(conn, "message")?,
+            &["id", "session_id", "data", "time_created"],
+        ) && contains(&columns(conn, "part")?, &["message_id", "data"]);
+        let v2_messages = contains(
+            &columns(conn, "session_message")?,
+            &["id", "session_id", "type", "seq", "data", "time_created"],
+        );
+        let v2_parts = v2_messages
+            && contains(
+                &columns(conn, "session_part")?,
+                &["message_id", "ordinal", "data"],
+            );
+        Ok((v1_messages || v2_messages).then_some(Self {
+            session_tables,
+            v1_messages,
+            v2_messages,
+            v2_parts,
+        }))
+    }
+}
+
+fn can_discover_database(path: &Path) -> bool {
+    let Ok(conn) = open_with_flags(
         path.to_string_lossy().as_ref(),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .ok()
-    .and_then(|connection| sqlite_table_exists(&connection, "zcode_database_identity").ok())
-    // A failed probe cannot prove this container safe to raw-mirror.
-    .unwrap_or(true)
+    ) else {
+        return false;
+    };
+    matches!(conn.read_transaction(OpenCodeSchema::inspect), Ok(Some(_)))
 }
 
 fn sqlite_sidecar_path(database: &Path, suffix: &str) -> PathBuf {
     let mut path = database.as_os_str().to_os_string();
     path.push(suffix);
     PathBuf::from(path)
-}
-
-/// Whether `table` exists: `PRAGMA table_info` returns no rows for a missing table.
-fn sqlite_table_exists(conn: &Connection, table: &str) -> Result<bool> {
-    let columns = conn
-        .query_map_collect(
-            &format!("PRAGMA table_info(\"{table}\")"),
-            params![],
-            |_row| Ok(()),
-        )
-        .with_context(|| format!("failed to check for OpenCode table {table}"))?;
-    Ok(!columns.is_empty())
 }
 
 /// Role, author and indexable text of one OpenCode 2.x `session_message` row,
@@ -3740,6 +3774,97 @@ mod tests {
         .unwrap();
 
         db_path
+    }
+
+    /// OpenCode 1.14.48 creates this table before the 2.x `seq` migration.
+    fn add_unsequenced_session_message(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE session_message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                type TEXT NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL,
+                FOREIGN KEY (session_id) REFERENCES session(id) ON DELETE CASCADE
+            );",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn sqlite_v1_unsequenced_session_message_uses_legacy_transcript() {
+        let dir = TempDir::new().unwrap();
+        let db_path = create_test_sqlite_db(dir.path());
+        let conn = open_test_connection(&db_path);
+        add_unsequenced_session_message(&conn);
+        drop(conn);
+
+        // Even an empty 1.x store used to fail while preparing SELECT seq.
+        assert!(can_discover_database(&db_path));
+        assert!(
+            OpenCodeConnector::extract_from_sqlite(&db_path, None, None)
+                .unwrap()
+                .is_empty()
+        );
+
+        let conn = open_test_connection(&db_path);
+        conn.execute("INSERT INTO session (id) VALUES ('legacy')")
+            .unwrap();
+        insert_v1_text_message(&conn, "legacy", "msg-1", "user", "legacy question");
+        insert_v1_text_message(&conn, "legacy", "msg-2", "assistant", "legacy answer");
+        conn.execute(
+            "INSERT INTO session_message VALUES (
+                'early-message', 'legacy', 'user', 1700000000000, 1700000000000,
+                '{\"text\":\"must not replace the legacy transcript\"}'
+            )",
+        )
+        .unwrap();
+        drop(conn);
+        let before = fs::read(&db_path).unwrap();
+
+        let conversations = OpenCodeConnector::extract_from_sqlite(&db_path, None, None).unwrap();
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].metadata["opencode_schema"], "v1");
+        assert_eq!(conversations[0].messages.len(), 2);
+        assert_eq!(conversations[0].messages[0].content, "legacy question");
+        assert_eq!(conversations[0].messages[1].content, "legacy answer");
+        assert_eq!(fs::read(&db_path).unwrap(), before);
+    }
+
+    #[test]
+    fn sqlite_unsupported_transcript_schema_is_not_discovered_or_queried() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("opencode.db");
+        let conn = open_test_connection(&db_path);
+        conn.execute_batch(
+            "CREATE TABLE session (
+                id TEXT PRIMARY KEY,
+                project_id TEXT,
+                title TEXT,
+                directory TEXT,
+                time_created INTEGER,
+                time_updated INTEGER
+            );",
+        )
+        .unwrap();
+        add_unsequenced_session_message(&conn);
+        drop(conn);
+
+        // With neither a sequenced transcript nor message/part, no supported
+        // layout is admitted. A matching filename must not cause a bad query.
+        let ctx = ScanContext::with_roots(
+            PathBuf::new(),
+            vec![ScanRoot::remote(
+                db_path,
+                crate::types::Origin::remote("fixture"),
+                None,
+            )],
+            None,
+        );
+        let connector = OpenCodeConnector::new();
+        assert!(connector.discover_source_files(&ctx).unwrap().is_empty());
+        assert!(connector.scan(&ctx).unwrap().is_empty());
     }
 
     #[test]
