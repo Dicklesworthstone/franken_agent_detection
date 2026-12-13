@@ -1038,6 +1038,12 @@ turns. Tool results retain ordinary JSON arrays, wrapper objects and scalar
 values while excluding nested media payloads; native rich-content arrays
 remain readable text.
 
+Native user and assistant image/file parts also remain searchable as bounded
+attachment placeholders in their original part order. Their MIME type and
+filename, when valid, appear with the original part index in
+`extra.cass.attachments`; encoded bytes and media URLs are not retained.
+Authored text supplies the fallback title ahead of an attachment placeholder.
+
 The native transcript is the active model-context list. Compaction can remove
 earlier turns from that list, so conversations report `history_kind=model_context`
 and `history_complete=false`. Native and legacy stores can be scanned together.

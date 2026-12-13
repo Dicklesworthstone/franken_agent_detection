@@ -78,6 +78,13 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **Grok: retain native image/file-only turns.** Preserve AI-SDK image and
+  file parts as searchable placeholders with bounded MIME/name descriptors and
+  original content indexes, without retaining encoded bytes or attachment URLs.
+  Keep mixed-part order, message/model identity and adjacent tool links. Prefer
+  authored user text for fallback titles while preserving attachment-only
+  sessions and explicitly saved titles.
+
 - **OpenClaw: retain complete large reset and deletion archives.** Plain
   archives no longer inherit the 100 MiB aggregate cutoff; compressed archives
   follow the native 4 GiB decoded-byte ceiling. Bound input to the opened file

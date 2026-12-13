@@ -1,5 +1,7 @@
 //! Normalize the AI-SDK messages in Grok's active model context.
 
+mod attachments;
+
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
@@ -37,49 +39,63 @@ fn generated_context(text: &str) -> bool {
         || text.starts_with("Your conversation was summarized due to context constraints.")
 }
 
+fn user_text(text: &str, has_query: bool, out: &mut Vec<NormalizedMessage>) {
+    if text.trim().is_empty() || environment(text) {
+        return;
+    }
+    let unwrapped = prompt::unwrap(text);
+    let (text, timestamp) = unwrapped.unwrap_or((text, None));
+    if text.trim().is_empty() {
+        return;
+    }
+    let generated = unwrapped.is_none() && generated_context(text);
+    // Harness parts accompanying an authored query are not its content.
+    // Standalone notices and compaction summaries remain searchable with
+    // their generated role, without becoming titles or user prompts.
+    if generated && has_query {
+        return;
+    }
+    let mut msg = message(if generated { "system" } else { "user" }, text.to_owned());
+    msg.created_at = timestamp;
+    if generated {
+        msg.extra = json!({"is_simulated_msg": true, "grok_role": "user"});
+    }
+    out.push(msg);
+}
+
 fn user(content: &Value, out: &mut Vec<NormalizedMessage>) -> Result<()> {
-    let texts: Vec<&str> = match content {
-        Value::String(text) => vec![text],
-        Value::Array(parts) => {
-            let mut texts = Vec::new();
-            for part in parts {
-                match part["type"].as_str() {
-                    Some("text") => texts.push(
-                        part["text"]
-                            .as_str()
-                            .context("invalid Grok user text part")?,
-                    ),
-                    Some("image" | "file") => {}
-                    other => bail!("unsupported Grok user part: {other:?}"),
-                }
-            }
-            texts
+    let parts = match content {
+        Value::String(text) => {
+            user_text(text, false, out);
+            return Ok(());
         }
+        Value::Array(parts) => parts,
         _ => bail!("invalid Grok user content"),
     };
-    let has_query = texts.iter().any(|text| prompt::unwrap(text).is_some());
-    for text in texts {
-        if text.trim().is_empty() || environment(text) {
-            continue;
+    // Validate before emitting and inspect all text parts so a harness notice
+    // stays filtered even when an attachment separates it from the query.
+    let mut has_query = false;
+    for part in parts {
+        match part["type"].as_str() {
+            Some("text") => {
+                let text = part["text"]
+                    .as_str()
+                    .context("invalid Grok user text part")?;
+                has_query |= prompt::unwrap(text).is_some();
+            }
+            Some("image" | "file") => {}
+            other => bail!("unsupported Grok user part: {other:?}"),
         }
-        let unwrapped = prompt::unwrap(text);
-        let (text, timestamp) = unwrapped.unwrap_or((text, None));
-        if text.trim().is_empty() {
-            continue;
+    }
+    for (index, part) in parts.iter().enumerate() {
+        if part["type"] == "text" {
+            let text = part["text"]
+                .as_str()
+                .context("invalid Grok user text part")?;
+            user_text(text, has_query, out);
+        } else if let Some(msg) = attachments::project("user", part, index) {
+            out.push(msg);
         }
-        let generated = unwrapped.is_none() && generated_context(text);
-        // Harness parts accompanying an authored query are not its content.
-        // Standalone notices and compaction summaries remain searchable with
-        // their generated role, without becoming titles or user prompts.
-        if generated && has_query {
-            continue;
-        }
-        let mut msg = message(if generated { "system" } else { "user" }, text.to_owned());
-        msg.created_at = timestamp;
-        if generated {
-            msg.extra = json!({"is_simulated_msg": true, "grok_role": "user"});
-        }
-        out.push(msg);
     }
     Ok(())
 }
@@ -99,7 +115,7 @@ fn assistant(content: &Value, out: &mut Vec<NormalizedMessage>) -> Result<()> {
         }
         return Ok(());
     };
-    for part in parts {
+    for (index, part) in parts.iter().enumerate() {
         match part["type"].as_str() {
             Some(kind @ ("text" | "reasoning")) => {
                 let text = part["text"]
@@ -131,8 +147,12 @@ fn assistant(content: &Value, out: &mut Vec<NormalizedMessage>) -> Result<()> {
                 unwrap_skill_invocations(&mut msg.invocations);
                 out.push(msg);
             }
-            // Binary attachments are not searchable transcript text.
-            Some("image" | "file" | "redacted-reasoning") => {}
+            Some("image" | "file") => {
+                if let Some(msg) = attachments::project("assistant", part, index) {
+                    out.push(msg);
+                }
+            }
+            Some("redacted-reasoning") => {}
             other => bail!("unsupported Grok assistant part: {other:?}"),
         }
     }

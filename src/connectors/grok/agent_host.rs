@@ -278,7 +278,10 @@ fn parse(
         .or_else(|| {
             messages
                 .iter()
-                .find(|message| message.role == "user")?
+                .find(|message| {
+                    message.role == "user" && message.extra["cass"]["attachments"].is_null()
+                })
+                .or_else(|| messages.iter().find(|message| message.role == "user"))?
                 .content
                 .lines()
                 .find(|line| !line.trim().is_empty())
