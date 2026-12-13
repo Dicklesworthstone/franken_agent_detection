@@ -26,6 +26,7 @@ use crate::types::{
 };
 
 mod exports;
+mod media;
 mod subagents;
 mod tool_responses;
 
@@ -525,7 +526,7 @@ impl GeminiConnector {
         Ok(out)
     }
 
-    fn compact_message_extra(raw: &Value) -> Value {
+    fn compact_fields(raw: &Value) -> Value {
         let mut out = serde_json::Map::new();
 
         if let Some(model) = raw
@@ -559,20 +560,24 @@ impl GeminiConnector {
             }
         }
 
-        if let Some(attachments) = raw
-            .get("attachment_refs")
-            .or_else(|| raw.get("attachments"))
-            .cloned()
-        {
-            out.insert("attachments".to_string(), attachments);
-        }
-
         let calls = tool_call_count(raw);
         if calls != 0 {
             out.insert("cass".into(), serde_json::json!({"tool_call_count": calls}));
         }
 
         Value::Object(out)
+    }
+
+    fn compact_message_extra(raw: &Value) -> Value {
+        let mut out = Self::compact_fields(raw);
+        if let Some(attachments) = raw
+            .get("attachment_refs")
+            .or_else(|| raw.get("attachments"))
+            .cloned()
+        {
+            out["attachments"] = attachments;
+        }
+        out
     }
 
     /// `$set.messages` replaces history; embedded header messages only upsert.
@@ -903,7 +908,11 @@ fn append_gemini_call(
 }
 
 fn gemini_content_parts(raw: &Value) -> &[Value] {
-    match raw.get("content") {
+    gemini_parts(raw.get("content"))
+}
+
+fn gemini_parts(value: Option<&Value>) -> &[Value] {
+    match value {
         Some(Value::Array(parts)) => parts,
         Some(part) => std::slice::from_ref(part),
         None => &[],
@@ -938,12 +947,20 @@ pub(super) fn tool_call_count(raw: &Value) -> usize {
     }
 }
 
-fn gemini_part_text(value: &Value) -> String {
+fn gemini_body_text(value: &Value) -> String {
     if value.is_object() {
         super::utils::extract_content_part(value).unwrap_or_default()
     } else {
         flatten_content(value)
     }
+}
+
+// The tool-response classifier also checks displayContent here. An
+// authored media prompt must outrank a model-facing FunctionResponse.
+fn gemini_part_text(value: &Value) -> String {
+    let mut content = gemini_body_text(value);
+    media::label_if_empty(gemini_parts(Some(value)), &mut content);
+    content
 }
 
 /// One native Gemini message can carry only thoughts or tools. Keep its
@@ -958,14 +975,16 @@ fn normalize_gemini_message_content(
     // the model receives (e.g. @file expansion). Use the same authored text
     // as its session browser, without flattening a potentially huge expansion.
     if role == "user"
-        && let Some(display) = raw.get("displayContent").map(gemini_part_text)
-        && !display.trim().is_empty()
+        && let Some(display) = raw.get("displayContent")
     {
-        return (display, Vec::new());
+        let visible = gemini_part_text(display);
+        if !visible.trim().is_empty() || media::has_media(display) {
+            return (visible, Vec::new());
+        }
     }
     if role != "assistant" {
         return (
-            raw.get("content").map(gemini_part_text).unwrap_or_default(),
+            raw.get("content").map(gemini_body_text).unwrap_or_default(),
             Vec::new(),
         );
     }
@@ -1040,7 +1059,7 @@ fn normalize_gemini_message_content(
             }
         }
     } else {
-        let plain = raw.get("content").map(gemini_part_text).unwrap_or_default();
+        let plain = raw.get("content").map(gemini_body_text).unwrap_or_default();
         if content.is_empty() {
             content = plain;
         } else {
@@ -1233,7 +1252,7 @@ fn scan_gemini_with_hooks(
                 if role == "assistant" {
                     seen_responses.clear();
                 }
-                let (role, content_str, invocations, linked_calls) = if let Some((content, ids)) =
+                let (role, mut content, invocations, linked_calls) = if let Some((content, ids)) =
                     tool_responses::project(&item, &mut seen_responses)
                 {
                     ("tool".to_owned(), content, Vec::new(), Some(ids))
@@ -1243,16 +1262,18 @@ fn scan_gemini_with_hooks(
                     (role.to_owned(), content, invocations, None)
                 };
 
-                // Empty text with no readable thoughts or named tools is not a message.
-                if content_str.trim().is_empty() {
+                let media_extra = media::project(&item, &role, &mut content);
+                if content.trim().is_empty() {
                     continue;
                 }
 
-                let mut extra = if compact_message_extra {
-                    GeminiConnector::compact_message_extra(&item)
-                } else {
-                    item
-                };
+                let mut extra = media_extra.unwrap_or_else(|| {
+                    if compact_message_extra {
+                        GeminiConnector::compact_message_extra(&item)
+                    } else {
+                        item
+                    }
+                });
                 if let Some(ids) = linked_calls {
                     if !extra.get("cass").is_some_and(Value::is_object) {
                         extra["cass"] = serde_json::json!({});
@@ -1267,7 +1288,7 @@ fn scan_gemini_with_hooks(
                     role,
                     author: None,
                     created_at: created,
-                    content: content_str,
+                    content,
                     extra,
                     invocations,
                     snippets: Vec::new(),
