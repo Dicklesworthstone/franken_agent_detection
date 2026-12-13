@@ -719,6 +719,80 @@ fn push_tool_results(
     }
 }
 
+/// Project a JSON snapshot entry or SDK event, preserving the owning
+/// subagent on tool results as well as on the parent message.
+fn push_json_message(
+    item: &Value,
+    sdk: bool,
+    skip_children: bool,
+    compact_message_extra: bool,
+    messages: &mut Vec<NormalizedMessage>,
+) -> Option<i64> {
+    let child = if sdk {
+        headless::Child::from_event(item)
+    } else {
+        None
+    };
+    if skip_children && child.is_some() {
+        return None;
+    }
+    let message = item
+        .get("message")
+        .filter(|message| message.is_object())
+        .unwrap_or(item);
+    let role = message
+        .get("role")
+        .or_else(|| item.get("role"))
+        .or_else(|| item.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("agent");
+    let created = item
+        .get("timestamp")
+        .or_else(|| item.get("time"))
+        .and_then(parse_timestamp);
+
+    let content_val = message
+        .get("content")
+        .or_else(|| message.get("text"))
+        .or_else(|| item.get("content"))
+        .or_else(|| item.get("text"));
+    let first = messages.len();
+    push_tool_results(content_val, created, messages);
+    let (content_str, projected_extra) = project_message(item, role, content_val);
+
+    if !content_str.trim().is_empty() {
+        let mut invocations = content_val.map_or_else(Vec::new, |v| {
+            extract_typed_tool_invocations(v, role == "assistant")
+        });
+        unwrap_skill_invocations(&mut invocations);
+
+        messages.push(NormalizedMessage {
+            idx: 0,
+            role: indexed_role(item, role).to_owned(),
+            author: message
+                .get("model")
+                .or_else(|| item.get("model"))
+                .and_then(Value::as_str)
+                .map(String::from),
+            created_at: created,
+            content: content_str,
+            extra: projected_extra.unwrap_or_else(|| {
+                if compact_message_extra {
+                    ClaudeCodeConnector::compact_message_extra(item)
+                } else {
+                    item.clone()
+                }
+            }),
+            invocations,
+            snippets: Vec::new(),
+        });
+    }
+    if let Some(child) = child {
+        child.annotate(&mut messages[first..]);
+    }
+    created
+}
+
 /// Widen a conversation's `[started_at, ended_at]` bounds to cover `created`.
 fn widen_time_bounds(
     started_at: &mut Option<i64>,
@@ -857,7 +931,10 @@ fn scan_claude_with_readers<R: BufRead>(
                     }
                 };
 
-                for value_res in JsonlLines::new(reader).flat_map(|line_res| {
+                let mut lines = JsonlLines::new(reader);
+                let mut stream_header = None;
+                let mut at_start = true;
+                for value_res in lines.by_ref().flat_map(|line_res| {
                     let (records, error) = match line_res {
                         Ok(line) => (Some(parse_jsonl_line(&line)), None),
                         Err(error) => (None, Some(error)),
@@ -872,6 +949,16 @@ fn scan_claude_with_readers<R: BufRead>(
                             continue 'sources;
                         }
                     };
+                    if at_start {
+                        if headless::Stream::prelude(&val) {
+                            continue;
+                        }
+                        if headless::Stream::starts(&val) {
+                            stream_header = Some(val);
+                            break;
+                        }
+                        at_start = false;
+                    }
                     // A loose Pi transcript can be renamed and explicitly selected
                     // outside its store. Its session header owns the following
                     // generic `message` envelopes, even in a Claude-named file.
@@ -990,6 +1077,31 @@ fn scan_claude_with_readers<R: BufRead>(
                         snippets: Vec::new(),
                     });
                 }
+                if let Some(header) = stream_header {
+                    let run = match headless::Stream::read(
+                        header,
+                        lines.reject_invalid_utf8(),
+                        skip,
+                        compact_message_extra,
+                    ) {
+                        Ok(Some(run)) => run,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            read_failures.record(&path, error.into());
+                            continue;
+                        }
+                    };
+                    source_kind = "claude_code_headless";
+                    session_id = Some(run.id);
+                    if let Some(init) = run.init {
+                        workspace = init["cwd"].as_str().map(PathBuf::from);
+                        permission_mode = init["permissionMode"].as_str().map(str::to_owned);
+                    }
+                    messages = run.messages;
+                    started_at = run.started_at;
+                    ended_at = run.ended_at;
+                    headless_result = Some(run.metadata);
+                }
                 crate::types::reindex_messages(&mut messages);
             } else {
                 let content_string = match read_json(&path) {
@@ -1061,79 +1173,14 @@ fn scan_claude_with_readers<R: BufRead>(
                         if output.as_ref().is_some_and(|run| !run.is_message(item)) {
                             continue;
                         }
-                        let child = output
-                            .as_ref()
-                            .and_then(|_| headless::Child::from_event(item));
-                        if skip && child.is_some() {
-                            continue;
-                        }
-                        let message = item
-                            .get("message")
-                            .filter(|message| message.is_object())
-                            .unwrap_or(item);
-                        let role = message
-                            .get("role")
-                            .or_else(|| item.get("role"))
-                            .or_else(|| item.get("type"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("agent");
-                        let created = item
-                            .get("timestamp")
-                            .or_else(|| item.get("time"))
-                            .and_then(parse_timestamp);
-
-                        started_at = match (started_at, created) {
-                            (Some(curr), Some(ts)) => Some(curr.min(ts)),
-                            (None, Some(ts)) => Some(ts),
-                            (other, None) => other,
-                        };
-                        ended_at = match (ended_at, created) {
-                            (Some(curr), Some(ts)) => Some(curr.max(ts)),
-                            (None, Some(ts)) => Some(ts),
-                            (Some(curr), None) => Some(curr),
-                            (None, None) => None,
-                        };
-
-                        let content_val = message
-                            .get("content")
-                            .or_else(|| message.get("text"))
-                            .or_else(|| item.get("content"))
-                            .or_else(|| item.get("text"));
-                        let first = messages.len();
-                        push_tool_results(content_val, created, &mut messages);
-                        let (content_str, projected_extra) =
-                            project_message(item, role, content_val);
-
-                        if !content_str.trim().is_empty() {
-                            let mut invocations = content_val.map_or_else(Vec::new, |v| {
-                                extract_typed_tool_invocations(v, role == "assistant")
-                            });
-                            unwrap_skill_invocations(&mut invocations);
-
-                            messages.push(NormalizedMessage {
-                                idx: 0,
-                                role: indexed_role(item, role).to_owned(),
-                                author: message
-                                    .get("model")
-                                    .or_else(|| item.get("model"))
-                                    .and_then(Value::as_str)
-                                    .map(String::from),
-                                created_at: created,
-                                content: content_str,
-                                extra: if let Some(extra) = projected_extra {
-                                    extra
-                                } else if compact_message_extra {
-                                    ClaudeCodeConnector::compact_message_extra(item)
-                                } else {
-                                    item.clone()
-                                },
-                                invocations,
-                                snippets: Vec::new(),
-                            });
-                        }
-                        if let Some(child) = child {
-                            child.annotate(&mut messages[first..]);
-                        }
+                        let created = push_json_message(
+                            item,
+                            output.is_some(),
+                            skip,
+                            compact_message_extra,
+                            &mut messages,
+                        );
+                        widen_time_bounds(&mut started_at, &mut ended_at, created);
                     }
                 }
                 if let Some(run) = &output {

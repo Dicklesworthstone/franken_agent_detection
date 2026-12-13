@@ -1,5 +1,7 @@
 //! Claude's print-mode JSON is a result envelope or, with verbose enabled,
 //! the run's SDK envelopes followed by that same result (claude-code#84784).
+use std::io;
+
 use serde_json::{Map, Value, json};
 
 use super::{NormalizedMessage, parse_timestamp};
@@ -54,9 +56,9 @@ impl<'a> Output<'a> {
         {
             return None;
         }
-        let init = events.iter().find(|event| {
-            event["type"] == "system" && event["subtype"] == "init" && event["session_id"] == id
-        });
+        let init = events
+            .iter()
+            .find(|event| is_init(event) && event["session_id"] == id);
         Some(Self {
             events,
             id,
@@ -66,9 +68,7 @@ impl<'a> Output<'a> {
     }
 
     pub(super) fn is_message(&self, event: &Value) -> bool {
-        matches!(event["type"].as_str(), Some("user" | "assistant"))
-            && event["session_id"] == self.id
-            && event["message"].is_object()
+        is_message(event, self.id)
     }
 
     pub(super) fn metadata(&self) -> Value {
@@ -96,13 +96,6 @@ impl<'a> Output<'a> {
     }
 
     pub(super) fn finish(&self, messages: &mut Vec<NormalizedMessage>) {
-        let subtype = self.result["subtype"].as_str().unwrap_or_default();
-        let failed =
-            self.result["is_error"].as_bool() == Some(true) || subtype.starts_with("error_");
-        let before = messages.len();
-        let answer = self.result["result"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty());
         let last_text = self
             .events
             .iter()
@@ -113,6 +106,17 @@ impl<'a> Output<'a> {
                     && event["parent_tool_use_id"].is_null()
             })
             .and_then(|event| event.pointer("/message/content"));
+        self.finish_with_last(messages, last_text);
+    }
+
+    fn finish_with_last(&self, messages: &mut Vec<NormalizedMessage>, last_text: Option<&Value>) {
+        let subtype = self.result["subtype"].as_str().unwrap_or_default();
+        let failed =
+            self.result["is_error"].as_bool() == Some(true) || subtype.starts_with("error_");
+        let before = messages.len();
+        let answer = self.result["result"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty());
         let duplicates_answer = |answer: &str| match last_text {
             Some(Value::String(text)) => text.trim() == answer.trim(),
             Some(Value::Array(blocks)) => {
@@ -182,5 +186,125 @@ impl<'a> Output<'a> {
                 snippets: Vec::new(),
             });
         }
+    }
+}
+
+fn is_message(event: &Value, id: &str) -> bool {
+    matches!(event["type"].as_str(), Some("user" | "assistant"))
+        && event["session_id"] == id
+        && event["message"].is_object()
+}
+
+fn is_init(event: &Value) -> bool {
+    event["type"] == "system" && event["subtype"] == "init"
+}
+
+/// The stream-json format emits the same SDK envelopes as the verbose
+/// array. Keep only the init, the final root reply's content for deduplication,
+/// and the terminal result in addition to projected messages.
+pub(super) struct Stream {
+    pub(super) id: String,
+    pub(super) init: Option<Value>,
+    pub(super) metadata: Value,
+    pub(super) messages: Vec<NormalizedMessage>,
+    pub(super) started_at: Option<i64>,
+    pub(super) ended_at: Option<i64>,
+}
+
+impl Stream {
+    /// Session-start hooks can precede init. They are telemetry and do not
+    /// supply the session identity, a working directory or searchable text.
+    pub(super) fn prelude(event: &Value) -> bool {
+        event.get("sessionId").is_none()
+            && event["type"] == "system"
+            && matches!(
+                event["subtype"].as_str(),
+                Some("hook_started" | "hook_response")
+            )
+    }
+
+    /// Native project transcripts use camelCase sessionId and can contain
+    /// unrelated system events. Only claim the start of a capture.
+    pub(super) fn starts(event: &Value) -> bool {
+        event.get("sessionId").is_none()
+            && event.get("session_id").is_some()
+            && (is_init(event) || event["type"] == "result")
+    }
+
+    pub(super) fn read(
+        first: Value,
+        lines: impl Iterator<Item = io::Result<String>>,
+        skip_children: bool,
+        compact: bool,
+    ) -> io::Result<Option<Self>> {
+        let Some(id) = first["session_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return Ok(None);
+        };
+        let id = id.to_owned();
+        let (init, mut result) = if is_init(&first) {
+            (Some(first), None)
+        } else {
+            (None, Some(first))
+        };
+        let mut last_text = None;
+        let mut messages = Vec::new();
+        let mut started_at = None;
+        let mut ended_at = None;
+        for line in lines {
+            let line = line?;
+            let trimmed = line.trim_start_matches('\u{feff}').trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // A second run or any torn record after the terminal envelope
+            // precludes certifying this file as one completed capture.
+            if result.is_some() {
+                return Ok(None);
+            }
+            let Ok(mut event) = serde_json::from_str::<Value>(trimmed) else {
+                return Ok(None);
+            };
+            if !event.is_object() || is_init(&event) {
+                return Ok(None);
+            }
+            if event["type"] == "result" {
+                result = Some(event);
+                continue;
+            }
+            if !is_message(&event, &id) {
+                continue;
+            }
+            let created =
+                super::push_json_message(&event, true, skip_children, compact, &mut messages);
+            super::widen_time_bounds(&mut started_at, &mut ended_at, created);
+            if event["type"] == "assistant" && event["parent_tool_use_id"].is_null() {
+                last_text = event.pointer_mut("/message/content").map(Value::take);
+            }
+        }
+
+        // A live stream may already contain useful text, but only the
+        // matching result proves this capture has finished.
+        let Some(result) = result else {
+            return Ok(None);
+        };
+        let Some(mut run) = Output::parse(&result).filter(|run| run.id == id) else {
+            return Ok(None);
+        };
+        run.init = init.as_ref();
+        run.finish_with_last(&mut messages, last_text.as_ref());
+        let metadata = run.metadata();
+        let result_time = result.get("timestamp").and_then(parse_timestamp);
+        super::widen_time_bounds(&mut started_at, &mut ended_at, result_time);
+        Ok(Some(Self {
+            id,
+            init,
+            metadata,
+            messages,
+            started_at,
+            ended_at,
+        }))
     }
 }
