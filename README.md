@@ -231,6 +231,38 @@ nonblank identifiers must not be merged under a shared default key.
 Compaction retains the model, usage, tool-call count, and existing attachment
 metadata without retaining the raw message content a second time.
 
+For conversation-level accounting, `summarize_conversation_usage(&conversation)`
+returns separate `api` and `estimated` token totals. It counts a Claude
+reply/request pair once, across raw and compact records and connector aliases.
+The latest usable value of each counter wins: partial updates keep earlier
+buckets, while explicit zero and downward corrections replace earlier values.
+A reply with measured usage also covers its content blocks without counters.
+Missing, blank or non-string identity fields leave records independent.
+
+Producer-suppressed rows contribute neither usage nor estimates. Signed ledger
+adjustments, including Bonsai refunds, remain signed. Unknown counters remain
+`None`, explicit zero remains `Some(0)`, and integer overflow is returned as an
+error. `TokenTotals::total_tokens()` sums the four additive buckets; thinking
+tokens remain a separately reported subset. The summary's record counts explain
+how many observations were measured, estimated, suppressed, duplicate or
+unmeasured.
+
+```rust
+use franken_agent_detection::{NormalizedConversation, summarize_conversation_usage};
+
+fn show_usage(conversation: &NormalizedConversation) -> anyhow::Result<()> {
+    let usage = summarize_conversation_usage(conversation)?;
+    println!("Recorded API tokens: {:?}", usage.api.total_tokens()?);
+    println!("Content estimate: {:?}", usage.estimated.total_tokens()?);
+    Ok(())
+}
+```
+
+Content estimates are not additional billable API calls. Keep them separate
+from recorded usage, and do not add conversation-wide metadata totals to the
+message summary. A conversation can span several models; this API makes no
+single-model attribution.
+
 Beyond `scan`:
 
 | API | Purpose |

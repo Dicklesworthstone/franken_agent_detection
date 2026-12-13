@@ -623,22 +623,26 @@ pub fn extract_claude_code_tokens(extra: &Value) -> ExtractedTokenUsage {
     let usage_block = compact_usage.or_else(|| message.get("usage"));
     let input_tokens = usage_block
         .and_then(|u| u.get("input_tokens"))
-        .and_then(Value::as_i64);
+        .and_then(Value::as_i64)
+        .filter(|count| *count >= 0);
     let output_tokens = usage_block
         .and_then(|u| u.get("output_tokens"))
-        .and_then(Value::as_i64);
+        .and_then(Value::as_i64)
+        .filter(|count| *count >= 0);
     let cache_read_tokens = usage_block
         .and_then(|u| {
             u.get("cache_read_tokens")
                 .or_else(|| u.get("cache_read_input_tokens"))
         })
-        .and_then(Value::as_i64);
+        .and_then(Value::as_i64)
+        .filter(|count| *count >= 0);
     let cache_creation_tokens = usage_block
         .and_then(|u| {
             u.get("cache_creation_tokens")
                 .or_else(|| u.get("cache_creation_input_tokens"))
         })
-        .and_then(Value::as_i64);
+        .and_then(Value::as_i64)
+        .filter(|count| *count >= 0);
     let service_tier = usage_block
         .and_then(|u| u.get("service_tier"))
         .and_then(|v| v.as_str())
