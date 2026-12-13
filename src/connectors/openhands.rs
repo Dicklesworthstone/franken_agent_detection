@@ -47,14 +47,14 @@ mod trajectory;
 mod v0;
 
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
-use super::source_read::SourceSnapshot;
+use super::source_read::GroupSnapshot;
 use super::utils::{
     dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded,
     read_capped, unwrap_skill_invocations,
 };
 use super::{
-    Connector, file_modified_since, flatten_content, franken_detection_for_connector,
-    parse_timestamp,
+    Connector, SourceGroupHooks, file_modified_since, flatten_content,
+    franken_detection_for_connector, parse_timestamp,
 };
 use crate::types::{
     DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
@@ -716,7 +716,7 @@ fn attach_observation_to_action(
 /// A new event or head update changes the branch even when old files are intact.
 struct ConversationSnapshot {
     events: Vec<PathBuf>,
-    files: Vec<(PathBuf, SourceSnapshot)>,
+    files: GroupSnapshot,
     base_state: Option<PathBuf>,
 }
 
@@ -732,11 +732,7 @@ impl ConversationSnapshot {
                 true,
             )
             .with_fs_metadata();
-            files.push((
-                path.clone(),
-                SourceSnapshot::capture(&source)
-                    .with_context(|| format!("snapshot OpenHands source {}", path.display()))?,
-            ));
+            files.push(source);
         }
         // Freeze only the metadata path admitted by the contributing inputs.
         // A flat exact/event-directory copy cannot acquire container metadata.
@@ -750,23 +746,17 @@ impl ConversationSnapshot {
                 false,
             )
             .with_fs_metadata();
-            let snapshot = SourceSnapshot::capture(&source)
-                .with_context(|| format!("snapshot OpenHands source {}", state.display()))?;
-            files.push((state.clone(), snapshot));
+            files.push(source);
         }
         Ok(Self {
             events: events.to_vec(),
-            files,
+            files: GroupSnapshot::capture(files)?,
             base_state,
         })
     }
 
     fn check(&self, selected: &ConversationSelection, excluded_paths: &[PathBuf]) -> Result<()> {
-        for (path, snapshot) in &self.files {
-            snapshot
-                .check(path)
-                .with_context(|| format!("check OpenHands source {}", path.display()))?;
-        }
+        self.files.check()?;
         // Re-enumerate the admitted selection, not its logical conversation
         // directory: merged exact copies monitor only their selected fragments,
         // while a directory copy must detect newly added event files. Repeating
@@ -1173,6 +1163,7 @@ fn parse_conversation(
 
 fn scan_openhands_with_callback(
     ctx: &ScanContext,
+    hooks: &mut SourceGroupHooks<'_>,
     on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
 ) -> Result<()> {
     let excluded_paths = excluded_scan_paths_from_env()?;
@@ -1192,16 +1183,20 @@ fn scan_openhands_with_callback(
                 let Some(event_files) = event_files else {
                     return Ok(None);
                 };
-                let snapshot = ConversationSnapshot::capture(&selected, &event_files);
+                let snapshot = ConversationSnapshot::capture(&selected, &event_files)?;
+                if !hooks.should_scan(&snapshot.files.group) {
+                    // A host predicate may itself change event membership.
+                    snapshot.check(&selected, &excluded_paths)?;
+                    return Ok(None);
+                }
                 ctx.tick();
-                let snapshot = snapshot?;
                 snapshot.check(&selected, &excluded_paths)?;
                 let conversation =
                     parse_conversation(&selected, &event_files, snapshot.base_state.as_deref())?;
                 snapshot.check(&selected, &excluded_paths)?;
                 Ok(conversation.map(|conversation| (conversation, snapshot)))
             });
-        let result = match parsed {
+        match parsed {
             Ok(Some((conversation, snapshot))) => {
                 // A callback error takes precedence over a deferred source
                 // error and stops traversal immediately.
@@ -1211,23 +1206,26 @@ fn scan_openhands_with_callback(
                         selected.directory.display()
                     )
                 })?;
-                snapshot.check(&selected, &excluded_paths)
+                if let Err(error) = snapshot.check(&selected, &excluded_paths) {
+                    record_failure(&selected.directory, error);
+                    continue;
+                }
+                hooks.complete(&snapshot.files.group, 1)?;
             }
-            Ok(None) => Ok(()),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result {
-            record_failure(&selected.directory, error);
+            Ok(None) => {}
+            Err(error) => record_failure(&selected.directory, error),
         }
     }
     for selected in trajectory::selections(ctx, &excluded_paths) {
         let path = &selected.source.source_path;
-        match selected.read(ctx) {
+        match selected.read(ctx, hooks) {
             Ok(Some((conversation, snapshot))) => {
                 on_conversation(conversation)
                     .with_context(|| format!("emit OpenHands trajectory {}", path.display()))?;
                 if let Err(error) = selected.check(&snapshot) {
                     record_failure(path, error);
+                } else {
+                    hooks.complete(&snapshot.group, 1)?;
                 }
             }
             Ok(None) => {}
@@ -1292,7 +1290,9 @@ fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
 
     for selected in trajectory::selections(ctx, &excluded_paths) {
         if !seen.contains(&dedupe_path_key(&selected.source.source_path))
-            && selected.read(ctx)?.is_some()
+            && selected
+                .read(ctx, &mut SourceGroupHooks::default())?
+                .is_some()
         {
             out.push(selected.source);
         }
@@ -1334,7 +1334,20 @@ impl Connector for OpenHandsConnector {
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
-        scan_openhands_with_callback(ctx, on_conversation)
+        self.scan_with_source_groups(ctx, &mut SourceGroupHooks::default(), on_conversation)
+    }
+
+    fn supports_source_groups(&self) -> bool {
+        true
+    }
+
+    fn scan_with_source_groups(
+        &self,
+        ctx: &ScanContext,
+        hooks: &mut SourceGroupHooks<'_>,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
+        scan_openhands_with_callback(ctx, hooks, on_conversation)
     }
 }
 

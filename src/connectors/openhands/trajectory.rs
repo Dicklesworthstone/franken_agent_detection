@@ -17,8 +17,9 @@ use super::super::source_read::{BudgetReader, json_read_error};
 use super::super::utils::MAX_SCAN_FILE_BYTES;
 use super::v0::Timeline;
 use super::{
-    DiscoveredSourceFile, DiscoveredSourceRole, NormalizedConversation, OpenHandsConnector,
-    ScanContext, ScanRoot, SourceSnapshot, dedupe_path_key, file_modified_since, path_is_excluded,
+    DiscoveredSourceFile, DiscoveredSourceRole, GroupSnapshot, NormalizedConversation,
+    OpenHandsConnector, ScanContext, ScanRoot, SourceGroupHooks, dedupe_path_key,
+    file_modified_since, path_is_excluded,
 };
 
 pub(super) struct Selection {
@@ -27,22 +28,29 @@ pub(super) struct Selection {
 }
 
 impl Selection {
-    pub(super) fn check(&self, snapshot: &SourceSnapshot) -> Result<()> {
+    pub(super) fn check(&self, snapshot: &GroupSnapshot) -> Result<()> {
         let path = &self.source.source_path;
         if self.root.mirrored_source_path.is_some()
             && self.root.mirrored_file().as_ref() != Some(path)
         {
             bail!("OpenHands trajectory mirror changed during scanning; retry required");
         }
-        snapshot.check(path)
+        snapshot.check()
     }
 
     pub(super) fn read(
         &self,
         ctx: &ScanContext,
-    ) -> Result<Option<(NormalizedConversation, SourceSnapshot)>> {
+        hooks: &mut SourceGroupHooks<'_>,
+    ) -> Result<Option<(NormalizedConversation, GroupSnapshot)>> {
         let path = &self.source.source_path;
-        let snapshot = SourceSnapshot::capture(&self.source)?;
+        let snapshot = GroupSnapshot::capture(vec![self.source.clone()])?;
+        // Explicit exports can have arbitrary names. Offer the candidate
+        // before decoding it, but only a validated trajectory can complete.
+        if !hooks.should_scan(&snapshot.group) {
+            self.check(&snapshot)?;
+            return Ok(None);
+        }
         ctx.tick();
         self.check(&snapshot)?;
         if self
