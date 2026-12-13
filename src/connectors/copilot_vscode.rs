@@ -70,10 +70,12 @@ use std::fs;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
+use anyhow::{Context, Result};
 use serde_json::{Map, Value};
 
 use super::jsonl::JsonlLines;
-use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanRoot};
+use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
+use super::source_read::{SourceFailures, SourceSnapshot};
 use super::utils::{MAX_SCAN_FILE_BYTES, open_capped_reader, path_is_excluded, read_capped};
 use super::{file_modified_since, parse_timestamp};
 use crate::types::{
@@ -509,22 +511,15 @@ fn apply_push(
 /// inapplicable interior entries are skipped-and-logged.
 pub fn replay_append_log(content: &str, path: &Path) -> Option<Value> {
     replay_append_log_reader(std::io::Cursor::new(content.as_bytes()), path)
+        .ok()
+        .flatten()
 }
 
-pub fn replay_append_log_reader(reader: impl BufRead, path: &Path) -> Option<Value> {
+pub fn replay_append_log_reader(reader: impl BufRead, path: &Path) -> Result<Option<Value>> {
     let mut lines: Vec<String> = Vec::new();
     for line_res in JsonlLines::with_byte_limit(reader, MAX_SCAN_FILE_BYTES) {
-        let line = match line_res {
-            Ok(line) => line,
-            Err(err) => {
-                tracing::warn!(
-                    transcript = %path.display(),
-                    error = %err,
-                    "copilot: aborting append-log replay after mid-stream I/O error"
-                );
-                return None;
-            }
-        };
+        let line = line_res
+            .with_context(|| format!("read copilot append-log transcript {}", path.display()))?;
         let trimmed = line.trim_start_matches('\u{feff}').trim();
         if !trimmed.is_empty() {
             lines.push(trimmed.to_string());
@@ -603,7 +598,7 @@ pub fn replay_append_log_reader(reader: impl BufRead, path: &Path) -> Option<Val
         }
     }
 
-    state
+    Ok(state)
 }
 
 // ---------------------------------------------------------------------------
@@ -1387,10 +1382,12 @@ fn collect_sources(bases: &[ScanRoot]) -> Vec<(ScanRoot, NativeSource)> {
     out
 }
 
-fn parse_source(
-    source: &NativeSource,
-    seen_sessions: &mut HashSet<String>,
-) -> Vec<NormalizedConversation> {
+struct NativeConversation {
+    conversation: NormalizedConversation,
+    dedupe_key: Option<String>,
+}
+
+fn parse_source(source: &NativeSource) -> Result<Vec<NativeConversation>> {
     let workspace = source
         .workspace_dir
         .as_deref()
@@ -1398,21 +1395,14 @@ fn parse_source(
 
     let sessions: Vec<Value> = match source.format {
         NativeFormat::FlatJson => {
-            // Append-log sessions grow monotonically (base64 screenshots
-            // embed per turn); enforce the project's 100MB scan cap.
-            let Some(raw) = read_capped(&source.path).unwrap_or_else(|err| {
-                tracing::warn!(
-                    source = %source.path.display(),
-                    error = %err,
-                    "copilot: unreadable native chat session file"
-                );
-                None
-            }) else {
+            let Some(raw) = read_capped(&source.path)
+                .with_context(|| format!("read copilot session {}", source.path.display()))?
+            else {
                 tracing::warn!(
                     source = %source.path.display(),
                     "copilot: native chat session exceeds the scan size cap; skipping"
                 );
-                return Vec::new();
+                return Ok(Vec::new());
             };
             match serde_json::from_str::<Value>(&raw) {
                 Ok(session) => vec![session],
@@ -1422,28 +1412,23 @@ fn parse_source(
                         error = %err,
                         "copilot: skipping malformed native chat session file"
                     );
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
             }
         }
         NativeFormat::AppendLog => {
-            let Some(reader) = open_capped_reader(&source.path).unwrap_or_else(|err| {
-                tracing::warn!(
-                    source = %source.path.display(),
-                    error = %err,
-                    "copilot: unreadable native chat session file"
-                );
-                None
-            }) else {
+            let Some(reader) = open_capped_reader(&source.path)
+                .with_context(|| format!("open copilot append log {}", source.path.display()))?
+            else {
                 tracing::warn!(
                     source = %source.path.display(),
                     "copilot: append-log session exceeds the scan size cap; skipping"
                 );
-                return Vec::new();
+                return Ok(Vec::new());
             };
-            match replay_append_log_reader(reader, &source.path) {
+            match replay_append_log_reader(reader, &source.path)? {
                 Some(session) => vec![session],
-                None => return Vec::new(),
+                None => return Ok(Vec::new()),
             }
         }
         NativeFormat::StateDb => sessions_from_state_db(&source.path),
@@ -1456,10 +1441,8 @@ fn parse_source(
         else {
             continue;
         };
-        // Deduplicate by session id across generations, migration copies, and
-        // restored backups. A state-db row without a sessionId has no stable
-        // identity (its "external id" would be the shared file stem), so it is
-        // emitted without participating in dedupe.
+        // A state-db row without a sessionId has no stable identity; its
+        // file-stem fallback is shared by every row in that database.
         let dedupe_key = match source.format {
             NativeFormat::StateDb => session
                 .get("sessionId")
@@ -1467,51 +1450,118 @@ fn parse_source(
                 .map(String::from),
             NativeFormat::FlatJson | NativeFormat::AppendLog => conversation.external_id.clone(),
         };
-        if let Some(key) = dedupe_key {
-            if !seen_sessions.insert(key) {
+        out.push(NativeConversation {
+            conversation,
+            dedupe_key,
+        });
+    }
+    Ok(out)
+}
+
+/// File-backed sessions must remain the same source through parsing and
+/// delivery. A live SQLite database has its own transaction/WAL semantics and
+/// must not be compared as an immutable file snapshot.
+fn source_snapshot(root: &ScanRoot, source: &NativeSource) -> Result<Option<SourceSnapshot>> {
+    if source.format == NativeFormat::StateDb {
+        return Ok(None);
+    }
+    let observed = DiscoveredSourceFile::new(
+        "copilot",
+        root,
+        source.path.clone(),
+        DiscoveredSourceRole::PrimarySessionLog,
+        true,
+    )
+    .with_fs_metadata();
+    SourceSnapshot::capture(&observed).map(Some)
+}
+
+/// Parse and deliver one native source at a time. Selected-source failures are
+/// reported after healthy siblings; consumer failures stop reading at once.
+pub fn scan_native_with_callback(
+    bases: &[ScanRoot],
+    ctx: &ScanContext,
+    excluded_paths: &[PathBuf],
+    on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+) -> Result<()> {
+    let mut seen_files = HashSet::new();
+    // Select freshness and ownership before any callback can mutate a later
+    // source. A subsequently missing selected file is a retry, not a skip.
+    let sources: Vec<_> = collect_sources(bases)
+        .into_iter()
+        .filter(|(root, source)| {
+            !path_is_excluded(&root.path, excluded_paths)
+                && !path_is_excluded(&source.path, excluded_paths)
+                && !source
+                    .workspace_dir
+                    .as_deref()
+                    .is_some_and(|dir| path_is_excluded(dir, excluded_paths))
+                && seen_files.insert(source_path_key(&source.path))
+                && file_modified_since(&source.path, ctx.since_ts)
+        })
+        .collect();
+    let mut seen_sessions = HashSet::new();
+    let mut failures = SourceFailures::default();
+
+    for (root, source) in sources {
+        let snapshot = match source_snapshot(&root, &source) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                failures.record(&source.path, error);
                 continue;
             }
-        }
-        out.push(conversation);
-    }
-    out
-}
-
-/// Scan every native source reachable from `bases`, deduplicating session ids
-/// across storage generations and duplicated trees.
-pub fn scan_native(bases: &[ScanRoot], since_ts: Option<i64>) -> Vec<NormalizedConversation> {
-    scan_native_with_exclusions(bases, since_ts, &[])
-}
-
-pub fn scan_native_with_exclusions(
-    bases: &[ScanRoot],
-    since_ts: Option<i64>,
-    excluded_paths: &[PathBuf],
-) -> Vec<NormalizedConversation> {
-    let mut seen_files: HashSet<PathBuf> = HashSet::new();
-    let mut seen_sessions: HashSet<String> = HashSet::new();
-    let mut out = Vec::new();
-    for (root, source) in collect_sources(bases) {
-        if path_is_excluded(&root.path, excluded_paths)
-            || path_is_excluded(&source.path, excluded_paths)
-            || source
-                .workspace_dir
-                .as_deref()
-                .is_some_and(|dir| path_is_excluded(dir, excluded_paths))
+        };
+        // Capture before the liveness callback, which can run host code.
+        ctx.tick();
+        let parsed = (|| {
+            if let Some(snapshot) = &snapshot {
+                snapshot.check(&source.path)?;
+            }
+            let conversations = parse_source(&source)?;
+            if let Some(snapshot) = &snapshot {
+                snapshot.check(&source.path)?;
+            }
+            Ok::<_, anyhow::Error>(conversations)
+        })();
+        let conversations = match parsed {
+            Ok(conversations) => conversations,
+            Err(error) => {
+                failures.record(&source.path, error);
+                continue;
+            }
+        };
+        for NativeConversation {
+            mut conversation,
+            dedupe_key,
+        } in conversations
         {
-            continue;
-        }
-        if !seen_files.insert(source_path_key(&source.path)) {
-            continue;
-        }
-        if !file_modified_since(&source.path, since_ts) {
-            continue;
-        }
-        for mut conv in parse_source(&source, &mut seen_sessions) {
-            root.apply_workspace_rewrite(&mut conv);
-            out.push(conv);
+            // Reserve only a successfully reconstructed source's identities.
+            // An unreadable generation must not suppress a healthy fallback.
+            if dedupe_key.is_some_and(|key| !seen_sessions.insert(key)) {
+                continue;
+            }
+            root.apply_workspace_rewrite(&mut conversation);
+            on_conversation(conversation)?;
+            if let Some(snapshot) = &snapshot
+                && let Err(error) = snapshot.check(&source.path)
+            {
+                failures.record(&source.path, error);
+                break;
+            }
         }
     }
+    failures.finish("copilot")
+}
+
+#[cfg(test)]
+fn scan_native(bases: &[ScanRoot], since_ts: Option<i64>) -> Vec<NormalizedConversation> {
+    let ctx = ScanContext::local_default(PathBuf::new(), since_ts);
+    let mut out = Vec::new();
+    scan_native_with_callback(bases, &ctx, &[], &mut |conversation| {
+        out.push(conversation);
+        Ok(())
+    })
+    .expect("native fixture scan should succeed");
     out
 }
 
@@ -2241,6 +2291,7 @@ mod tests {
             Cursor::new(bytes.clone()),
             Path::new("/tmp/append-utf8.jsonl"),
         )
+        .expect("corrupt UTF-8 should not fail the source read")
         .expect("corrupt UTF-8 line should be skipped without dropping valid append log");
         assert_eq!(
             state.get("customTitle").and_then(Value::as_str),
@@ -2250,9 +2301,12 @@ mod tests {
         let failing = FailingAfterPrefixReader {
             prefix: Cursor::new(bytes),
         };
-        assert!(
-            replay_append_log_reader(failing, Path::new("/tmp/append-utf8.jsonl")).is_none(),
-            "mid-stream I/O error must discard partial append-log state"
+        let error = replay_append_log_reader(failing, Path::new("/tmp/append-utf8.jsonl"))
+            .expect_err("mid-stream I/O error must discard partial append-log state");
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::Other
         );
+        assert!(format!("{error:#}").contains("simulated mid-stream I/O error"));
     }
 }

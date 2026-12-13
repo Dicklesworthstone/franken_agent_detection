@@ -996,28 +996,20 @@ impl CopilotConnector {
             }
         }
 
-        // Native VS Code chat-session stores (issue #16) are the primary
-        // history surface and are advertised by discover_sources — they
-        // must be SCANNED too. Previously scan_native had zero production
-        // callers: every native conversation was invisible to scan() while
-        // discovery flagged its files required_for_reconstruction.
-        let native_conversations = copilot_vscode::scan_native_with_exclusions(
+        // Native histories stream source by source. Preserve extension-store
+        // ownership when the same session also exists as a native transcript.
+        copilot_vscode::scan_native_with_callback(
             &Self::native_scan_bases(ctx),
-            ctx.since_ts,
+            ctx,
             &excluded_paths,
-        );
-
-        // Cross-surface dedupe by external id: a session present both as a
-        // native entry and as an extension-store export emits once (the
-        // extension copy is scanned first, matching discovery order).
-        for conversation in native_conversations {
-            ctx.tick();
-            match conversation.external_id.as_ref() {
-                Some(id) if !seen_surface_ids.insert(id.clone()) => continue,
-                _ => {}
-            }
-            on_conversation(conversation)?;
-        }
+            &mut |conversation| {
+                match conversation.external_id.as_ref() {
+                    Some(id) if !seen_surface_ids.insert(id.clone()) => return Ok(()),
+                    _ => {}
+                }
+                on_conversation(conversation)
+            },
+        )?;
 
         Ok(())
     }

@@ -163,6 +163,13 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Copilot: stream native VS Code file sessions and report read failures.**
+  Deliver each selected source before reading later histories. Retain failures
+  from missing, unreadable or changing JSON/append-log files while streaming
+  healthy siblings, with immediate consumer cancellation. Reserve duplicate
+  session IDs only after reconstruction and snapshot validation succeed; keep
+  generation priority, workspace mappings and intentional format skips.
+
 - **MiniMax Code: retry changes during the final delivery.** Keep the original
   manifest and transcript observations through each consumer callback, then
   recheck both files and the runtime catalog, including previously absent

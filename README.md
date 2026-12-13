@@ -300,6 +300,11 @@ discovery use the same ownership split. Supplied VS Code session files and
 native store containers remain scoped to that location, including empty or
 missing stores; they do not fall back to unrelated live histories.
 
+Native VS Code sessions are delivered one source at a time. A file read failure
+or a file change during reading or delivery requires a retry after healthy
+siblings have streamed; callback errors stop immediately. Generation priority,
+extension/native deduplication, and workspace rewriting remain in effect.
+
 Copilot CLI Chronicle logs use `session.start.data.sessionId` for conversation
 identity and `data.context.cwd` for the initial workspace. Envelope event IDs
 remain in message metadata. Native tool completions retain detailed output,
