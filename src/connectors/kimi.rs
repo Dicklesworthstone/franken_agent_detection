@@ -34,8 +34,10 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use super::jsonl::JsonlLines;
-use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
-use super::source_read::{SourceFailures, SourceSnapshot};
+use super::scan::{
+    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceGroupHooks,
+};
+use super::source_read::{GroupSnapshot, SourceFailures};
 use super::utils::{
     excluded_scan_paths_from_env, path_is_excluded, read_capped, unwrap_skill_invocations,
 };
@@ -402,59 +404,49 @@ impl Connector for KimiConnector {
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
+        self.scan_with_source_groups(ctx, &mut SourceGroupHooks::default(), on_conversation)
+    }
+
+    fn supports_source_groups(&self) -> bool {
+        true
+    }
+
+    fn scan_with_source_groups(
+        &self,
+        ctx: &ScanContext,
+        hooks: &mut SourceGroupHooks<'_>,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut failures = SourceFailures::default();
         for source in Self::selected_sources(ctx, &excluded_paths) {
-            let snapshots = std::iter::once((
-                source.wire_path.as_path(),
-                DiscoveredSourceRole::PrimarySessionLog,
-                true,
-            ))
-            .chain(
-                source
-                    .state_path
-                    .as_deref()
-                    .map(|path| (path, DiscoveredSourceRole::MetadataSidecar, false)),
-            )
-            .map(|(path, role, required)| {
-                let discovered = DiscoveredSourceFile::new(
-                    "kimi",
-                    &source.root,
-                    path.to_owned(),
-                    role,
-                    required,
-                )
-                .with_fs_metadata();
-                SourceSnapshot::capture(&discovered).map(|snapshot| (path, snapshot))
-            })
-            .collect::<Result<Vec<_>>>();
+            let snapshot = GroupSnapshot::transcript(
+                "kimi",
+                &source.root,
+                &source.wire_path,
+                source.state_path.as_deref(),
+            );
             let missing_state = state_path_for_wire(&source.wire_path).filter(|path| {
                 source.state_path.is_none()
                     && !path_is_excluded(path, &excluded_paths)
                     && state_is_in_scope(&source.root, path)
             });
-            ctx.tick();
-            let snapshots = match snapshots {
-                Ok(snapshots) => snapshots,
+            let snapshot = match snapshot {
+                Ok(snapshot) => snapshot,
                 Err(error) => {
+                    ctx.tick();
                     failures.record(&source.wire_path, error);
                     continue;
                 }
             };
-            let check = || -> Result<()> {
-                for (path, snapshot) in &snapshots {
-                    snapshot
-                        .check(path)
-                        .with_context(|| format!("check Kimi source {}", path.display()))?;
+            let check = || snapshot.check_with_missing(missing_state.as_deref());
+            if !hooks.should_scan(&snapshot.group) {
+                if let Err(error) = check() {
+                    failures.record(&source.wire_path, error);
                 }
-                if missing_state.as_ref().is_some_and(|path| path.is_file()) {
-                    return Err(std::io::Error::other(
-                        "Kimi state appeared during scanning; retry required",
-                    )
-                    .into());
-                }
-                Ok(())
-            };
+                continue;
+            }
+            ctx.tick();
             let parsed = check()
                 .and_then(|()| {
                     let state = read_kimi_state(source.state_path.as_deref())?;
@@ -473,8 +465,9 @@ impl Connector for KimiConnector {
                 Ok(Some(mut conversation)) => {
                     source.root.apply_workspace_rewrite(&mut conversation);
                     on_conversation(conversation)?;
-                    if let Err(error) = check() {
-                        failures.record(&source.wire_path, error);
+                    match check() {
+                        Ok(()) => hooks.complete(&snapshot.group, 1)?,
+                        Err(error) => failures.record(&source.wire_path, error),
                     }
                 }
                 Ok(None) => {}

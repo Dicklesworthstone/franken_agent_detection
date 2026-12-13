@@ -377,7 +377,8 @@ impl ScanContext {
 }
 
 /// Connector-declared role for a file used during source reconstruction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DiscoveredSourceRole {
     /// Main conversation log or message container.
     PrimarySessionLog,
@@ -400,7 +401,7 @@ impl DiscoveredSourceRole {
 }
 
 /// A file a connector is about to consume or consult while building sessions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DiscoveredSourceFile {
     pub provider_slug: String,
     pub scan_root: PathBuf,
@@ -469,6 +470,55 @@ impl DiscoveredSourceFile {
                 .and_then(|duration| i64::try_from(duration.as_millis()).ok())
         });
         size_now != self.size_bytes || mtime_now != self.modified_at_ms
+    }
+}
+
+/// All inputs selected together to reconstruct one or more conversations.
+///
+/// Persist the whole value from the completion hook and compare by equality
+/// with the next candidate. This detects membership changes (including the
+/// first appearance or deletion of an optional sidecar) as well as changes
+/// to individual files. Revisions include native timestamp precision and,
+/// on Unix, inode and change time. They are metadata observations, not hashes.
+///
+/// Scope saved values to the same connector version and scan configuration
+/// (including workspace rewrites, mirror layout and environment options).
+/// A full enumeration with `since_ts: None` is needed to detect deletions
+/// without an explicit file event.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SourceGroup {
+    /// Ordered reconstruction inputs, starting with the primary transcript
+    /// or first event. Shared metadata belongs to each group that reads it.
+    pub files: Vec<DiscoveredSourceFile>,
+    pub(super) revisions: Vec<super::source_read::SourceRevision>,
+}
+
+/// Optional host callbacks for [`super::Connector::scan_with_source_groups`].
+/// A skipped group receives no completion. A completion error stops traversal.
+#[derive(Default)]
+pub struct SourceGroupHooks<'a> {
+    /// Called before parsing. Return false only for a matching saved group.
+    /// Explicit candidates can still turn out to be unrelated file formats.
+    pub should_scan_group: Option<&'a mut dyn FnMut(&SourceGroup) -> bool>,
+    /// Called after all conversations have been accepted and the group
+    /// rechecked. The second argument counts conversations delivered.
+    #[allow(clippy::type_complexity)]
+    pub on_group_complete: Option<&'a mut dyn FnMut(&SourceGroup, usize) -> anyhow::Result<()>>,
+}
+
+impl SourceGroupHooks<'_> {
+    /// Select a group, defaulting to a full scan.
+    pub fn should_scan(&mut self, group: &SourceGroup) -> bool {
+        self.should_scan_group
+            .as_mut()
+            .is_none_or(|predicate| predicate(group))
+    }
+
+    /// Notify the host of a successfully delivered group.
+    pub fn complete(&mut self, group: &SourceGroup, count: usize) -> anyhow::Result<()> {
+        self.on_group_complete
+            .as_mut()
+            .map_or_else(|| Ok(()), |sink| sink(group, count))
     }
 }
 

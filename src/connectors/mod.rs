@@ -94,7 +94,7 @@ mod conformance_tests;
 pub use path_trie::PathTrie;
 pub use scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanProgressTick, ScanRoot,
-    SourceCompletion, SourceScanHooks,
+    SourceCompletion, SourceGroup, SourceGroupHooks, SourceScanHooks,
 };
 pub use token_extraction::{
     ExtractedTokenUsage, ModelInfo, TokenDataSource, estimate_tokens_from_content,
@@ -162,6 +162,27 @@ pub trait Connector {
             on_conversation(conversation)?;
         }
         Ok(())
+    }
+
+    /// Whether this connector offers pre-parse decisions on complete groups
+    /// of inputs, including optional metadata and newly added fragments.
+    fn supports_source_groups(&self) -> bool {
+        false
+    }
+
+    /// Stream with opt-in group checkpoints. Unlike single-file boundaries,
+    /// both hooks receive the entire current set of reconstruction inputs.
+    /// No completion is issued for an empty, failed or changed group. Consumer
+    /// and completion errors abort immediately. Unsupported connectors stream
+    /// normally without consulting either hook.
+    fn scan_with_source_groups(
+        &self,
+        ctx: &ScanContext,
+        hooks: &mut SourceGroupHooks<'_>,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let _ = hooks;
+        self.scan_with_callback(ctx, on_conversation)
     }
 
     /// Whether `scan_with_source_boundaries()` emits trustworthy per-source

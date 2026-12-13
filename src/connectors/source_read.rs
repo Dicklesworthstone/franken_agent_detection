@@ -7,7 +7,7 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result};
 
-use super::DiscoveredSourceFile;
+use super::{DiscoveredSourceFile, DiscoveredSourceRole, ScanRoot, SourceGroup};
 
 /// Keep the full filesystem observation privately; the public resume identity
 /// intentionally retains its existing millisecond precision and API shape.
@@ -40,6 +40,121 @@ impl SourceSnapshot {
             || !same_identity(&self.metadata, &current)
         {
             return Err(changed_source());
+        }
+        Ok(())
+    }
+}
+
+/// Persist the same high-resolution identity used for in-flight checks.
+/// Size and the display timestamp already live in the discovered file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct SourceRevision {
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    unix_identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
+}
+
+impl SourceRevision {
+    fn from_metadata(metadata: &Metadata) -> io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Ok(Self {
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            unix_identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+            #[cfg(not(unix))]
+            created: metadata.created().ok(),
+        })
+    }
+}
+
+/// Validate the same file identities before parsing and after delivery.
+/// Connectors additionally check the membership of their selected set.
+pub(super) struct GroupSnapshot {
+    pub(super) group: SourceGroup,
+    snapshots: Vec<SourceSnapshot>,
+}
+
+impl GroupSnapshot {
+    pub(super) fn capture(files: Vec<DiscoveredSourceFile>) -> Result<Self> {
+        let mut snapshots = Vec::with_capacity(files.len());
+        let mut revisions = Vec::with_capacity(files.len());
+        for file in &files {
+            let snapshot = SourceSnapshot::capture(file)
+                .with_context(|| format!("snapshot source {}", file.source_path.display()))?;
+            revisions.push(SourceRevision::from_metadata(&snapshot.metadata)?);
+            snapshots.push(snapshot);
+        }
+        Ok(Self {
+            group: SourceGroup { files, revisions },
+            snapshots,
+        })
+    }
+
+    pub(super) fn transcript(
+        provider: &str,
+        root: &ScanRoot,
+        path: &Path,
+        metadata: Option<&Path>,
+    ) -> Result<Self> {
+        let mut files = vec![
+            DiscoveredSourceFile::new(
+                provider,
+                root,
+                path.to_owned(),
+                DiscoveredSourceRole::PrimarySessionLog,
+                true,
+            )
+            .with_fs_metadata(),
+        ];
+        if let Some(path) = metadata {
+            files.push(
+                DiscoveredSourceFile::new(
+                    provider,
+                    root,
+                    path.to_owned(),
+                    DiscoveredSourceRole::MetadataSidecar,
+                    false,
+                )
+                .with_fs_metadata(),
+            );
+        }
+        Self::capture(files)
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        for (file, snapshot) in self.group.files.iter().zip(&self.snapshots) {
+            snapshot
+                .check(&file.source_path)
+                .with_context(|| format!("check source {}", file.source_path.display()))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_with_missing(&self, missing: Option<&Path>) -> Result<()> {
+        self.check()?;
+        if let Some(path) = missing {
+            match fs::metadata(path) {
+                Ok(metadata) if metadata.is_file() => {
+                    return Err(changed_source().context(format!(
+                        "metadata appeared during scanning: {}",
+                        path.display()
+                    )));
+                }
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(error)
+                        .with_context(|| format!("check metadata {}", path.display()));
+                }
+                _ => {}
+            }
         }
         Ok(())
     }

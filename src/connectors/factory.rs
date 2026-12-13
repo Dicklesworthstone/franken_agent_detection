@@ -25,8 +25,10 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use super::jsonl::JsonlLines;
-use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
-use super::source_read::{SourceFailures, SourceSnapshot};
+use super::scan::{
+    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceGroupHooks,
+};
+use super::source_read::{GroupSnapshot, SourceFailures};
 use super::utils::{
     dedupe_path_key, env_var_nonempty, excluded_scan_paths_from_env, path_is_excluded,
 };
@@ -281,6 +283,19 @@ impl Connector for FactoryConnector {
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
+        self.scan_with_source_groups(ctx, &mut SourceGroupHooks::default(), on_conversation)
+    }
+
+    fn supports_source_groups(&self) -> bool {
+        true
+    }
+
+    fn scan_with_source_groups(
+        &self,
+        ctx: &ScanContext,
+        hooks: &mut SourceGroupHooks<'_>,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let roots = Self::source_roots(ctx);
         if roots.is_empty() {
@@ -298,7 +313,7 @@ impl Connector for FactoryConnector {
                 continue;
             }
 
-            for path in Self::session_files(&root.path) {
+            'sessions: for path in Self::session_files(&root.path) {
                 if path_is_excluded(&path, &excluded_paths) {
                     continue;
                 }
@@ -313,55 +328,29 @@ impl Connector for FactoryConnector {
 
                 // Capture before the host tick: it can run arbitrary code,
                 // including removing or replacing a selected source.
-                let snapshots = std::iter::once((
-                    path.as_path(),
-                    DiscoveredSourceRole::PrimarySessionLog,
-                    true,
-                ))
-                .chain(
-                    settings
-                        .as_deref()
-                        .map(|path| (path, DiscoveredSourceRole::MetadataSidecar, false)),
-                )
-                .map(|(path, role, required)| {
-                    let source = DiscoveredSourceFile::new(
-                        "factory",
-                        &root,
-                        path.to_owned(),
-                        role,
-                        required,
-                    )
-                    .with_fs_metadata();
-                    SourceSnapshot::capture(&source).map(|snapshot| (path, snapshot))
-                })
-                .collect::<Result<Vec<_>>>();
+                let snapshot =
+                    GroupSnapshot::transcript("factory", &root, &path, settings.as_deref());
                 let candidate = path.with_extension("settings.json");
                 let missing_settings = (!Self::is_result_file(&path)
                     && settings.is_none()
                     && !path_is_excluded(&candidate, &excluded_paths))
                 .then_some(candidate);
-                ctx.tick();
-                let snapshots = match snapshots {
-                    Ok(snapshots) => snapshots,
+                let snapshot = match snapshot {
+                    Ok(snapshot) => snapshot,
                     Err(error) => {
+                        ctx.tick();
                         failures.record(&path, error);
                         continue;
                     }
                 };
-                let check = || -> Result<()> {
-                    for (path, snapshot) in &snapshots {
-                        snapshot
-                            .check(path)
-                            .with_context(|| format!("check Factory source {}", path.display()))?;
+                let check = || snapshot.check_with_missing(missing_settings.as_deref());
+                if !hooks.should_scan(&snapshot.group) {
+                    if let Err(error) = check() {
+                        failures.record(&path, error);
                     }
-                    if missing_settings.as_ref().is_some_and(|path| path.is_file()) {
-                        return Err(std::io::Error::other(
-                            "Factory settings appeared during scanning; retry required",
-                        )
-                        .into());
-                    }
-                    Ok(())
-                };
+                    continue;
+                }
+                ctx.tick();
                 let parsed = check()
                     .and_then(|()| {
                         if Self::is_result_file(&path) {
@@ -380,14 +369,18 @@ impl Connector for FactoryConnector {
                     });
                 match parsed {
                     Ok(conversations) => {
+                        let count = conversations.len();
                         for mut conv in conversations {
                             conv.metadata["origin"] = serde_json::json!(root.origin);
                             root.apply_workspace_rewrite(&mut conv);
                             on_conversation(conv)?;
                             if let Err(error) = check() {
                                 failures.record(&path, error);
-                                break;
+                                continue 'sessions;
                             }
+                        }
+                        if count > 0 {
+                            hooks.complete(&snapshot.group, count)?;
                         }
                     }
                     Err(error) => failures.record(&path, error),
