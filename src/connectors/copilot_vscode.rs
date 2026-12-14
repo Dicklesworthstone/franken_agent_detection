@@ -84,6 +84,7 @@ use crate::types::{
 
 use crate::copilot_roots::PRODUCT_DIRS;
 
+mod request_attachments;
 mod workspace;
 
 /// Store labels carried into conversation metadata.
@@ -1152,6 +1153,7 @@ pub fn session_to_conversation(
         .filter(|name| !name.trim().is_empty());
 
     let mut messages: Vec<NormalizedMessage> = Vec::new();
+    let mut first_prompt_title = None;
     for request in session
         .get("requests")
         .and_then(Value::as_array)
@@ -1172,28 +1174,45 @@ pub fn session_to_conversation(
             ended_at = Some(ended_at.map_or(t, |e| e.max(t)));
         }
 
-        let user_text = request
-            .get("message")
-            .filter(|_| request.get("requestHiddenFromTranscript") != Some(&Value::Bool(true)))
-            .map(request_text)
-            .unwrap_or_default();
-        if !user_text.trim().is_empty() {
-            let mut extra = Map::new();
-            if let Some(id) = request.get("requestId").and_then(Value::as_str) {
-                extra.insert("request_id".to_string(), Value::String(id.to_string()));
+        if request.get("requestHiddenFromTranscript") != Some(&Value::Bool(true)) {
+            let mut user_text = request.get("message").map(request_text).unwrap_or_default();
+            if first_prompt_title.is_none() && !user_text.trim().is_empty() {
+                first_prompt_title = Some(
+                    user_text
+                        .trim()
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(120)
+                        .collect::<String>(),
+                );
             }
-            messages.push(NormalizedMessage {
-                idx: 0,
-                role: "user".to_string(),
-                author: requester
-                    .map(String::from)
-                    .or_else(|| Some("user".to_string())),
-                created_at: ts,
-                content: user_text,
-                extra: Value::Object(extra),
-                invocations: Vec::new(),
-                snippets: Vec::new(),
-            });
+            let attachments = request_attachments::append(request, &mut user_text);
+            if !user_text.trim().is_empty() {
+                let mut extra = Map::new();
+                if let Some(id) = request.get("requestId").and_then(Value::as_str) {
+                    extra.insert("request_id".to_string(), Value::String(id.to_string()));
+                }
+                if !attachments.is_empty() {
+                    extra.insert(
+                        "cass".to_string(),
+                        serde_json::json!({"attachments": attachments}),
+                    );
+                }
+                messages.push(NormalizedMessage {
+                    idx: 0,
+                    role: "user".to_string(),
+                    author: requester
+                        .map(String::from)
+                        .or_else(|| Some("user".to_string())),
+                    created_at: ts,
+                    content: user_text,
+                    extra: Value::Object(extra),
+                    invocations: Vec::new(),
+                    snippets: Vec::new(),
+                });
+            }
         }
 
         messages.extend(response_messages(request, ts));
@@ -1211,7 +1230,10 @@ pub fn session_to_conversation(
         ended_at = started_at;
     }
 
-    let title = explicit_title.or_else(|| {
+    // An earlier attachment-only request must not displace the first authored
+    // prompt as the fallback title. Attachment labels remain a useful fallback
+    // when the entire session consists of attachments.
+    let title = explicit_title.or(first_prompt_title).or_else(|| {
         messages.iter().find(|m| m.role == "user").map(|m| {
             m.content
                 .lines()

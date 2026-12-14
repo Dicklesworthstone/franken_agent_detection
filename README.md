@@ -379,6 +379,16 @@ Each record retains its 100 MiB limit, the opened file length bounds the read,
 and long reads report progress. Flat JSON snapshots retain their whole-document
 size limit.
 
+Native VS Code requests retain explicit image, file, directory and pasted-code
+attachments from `variableData.variables`, including attachment-only prompts.
+Searchable placeholders and compact `extra.cass.attachments` descriptors keep
+the native variable order and index; pasted code appears once in the message.
+Binary payloads, resource values, URLs and provider metadata are not copied.
+Omitted-context markers distinguish saved user attachments from context sent
+to the model. Hidden requests remain hidden, and fallback titles prefer the
+first authored prompt over earlier attachment-only turns. The same projection
+applies to JSON sessions, replayed append logs and enabled legacy SQLite stores.
+
 Copilot CLI Chronicle logs use `session.start.data.sessionId` for conversation
 identity and `data.context.cwd` for the initial workspace. Envelope event IDs
 remain in message metadata. Native tool completions retain detailed output,

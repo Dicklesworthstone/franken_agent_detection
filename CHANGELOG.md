@@ -78,6 +78,13 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **Copilot: retain native request attachments and attachment-only turns.**
+  Project explicit image/file/directory descriptors and pasted code from
+  `variableData.variables` across shared native session readers. Preserve
+  original variable indexes, request attribution and omission status without
+  copying binary/resource payloads. Respect hidden prompts and turns, retain
+  authored-prompt title priority, and keep compact searchable metadata.
+
 - **Kimi: retain delegated Python agent histories.** Project native
   `SubagentEvent` envelopes into the parent timeline with bounded agent
   lineage and independent step accounting. Preserve child prompts, reasoning,
