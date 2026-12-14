@@ -8,6 +8,7 @@
 
 mod codex_exec;
 mod collect;
+mod page;
 mod project;
 
 use std::cell::Cell;
@@ -33,6 +34,10 @@ use crate::types::NormalizedMessage;
 use project::{Projection, ProjectionLimit, Projector};
 
 pub use collect::{CollectedImportedConversations, ImportedConversation};
+pub use page::{
+    NORMALIZED_CURSOR_VERSION, NormalizedPageOptions, NormalizedTranscriptCursor,
+    NormalizedTranscriptPage, stream_normalized_jsonl_file_page, stream_normalized_jsonl_page,
+};
 
 /// Incremented when projection semantics or normalized replay keys change.
 pub const NORMALIZER_VERSION: u32 = 1;
@@ -52,7 +57,7 @@ pub enum NativeTranscriptFormat {
 
 /// Read limits apply per selected source. Message limits also bound native
 /// fan-out: a JSON row can contain several tool results and a parent message.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedImportOptions {
     pub format: NativeTranscriptFormat,
     pub transcript: TranscriptOptions,
@@ -250,6 +255,7 @@ impl FileGuard {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct Session {
     next_index: i64,
     span: TranscriptSpan,

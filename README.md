@@ -1648,6 +1648,70 @@ native projection before they can emit normalized completion outcomes. Codex
 rollout usage revisions and Prime's branch ancestry require their native
 reconstruction semantics; the exec profile does not stand in for those formats.
 
+### Resumable immutable imports
+
+`transcript::normalized::stream_normalized_jsonl_page` normalizes one physical-line
+page from an immutable `Read + Seek` snapshot.
+`stream_normalized_jsonl_file_page` provides the same contract for one exact
+selected file, including native filesystem revision checks. Both return a
+`NormalizedTranscriptPage` with cumulative coverage and an optional serializable
+`NormalizedTranscriptCursor`. They support all three native profiles above and
+resume without reparsing the accepted prefix.
+
+```rust
+use std::io::Cursor;
+use franken_agent_detection::transcript::{
+    TranscriptIdentity, TranscriptSource, TranscriptStatus,
+    normalized::{NormalizedPageOptions, stream_normalized_jsonl_page},
+};
+
+let source = TranscriptSource {
+    identity: TranscriptIdentity {
+        provider: "claude_code".into(),
+        principal_id: "selected-account".into(),
+        source_id: "selected-archive".into(),
+        revision: "immutable-snapshot-1".into(),
+        provider_version: "unknown".into(),
+    },
+    workspace: None,
+};
+let bytes = concat!(
+    r#"{"type":"user","message":{"role":"user","content":"Hello"}}"#, "\n",
+    r#"{"type":"assistant","message":{"role":"assistant","content":"Hi"}}"#, "\n",
+);
+let mut reader = Cursor::new(bytes.as_bytes());
+let options = NormalizedPageOptions { lines_per_page: 1, ..Default::default() };
+let first = stream_normalized_jsonl_page(
+    &mut reader, &source, options, None, &mut |_| Ok(()),
+)?;
+let saved = serde_json::to_vec(first.continuation.as_ref().unwrap())?;
+let cursor = serde_json::from_slice(&saved)?;
+let last = stream_normalized_jsonl_page(
+    &mut reader, &source, options, Some(&cursor), &mut |_| Ok(()),
+)?;
+assert_eq!(last.outcome.status, TranscriptStatus::Complete);
+assert_eq!(last.outcome.messages_emitted, 2);
+assert!(last.continuation.is_none());
+# Ok::<(), anyhow::Error>(())
+```
+
+Native cursors preserve per-session message indices, Claude SDK initialization,
+model and result-deduplication state, and Codex item identities and unfinished
+snapshots. Page boundaries do not finalize incomplete captures or flush pending
+Codex items. Final EOF output retains the same ordered messages, observations,
+gaps, byte provenance and replay keys as a one-shot import. Framing, message,
+session, native-item and retained-byte budgets remain cumulative.
+
+Commit accepted events and their cursor together only after the page call returns
+successfully. Consumer cancellation returns no new cursor and leaves the supplied
+checkpoint unchanged, allowing a retry with the same replay keys. A clean page
+boundary reports `Limited` without adding a loss gap; a hard limit, source change
+or read failure has no continuation. Source identity, workspace, all options and
+cursor/normalizer versions must match on resumption. Reader and file cursors are
+not interchangeable. The serialized native cursor can retain transcript content;
+keep it in trusted caller-owned storage and protect it like the selected source.
+Its `Debug` representation omits that content.
+
 `stream_jsonl_page` accepts an immutable `Read + Seek` snapshot and a separate
 physical-line page budget. `stream_jsonl_file_page` reads one exact selected file
 with the same page contract. Both return a `TranscriptPage` containing an outcome

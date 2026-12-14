@@ -224,6 +224,17 @@ pub fn stream_jsonl_page<R: Read + Seek>(
     cursor: Option<&TranscriptCursor>,
     on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
 ) -> Result<TranscriptPage> {
+    stream_jsonl_page_controlled(reader, source, options, cursor, &mut || false, on_event)
+}
+
+pub(super) fn stream_jsonl_page_controlled<R: Read + Seek>(
+    reader: &mut R,
+    source: &TranscriptSource,
+    options: TranscriptPageOptions,
+    cursor: Option<&TranscriptCursor>,
+    stop: &mut dyn FnMut() -> bool,
+    on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
+) -> Result<TranscriptPage> {
     validate_request(source, options)?;
     let snapshot_length = reader.seek(SeekFrom::End(0))?;
     let position = resume_position(source, options, cursor, snapshot_length, None)?;
@@ -238,6 +249,8 @@ pub fn stream_jsonl_page<R: Read + Seek>(
             snapshot_length,
         },
         &mut || Ok(()),
+        stop,
+        true,
         on_event,
     )?;
     Ok(finish_page(source, options, snapshot_length, None, result))
@@ -295,6 +308,17 @@ pub fn stream_jsonl_file_page(
     cursor: Option<&TranscriptCursor>,
     on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
 ) -> Result<TranscriptPage> {
+    stream_jsonl_file_page_controlled(selection, options, cursor, &mut || false, true, on_event)
+}
+
+pub(super) fn stream_jsonl_file_page_controlled(
+    selection: &SelectedTranscriptFile,
+    options: TranscriptPageOptions,
+    cursor: Option<&TranscriptCursor>,
+    stop: &mut dyn FnMut() -> bool,
+    verify_terminal_callback: bool,
+    on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
+) -> Result<TranscriptPage> {
     validate_request(&selection.source, options)?;
     if options.transcript.limits.max_sources == 0 {
         bail!("transcript selection exceeds the source count limit");
@@ -337,6 +361,8 @@ pub fn stream_jsonl_file_page(
             snapshot_length: length,
         },
         &mut check,
+        stop,
+        verify_terminal_callback,
         on_event,
     )?;
     Ok(finish_page(

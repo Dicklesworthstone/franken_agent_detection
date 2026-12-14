@@ -1,5 +1,7 @@
 //! Shared record interface; each wire profile retains its own lifecycle rules.
 
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{NativeTranscriptFormat, NormalizedGapKind, NormalizedImportOptions, codex_exec};
@@ -16,7 +18,7 @@ pub(super) enum ProjectionLimit {
     Bytes,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct ProjectionOrigin {
     pub record: TranscriptRecordId,
     pub ordinal: u64,
@@ -77,6 +79,7 @@ impl Projection {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) enum Projector {
     Claude {
         inner: ClaudeProjector,
@@ -104,6 +107,35 @@ impl Projector {
                     per_record: options.max_messages_per_record,
                 }
             }
+        }
+    }
+
+    /// Serialized native state must keep the caller's selected wire profile
+    /// and budgets. In particular, SDK state cannot disable terminal checks.
+    pub(super) fn validate_resume(&self, options: NormalizedImportOptions) -> Result<()> {
+        match (self, options.format) {
+            (
+                Self::Claude {
+                    inner,
+                    stream,
+                    per_record,
+                },
+                format @ (NativeTranscriptFormat::ClaudeCodeProject
+                | NativeTranscriptFormat::ClaudeCodeStream),
+            ) => {
+                let sdk = format == NativeTranscriptFormat::ClaudeCodeStream;
+                if *stream != sdk || *per_record != options.max_messages_per_record {
+                    bail!("normalized transcript continuation Claude profile or limits changed");
+                }
+                inner.validate_resume(sdk, options.max_sessions)
+            }
+            (Self::Codex(inner), NativeTranscriptFormat::CodexExec) => inner.validate_resume(
+                options.max_sessions,
+                options.max_native_items,
+                options.max_native_bytes,
+                options.max_messages_per_record,
+            ),
+            _ => bail!("normalized transcript continuation projector does not match its format"),
         }
     }
 

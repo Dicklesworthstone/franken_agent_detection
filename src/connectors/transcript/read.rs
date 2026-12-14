@@ -300,12 +300,15 @@ pub(super) fn decode<R: Read>(
     .map(|(outcome, _, _)| outcome)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn decode_page<R: Read>(
     reader: R,
     source: &TranscriptSource,
     options: TranscriptOptions,
     page: PageRead,
     check: &mut dyn FnMut() -> io::Result<()>,
+    stop: &mut dyn FnMut() -> bool,
+    verify_terminal_callback: bool,
     on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
 ) -> Result<(TranscriptOutcome, Position, bool)> {
     let result = decode_inner(
@@ -314,12 +317,14 @@ pub(super) fn decode_page<R: Read>(
         options,
         None,
         check,
-        &mut || false,
+        stop,
         on_event,
         Some(page),
         None,
     )?;
-    check_after_end(&result.0, check)?;
+    if verify_terminal_callback {
+        check_after_end(&result.0, check)?;
+    }
     Ok(result)
 }
 

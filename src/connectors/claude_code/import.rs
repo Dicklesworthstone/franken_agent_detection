@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{ClaudeCodeConnector, headless, push_json_message};
@@ -68,14 +70,14 @@ impl Projection {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct SdkSession {
     init: Option<Value>,
     last_root_text: Option<Value>,
     terminal: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Projector {
     sdk: bool,
     max_sessions: usize,
@@ -92,6 +94,17 @@ impl Projector {
             native_sessions: BTreeSet::new(),
             sdk_sessions: BTreeMap::new(),
         }
+    }
+
+    pub(in crate::connectors) fn validate_resume(
+        &self,
+        sdk: bool,
+        max_sessions: usize,
+    ) -> Result<()> {
+        if self.sdk != sdk || self.max_sessions != max_sessions {
+            bail!("normalized transcript continuation Claude mode or session limit changed");
+        }
+        Ok(())
     }
 
     #[must_use]

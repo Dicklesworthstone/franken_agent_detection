@@ -11,6 +11,8 @@ mod items;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::NormalizedGapKind;
@@ -20,6 +22,7 @@ use crate::connectors::transcript::ImportedJsonRecord;
 use crate::types::NormalizedMessage;
 
 const MAX_LABEL_BYTES: usize = 4096;
+#[derive(Clone, Serialize, Deserialize)]
 struct PendingSnapshot {
     raw: Value,
     origin: ProjectionOrigin,
@@ -27,12 +30,14 @@ struct PendingSnapshot {
     messages: usize,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct ItemState {
     kind: String,
     complete: bool,
     pending: Option<PendingSnapshot>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Projector {
     max_sessions: usize,
     max_items: usize,
@@ -77,6 +82,25 @@ impl Projector {
             items: BTreeMap::new(),
             last_error: None,
         }
+    }
+
+    pub(super) fn validate_resume(
+        &self,
+        max_sessions: usize,
+        max_items: usize,
+        max_bytes: usize,
+        per_record: usize,
+    ) -> Result<()> {
+        if (
+            self.max_sessions,
+            self.max_items,
+            self.max_bytes,
+            self.per_record,
+        ) != (max_sessions, max_items, max_bytes, per_record)
+        {
+            bail!("normalized transcript continuation Codex limits changed");
+        }
+        Ok(())
     }
 
     fn reserve(&mut self, out: &mut Projection) -> bool {
