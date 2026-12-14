@@ -1549,25 +1549,41 @@ let options = NormalizedImportOptions {
 ```
 
 Codex text, reasoning, commands, file changes, MCP calls, web searches, delegated
-tool activity and plans use the existing native item projector. Only completed
-items emit messages, in completion-record order, with exact completion-record
-byte spans. Started and updated items remain compact observations; provisional
-output is not emitted a second time. The stdout format does not contain the
-original user prompt, so the importer does not reconstruct one.
+tool activity and plans use the existing native item projector. Completed items
+keep their completion-record order, byte spans and replay keys. The stdout
+format does not contain the original user prompt, so the importer does not
+reconstruct one.
 
-Each admitted Codex capture requires a terminal turn and completed items before
-coverage can be complete. Concatenated threads keep their native session
-identities, and resumed turns retain caller-qualified replay keys. Fatal errors
-and failed turns produce `CaptureFailed` gaps. Missing completions, duplicate or
-inconsistent item identities, malformed fields and unsupported content also
-remain explicit gaps. Readable supported parts can still survive a partial
-record. A per-turn bound of 16,384 item identities produces `ItemLimit` and stops
-the source when exhausted.
+Started and updated items remain observations while their latest unfinished
+snapshot is retained within explicit native-state bounds. Useful plan, text,
+reasoning and tool-call progress survives a turn boundary, interrupted boundary,
+EOF or partial read failure. Deferred messages retain the original snapshot's
+record identity, byte span, physical line and ordinal. They carry
+`extra.cass.exec_snapshot_complete = false`; running tools do not acquire
+fabricated result messages. An accepted completion, including an empty one,
+discards provisional state. Empty replacement snapshots clear earlier content.
+
+Terminal turns finalize todo-list snapshots even when the producer never emits
+`item.completed` for the plan. Other unfinished items retain `IncompleteCapture`,
+and fatal errors and failed turns retain `CaptureFailed`. Concatenated threads
+keep their native session identities. Duplicate or inconsistent item identities,
+malformed fields and unsupported content remain explicit gaps; readable supported
+parts can still survive a partial record.
+
+`max_native_items` defaults to 16,384 tracked item identities per turn, including
+completed IDs needed for replay detection. `max_native_bytes` defaults to 16 MiB
+of retained snapshot source bytes. Replacements and accepted completions release
+the previous byte charge. Either native-state bound reports `ItemLimit` and stops
+the source. Completed records have message-budget priority over deferred snapshots;
+each deferred group's original-record fan-out and remaining source budget are
+checked before its expanded output is allocated.
 
 Codex terminal token reports are cumulative thread observations at
 `metadata.thread_token_usage`; they are not added to individual messages as
-per-call API usage. The selected-file and guarded-discovery import APIs apply
-the same profile, source-change checks, limits and cancellation behavior.
+per-call API usage. Plain file imports check source revisions around deferred
+delivery, and discovered imports retain their directory capabilities through
+terminal and EOF callbacks. Consumer cancellation stops further messages, source
+outcomes and later selected files immediately.
 
 The streaming API emits `Message`, `Observation`, `Gap` and `End` events. Messages
 contain the normal `NormalizedMessage`, including tool invocations, tool-result

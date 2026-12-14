@@ -117,7 +117,7 @@ impl DiscoveredTranscriptFile {
         self.observation.check_cap(&metadata)
     }
 
-    pub(super) fn check_metadata(&self) -> io::Result<()> {
+    pub(in super::super) fn check_metadata(&self) -> io::Result<()> {
         let parent = self.checked_parent()?;
         self.check_leaf(&parent)?;
         self.root.check()

@@ -6,16 +6,37 @@ use super::{NativeTranscriptFormat, NormalizedGapKind, NormalizedImportOptions, 
 use crate::connectors::claude_code::import::{
     ProjectionLimit as ClaudeLimit, Projector as ClaudeProjector,
 };
-use crate::connectors::transcript::TranscriptRejection;
+use crate::connectors::transcript::{ImportedJsonRecord, TranscriptRecordId, TranscriptRejection};
 use crate::types::NormalizedMessage;
 
 pub(super) enum ProjectionLimit {
     Messages,
     Sessions,
     Items,
+    Bytes,
+}
+
+#[derive(Clone)]
+pub(super) struct ProjectionOrigin {
+    pub record: TranscriptRecordId,
+    pub ordinal: u64,
+    pub line: u64,
+}
+
+impl From<&ImportedJsonRecord> for ProjectionOrigin {
+    fn from(record: &ImportedJsonRecord) -> Self {
+        Self {
+            record: record.id.clone(),
+            ordinal: record.ordinal,
+            line: record.line,
+        }
+    }
 }
 
 pub(super) struct Projection {
+    /// None means the currently processed input record. Deferred projections
+    /// retain the original snapshot's location before they reach delivery.
+    pub origin: Option<ProjectionOrigin>,
     pub session_id: Option<String>,
     pub messages: Vec<NormalizedMessage>,
     pub metadata: Value,
@@ -26,6 +47,7 @@ pub(super) struct Projection {
 impl Projection {
     pub fn new(session_id: Option<String>) -> Self {
         Self {
+            origin: None,
             session_id,
             messages: Vec::new(),
             metadata: json!({}),
@@ -59,6 +81,7 @@ pub(super) enum Projector {
     Claude {
         inner: ClaudeProjector,
         stream: bool,
+        per_record: usize,
     },
     Codex(codex_exec::Projector),
 }
@@ -66,26 +89,33 @@ pub(super) enum Projector {
 impl Projector {
     pub fn new(options: NormalizedImportOptions) -> Self {
         match options.format {
-            NativeTranscriptFormat::CodexExec => {
-                Self::Codex(codex_exec::Projector::new(options.max_sessions))
-            }
+            NativeTranscriptFormat::CodexExec => Self::Codex(codex_exec::Projector::new(
+                options.max_sessions,
+                options.max_native_items,
+                options.max_native_bytes,
+                options.max_messages_per_record,
+            )),
             NativeTranscriptFormat::ClaudeCodeProject
             | NativeTranscriptFormat::ClaudeCodeStream => {
                 let stream = options.format == NativeTranscriptFormat::ClaudeCodeStream;
                 Self::Claude {
                     inner: ClaudeProjector::new(stream, options.max_sessions),
                     stream,
+                    per_record: options.max_messages_per_record,
                 }
             }
         }
     }
 
-    pub fn project(&mut self, raw: &Value, max_messages: usize) -> Projection {
-        match self {
-            Self::Codex(inner) => inner.project(raw, max_messages),
-            Self::Claude { inner, .. } => {
-                let result = inner.project(raw, max_messages);
-                Projection {
+    pub fn project(&mut self, record: &ImportedJsonRecord, max_messages: usize) -> Vec<Projection> {
+        let mut projections = match self {
+            Self::Codex(inner) => inner.project(record, max_messages),
+            Self::Claude {
+                inner, per_record, ..
+            } => {
+                let result = inner.project(&record.value, max_messages.min(*per_record));
+                vec![Projection {
+                    origin: None,
                     session_id: result.session_id,
                     messages: result.messages,
                     metadata: result.metadata,
@@ -108,8 +138,21 @@ impl Projector {
                         ClaudeLimit::Messages => ProjectionLimit::Messages,
                         ClaudeLimit::Sessions => ProjectionLimit::Sessions,
                     }),
-                }
+                }]
             }
+        };
+        for projection in &mut projections {
+            if projection.origin.is_none() {
+                projection.origin = Some(record.into());
+            }
+        }
+        projections
+    }
+
+    pub fn finish(&mut self, max_messages: usize) -> Vec<Projection> {
+        match self {
+            Self::Claude { .. } => Vec::new(),
+            Self::Codex(inner) => inner.finish(max_messages),
         }
     }
 
@@ -122,6 +165,7 @@ impl Projector {
             Self::Claude {
                 inner,
                 stream: true,
+                ..
             } => {
                 let mut result: Vec<_> = inner
                     .unfinished_sessions()

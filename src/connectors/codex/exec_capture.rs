@@ -263,7 +263,13 @@ fn project(item: &Value, complete: bool) -> Option<Item> {
 /// source identity. The caller validates the selected wire profile and retains
 /// the completion record's exact provenance.
 pub(crate) fn project_completed_exec_item(item: &Value) -> Vec<NormalizedMessage> {
-    project(item, true).map_or_else(Vec::new, |item| {
+    project_exec_snapshot(item, true)
+}
+
+/// Project a retained native snapshot without treating a running tool as a
+/// completed result. Source identity and snapshot coverage belong to the caller.
+pub(crate) fn project_exec_snapshot(item: &Value, complete: bool) -> Vec<NormalizedMessage> {
+    project(item, complete).map_or_else(Vec::new, |item| {
         let mut messages = vec![item.first];
         messages.extend(item.result);
         messages

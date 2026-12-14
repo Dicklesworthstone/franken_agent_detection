@@ -12,7 +12,8 @@ mod project;
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::io::Read;
+use std::fs;
+use std::io::{self, Read};
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
@@ -27,8 +28,9 @@ use super::{
     TranscriptGapKind, TranscriptIdentity, TranscriptOptions, TranscriptOutcome,
     TranscriptRecordId, TranscriptSource, TranscriptSpan, TranscriptStatus,
 };
+use crate::connectors::source_read::SourceRevision;
 use crate::types::NormalizedMessage;
-use project::{ProjectionLimit, Projector};
+use project::{Projection, ProjectionLimit, Projector};
 
 pub use collect::{CollectedImportedConversations, ImportedConversation};
 
@@ -44,7 +46,7 @@ pub enum NativeTranscriptFormat {
     ClaudeCodeStream,
     /// Captured stdout from `codex exec --json`, not a native rollout file.
     /// Completed items retain completion-record order and byte provenance.
-    /// At most 16,384 distinct item identities are tracked in one turn.
+    /// By default, at most 16,384 distinct items are tracked in one turn.
     CodexExec,
 }
 
@@ -57,6 +59,12 @@ pub struct NormalizedImportOptions {
     pub max_messages: u64,
     pub max_messages_per_record: usize,
     pub max_sessions: usize,
+    /// Maximum tracked native item identities within one turn. Completed item
+    /// IDs remain tracked so repeated completion records cannot be duplicated.
+    pub max_native_items: usize,
+    /// Maximum source bytes retained for latest unfinished item snapshots.
+    /// An accepted completion releases its earlier pending snapshot.
+    pub max_native_bytes: usize,
 }
 
 impl Default for NormalizedImportOptions {
@@ -67,6 +75,8 @@ impl Default for NormalizedImportOptions {
             max_messages: 1_000_000,
             max_messages_per_record: 4096,
             max_sessions: 1024,
+            max_native_items: 16_384,
+            max_native_bytes: 16 * 1024 * 1024,
         }
     }
 }
@@ -186,16 +196,82 @@ pub struct CollectedNormalizedTranscript {
     pub outcome: NormalizedTranscriptOutcome,
 }
 
+enum FileGuard {
+    Plain {
+        path: PathBuf,
+        snapshot: std::result::Result<(u64, SourceRevision), String>,
+    },
+    Discovered(DiscoveredTranscriptFile),
+}
+
+impl FileGuard {
+    fn capture(selection: FileSelection<'_>) -> Self {
+        match selection {
+            FileSelection::Discovered(selection) => Self::Discovered(selection.clone()),
+            FileSelection::Plain(selection) => {
+                let path =
+                    std::path::absolute(&selection.path).unwrap_or_else(|_| selection.path.clone());
+                let snapshot = fs::metadata(&path)
+                    .and_then(|metadata| {
+                        if !metadata.is_file() {
+                            return Err(io::Error::other(
+                                "native import source is not a regular file",
+                            ));
+                        }
+                        Ok((metadata.len(), SourceRevision::from_metadata(&metadata)?))
+                    })
+                    .map_err(|error| error.to_string());
+                Self::Plain { path, snapshot }
+            }
+        }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        match self {
+            // Preserve the discovery directory capability through terminal and
+            // EOF delivery. Its display path must not become read authority.
+            Self::Discovered(selection) => selection.check_metadata(),
+            Self::Plain { path, snapshot } => {
+                let (length, revision) = snapshot
+                    .as_ref()
+                    .map_err(|message| io::Error::other(message.clone()))?;
+                let metadata = fs::metadata(path)?;
+                if !metadata.is_file()
+                    || metadata.len() != *length
+                    || SourceRevision::from_metadata(&metadata)? != *revision
+                {
+                    return Err(io::Error::other(
+                        "native import source changed during projection",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 struct Session {
     next_index: i64,
     span: TranscriptSpan,
     line: u64,
 }
 
+impl Session {
+    fn observe(&mut self, span: TranscriptSpan, line: u64) {
+        // Deferred item replacement/output order can differ from source order.
+        // Completion diagnostics belong to the latest admitted source record.
+        if span.end >= self.span.end {
+            self.span = span;
+            self.line = line;
+        }
+    }
+}
+
 struct Normalizer {
     source: TranscriptSource,
     options: NormalizedImportOptions,
     projector: Projector,
+    file_guard: Option<FileGuard>,
     sessions: HashMap<Option<String>, Session>,
     messages: u64,
     observations: u64,
@@ -230,11 +306,16 @@ const fn status_rank(status: TranscriptStatus) -> u8 {
 }
 
 impl Normalizer {
-    fn new(source: &TranscriptSource, options: NormalizedImportOptions) -> Self {
+    fn new(
+        source: &TranscriptSource,
+        options: NormalizedImportOptions,
+        file: Option<FileSelection<'_>>,
+    ) -> Self {
         Self {
             source: source.clone(),
             options,
             projector: Projector::new(options),
+            file_guard: file.map(FileGuard::capture),
             sessions: HashMap::new(),
             messages: 0,
             observations: 0,
@@ -264,6 +345,9 @@ impl Normalizer {
             NormalizedGapKind::MessageLimit
             | NormalizedGapKind::SessionLimit
             | NormalizedGapKind::ItemLimit => TranscriptStatus::Limited,
+            NormalizedGapKind::Framing(TranscriptGapKind::SourceChanged) => {
+                TranscriptStatus::Changed
+            }
             _ => TranscriptStatus::Partial,
         };
         if status_rank(status) > status_rank(self.status) {
@@ -284,6 +368,10 @@ impl Normalizer {
         gap: TranscriptGap,
         emit: &mut dyn FnMut(NormalizedTranscriptEvent) -> Result<()>,
     ) -> Result<()> {
+        if self.status == TranscriptStatus::Changed && gap.kind == TranscriptGapKind::SourceChanged
+        {
+            return Ok(());
+        }
         self.last_span = gap.span;
         self.last_line = gap.line;
         self.gap(
@@ -295,7 +383,26 @@ impl Normalizer {
         )
     }
 
-    #[allow(clippy::too_many_lines)]
+    fn check_source(
+        &mut self,
+        emit: &mut dyn FnMut(NormalizedTranscriptEvent) -> Result<()>,
+    ) -> Result<bool> {
+        if self.status == TranscriptStatus::Changed {
+            return Ok(false);
+        }
+        if let Some(Err(error)) = self.file_guard.as_ref().map(FileGuard::check) {
+            self.gap(
+                self.last_span,
+                self.last_line,
+                NormalizedGapKind::Framing(TranscriptGapKind::SourceChanged),
+                error.to_string(),
+                emit,
+            )?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn record(
         &mut self,
         record: ImportedJsonRecord,
@@ -304,12 +411,52 @@ impl Normalizer {
     ) -> Result<()> {
         self.last_span = record.id.span;
         self.last_line = record.line;
-        let remaining = usize::try_from(self.options.max_messages - self.messages)
-            .unwrap_or(usize::MAX)
-            .min(self.options.max_messages_per_record);
-        let projection = self.projector.project(&record.value, remaining);
+        let remaining =
+            usize::try_from(self.options.max_messages - self.messages).unwrap_or(usize::MAX);
+        let projections = self.projector.project(&record, remaining);
+        self.emit_projections(projections, stop, emit)
+    }
+
+    fn emit_projections(
+        &mut self,
+        projections: Vec<Projection>,
+        stop: &Cell<bool>,
+        emit: &mut dyn FnMut(NormalizedTranscriptEvent) -> Result<()>,
+    ) -> Result<()> {
+        // Each group belongs to one original record. Completed records retain
+        // priority; a later deferred limit cannot discard an accepted group.
+        for projection in projections {
+            if stop.get() {
+                break;
+            }
+            self.emit_projection(projection, stop, emit)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn emit_projection(
+        &mut self,
+        projection: Projection,
+        stop: &Cell<bool>,
+        emit: &mut dyn FnMut(NormalizedTranscriptEvent) -> Result<()>,
+    ) -> Result<()> {
+        if !self.check_source(emit)? {
+            stop.set(true);
+            return Ok(());
+        }
+        let origin = projection.origin.ok_or_else(|| {
+            anyhow::anyhow!("native projection omitted its original record provenance")
+        })?;
+        if origin.record.source != self.source.identity {
+            bail!("native projector returned another source's provenance");
+        }
         for (kind, detail) in projection.gaps {
-            self.gap(record.id.span, record.line, kind, detail, emit)?;
+            self.gap(origin.record.span, origin.line, kind, detail, emit)?;
+            if !self.check_source(emit)? {
+                stop.set(true);
+                return Ok(());
+            }
         }
         if let Some(limit) = projection.limit {
             let (kind, detail) = match limit {
@@ -325,8 +472,12 @@ impl Normalizer {
                     NormalizedGapKind::ItemLimit,
                     "Codex per-turn item count budget exceeded",
                 ),
+                ProjectionLimit::Bytes => (
+                    NormalizedGapKind::ItemLimit,
+                    "Codex retained snapshot byte budget exceeded",
+                ),
             };
-            self.gap(record.id.span, record.line, kind, detail.into(), emit)?;
+            self.gap(origin.record.span, origin.line, kind, detail.into(), emit)?;
             stop.set(true);
             return Ok(());
         }
@@ -342,8 +493,8 @@ impl Normalizer {
             && self.sessions.len() >= self.options.max_sessions
         {
             self.gap(
-                record.id.span,
-                record.line,
+                origin.record.span,
+                origin.line,
                 NormalizedGapKind::SessionLimit,
                 "native session count budget exceeded".into(),
                 emit,
@@ -351,10 +502,13 @@ impl Normalizer {
             stop.set(true);
             return Ok(());
         }
+        let remaining = usize::try_from(self.options.max_messages - self.messages)
+            .unwrap_or(usize::MAX)
+            .min(self.options.max_messages_per_record);
         if projection.messages.len() > remaining {
             self.gap(
-                record.id.span,
-                record.line,
+                origin.record.span,
+                origin.line,
                 NormalizedGapKind::MessageLimit,
                 "native projection exceeded its message budget".into(),
                 emit,
@@ -362,57 +516,79 @@ impl Normalizer {
             stop.set(true);
             return Ok(());
         }
-        let session = self
-            .sessions
+        self.sessions
             .entry(projection.session_id.clone())
             .or_insert(Session {
                 next_index: 0,
-                span: record.id.span,
-                line: record.line,
+                span: origin.record.span,
+                line: origin.line,
             });
-        session.span = record.id.span;
-        session.line = record.line;
         let conversation = ImportedConversationId {
             source: self.source.identity.clone(),
             format: self.options.format,
-            native_session_id: projection.session_id,
+            native_session_id: projection.session_id.clone(),
         };
         for (projection_index, mut message) in projection.messages.into_iter().enumerate() {
-            message.idx = session.next_index;
+            if !self.check_source(emit)? {
+                stop.set(true);
+                return Ok(());
+            }
+            message.idx = self.sessions[&projection.session_id].next_index;
             emit(NormalizedTranscriptEvent::Message(ImportedMessage {
                 id: NormalizedMessageId {
-                    record: record.id.clone(),
+                    record: origin.record.clone(),
                     format: self.options.format,
                     normalizer_version: NORMALIZER_VERSION,
                     projection_index: u32::try_from(projection_index)?,
                 },
                 conversation: conversation.clone(),
-                source_ordinal: record.ordinal,
-                line: record.line,
+                source_ordinal: origin.ordinal,
+                line: origin.line,
                 workspace: self.source.workspace.clone(),
                 authority: ImportAuthority::ObserveOnly,
                 message,
             }))?;
+            let session = self
+                .sessions
+                .get_mut(&projection.session_id)
+                .expect("admitted session");
             session.next_index += 1;
+            session.observe(origin.record.span, origin.line);
             self.messages += 1;
+            if !self.check_source(emit)? {
+                stop.set(true);
+                return Ok(());
+            }
         }
         if projection
             .metadata
             .as_object()
             .is_some_and(|metadata| !metadata.is_empty())
         {
+            if !self.check_source(emit)? {
+                stop.set(true);
+                return Ok(());
+            }
+            let span = origin.record.span;
             emit(NormalizedTranscriptEvent::Observation(
                 ImportedObservation {
-                    id: record.id,
+                    id: origin.record,
                     conversation,
-                    source_ordinal: record.ordinal,
-                    line: record.line,
+                    source_ordinal: origin.ordinal,
+                    line: origin.line,
                     workspace: self.source.workspace.clone(),
                     authority: ImportAuthority::ObserveOnly,
                     metadata: projection.metadata,
                 },
             ))?;
+            self.sessions
+                .get_mut(&projection.session_id)
+                .expect("admitted session")
+                .observe(span, origin.line);
             self.observations += 1;
+            if !self.check_source(emit)? {
+                stop.set(true);
+            }
         }
         Ok(())
     }
@@ -422,7 +598,19 @@ impl Normalizer {
         raw: &TranscriptOutcome,
         emit: &mut dyn FnMut(NormalizedTranscriptEvent) -> Result<()>,
     ) -> Result<NormalizedTranscriptOutcome> {
-        if raw.reached_eof {
+        if !matches!(
+            raw.status,
+            TranscriptStatus::Changed | TranscriptStatus::Limited | TranscriptStatus::Unavailable
+        ) && !matches!(
+            self.status,
+            TranscriptStatus::Changed | TranscriptStatus::Limited
+        ) {
+            let remaining =
+                usize::try_from(self.options.max_messages - self.messages).unwrap_or(usize::MAX);
+            let projections = self.projector.finish(remaining);
+            self.emit_projections(projections, &Cell::new(false), emit)?;
+        }
+        if raw.reached_eof && self.status != TranscriptStatus::Changed {
             let mut unfinished = self.projector.unfinished_sessions(raw.records_emitted);
             unfinished.sort();
             for (id, detail) in unfinished {
@@ -440,6 +628,9 @@ impl Normalizer {
                     emit,
                 )?;
             }
+        }
+        if raw.status != TranscriptStatus::Unavailable && self.status != TranscriptStatus::Changed {
+            self.check_source(emit)?;
         }
         let status = if status_rank(raw.status) > status_rank(self.status) {
             raw.status
@@ -469,7 +660,9 @@ impl Normalizer {
 /// A limit refuses the over-budget row and stops reading this source. A final
 /// `Complete` requires both framing and native normalization to be complete;
 /// SDK captures need terminal results; Codex exec captures need terminal turns
-/// and completed items. Progress snapshots remain observations.
+/// and completed non-plan items. Unfinished snapshots are delivered at a turn
+/// boundary or EOF with their original provenance and incomplete-state marker.
+/// Todo lists are finalized by a terminal turn even without item.completed.
 pub fn stream_normalized_jsonl<R: Read>(
     reader: R,
     source: &TranscriptSource,
@@ -479,7 +672,7 @@ pub fn stream_normalized_jsonl<R: Read>(
     options.validate()?;
     validate_source(source, options.format)?;
     let stop = Cell::new(false);
-    let mut normalizer = Normalizer::new(source, options);
+    let mut normalizer = Normalizer::new(source, options, None);
     let mut outcome = None;
     super::stream_jsonl_controlled(
         reader,
@@ -585,7 +778,11 @@ fn stream_selected_files(
                     .iter()
                     .find(|selected| &selected.selection().source.identity == identity)
                     .ok_or_else(|| anyhow::anyhow!("framer emitted an unselected source"))?;
-                active = Some(Normalizer::new(&source.selection().source, options));
+                active = Some(Normalizer::new(
+                    &source.selection().source,
+                    options,
+                    Some(*source),
+                ));
             }
             let normalizer = active
                 .as_mut()
