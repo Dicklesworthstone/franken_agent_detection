@@ -78,6 +78,13 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **Cursor: ingest complete large native Agent histories.** Remove the
+  aggregate 100 MiB cutoff for JSONL and legacy text transcripts, and normalize
+  JSONL records as they arrive. Preserve all authored turns and tool activity
+  while retaining per-line and text-section limits, opened-source bounds,
+  transcript/workspace snapshot checks and byte progress. Large readable
+  transcripts retain CLI session ownership during scans and discovery.
+
 - **Copilot: replay complete large native VS Code append logs.** Remove the
   aggregate 100 MiB cutoff and apply snapshot, set, push and delete entries as
   they are read. Move live payloads instead of retaining superseded raw history.

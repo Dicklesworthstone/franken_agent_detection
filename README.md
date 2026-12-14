@@ -532,6 +532,15 @@ Flat `agent-transcripts/<id>.txt` sessions retain prompts, replies, visible
 reasoning, tool calls with their recorded arguments, and tool output. When
 both formats are selected for the same session in one project, JSONL takes
 precedence. Selecting the text file itself reads its original history.
+
+Agent JSONL and legacy text histories can exceed 100 MiB in total. JSONL
+records are normalized as they are read, retaining only per-record parsing
+state alongside the complete conversation. Each physical line and legacy
+text section remains bounded to 100 MiB. Reads are bounded to the opened
+file's length and report byte progress, including CLI transcript ownership
+probes during discovery. Transcript and workspace-metadata changes still
+require a retry after healthy siblings have streamed.
+
 Cursor's native user prompt wrapper supplies the searchable prompt and title.
 When the wrapper carries a local time and UTC offset, the connector dates the
 user message to that recorded minute. Explicit message timestamps take priority.

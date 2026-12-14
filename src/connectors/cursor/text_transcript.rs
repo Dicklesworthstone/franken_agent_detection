@@ -116,12 +116,38 @@ fn marker(line: &str, section: Option<&Section>) -> Option<(Section, String)> {
 }
 
 pub(super) fn read(reader: impl BufRead) -> io::Result<Vec<NormalizedMessage>> {
+    read_with_section_limit(
+        reader,
+        usize::try_from(MAX_SCAN_FILE_BYTES).unwrap_or(usize::MAX),
+    )
+}
+
+fn append_section_line(body: &mut String, line: &str, limit: usize) -> io::Result<()> {
+    let length = body
+        .len()
+        .checked_add(line.len())
+        .and_then(|n| n.checked_add(1));
+    if length.is_none_or(|length| length > limit) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Cursor text transcript section exceeds the byte read limit",
+        ));
+    }
+    body.push_str(line);
+    body.push('\n');
+    Ok(())
+}
+
+fn read_with_section_limit(
+    reader: impl BufRead,
+    section_limit: usize,
+) -> io::Result<Vec<NormalizedMessage>> {
     let mut section = None;
     let mut body = String::new();
     let mut messages = Vec::new();
     let mut fence = None;
     let mut in_query = false;
-    for (index, line) in JsonlLines::with_byte_limit(reader, MAX_SCAN_FILE_BYTES).enumerate() {
+    for (index, line) in JsonlLines::new(reader).enumerate() {
         let line = line?;
         let line = if index == 0 {
             line.trim_start_matches('\u{feff}')
@@ -135,9 +161,9 @@ pub(super) fn read(reader: impl BufRead) -> io::Result<Vec<NormalizedMessage>> {
             if let Some(previous) = section.replace(next) {
                 previous.emit(&body, &mut messages);
             }
-            body = initial;
-            if !body.is_empty() {
-                body.push('\n');
+            body.clear();
+            if !initial.is_empty() {
+                append_section_line(&mut body, &initial, section_limit)?;
             }
             continue;
         }
@@ -174,11 +200,42 @@ pub(super) fn read(reader: impl BufRead) -> io::Result<Vec<NormalizedMessage>> {
                 in_query = false;
             }
         }
-        body.push_str(line);
-        body.push('\n');
+        append_section_line(&mut body, line, section_limit)?;
     }
     if let Some(previous) = section {
         previous.emit(&body, &mut messages);
     }
     Ok(messages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn section_limit_resets_for_each_turn_and_accepts_the_exact_boundary() {
+        let messages =
+            read_with_section_limit(Cursor::new(b"user:\n1234567\nassistant:\n7654321\n"), 8)
+                .unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].content, "1234567");
+        assert_eq!(messages[1].content, "7654321");
+    }
+
+    #[test]
+    fn an_oversized_multiline_section_discards_the_complete_prefix() {
+        let error =
+            read_with_section_limit(Cursor::new(b"user:\nprefix\nassistant:\n123\n456\n7\n"), 8)
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("section exceeds"));
+    }
+
+    #[test]
+    fn inline_thinking_is_subject_to_the_same_section_limit() {
+        let error = read_with_section_limit(Cursor::new(b"assistant:\n[Thinking] 12345678\n"), 8)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 }

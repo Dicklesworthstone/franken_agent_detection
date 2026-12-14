@@ -53,7 +53,7 @@ fn sparse_oversized(path: &Path) {
         .write(true)
         .open(path)
         .unwrap()
-        .set_len(OVERSIZED)
+        .set_len(fs::metadata(path).unwrap().len() + OVERSIZED)
         .unwrap();
 }
 
@@ -81,7 +81,7 @@ fn replace_preserving_size_and_mtime(path: &Path, replacement: &[u8]) {
 }
 
 #[test]
-fn oversized_agent_transcripts_fail_the_scan_but_healthy_siblings_are_delivered() {
+fn oversized_agent_records_fail_the_scan_but_healthy_siblings_are_delivered() {
     let temp = tempfile::tempdir().unwrap();
     let bad = transcript(temp.path(), "a-project", "oversized");
     let good = transcript(temp.path(), "z-project", "healthy");
@@ -90,7 +90,7 @@ fn oversized_agent_transcripts_fail_the_scan_but_healthy_siblings_are_delivered(
 
     let (result, conversations) = collect_stream(&ctx);
     let error = result.unwrap_err();
-    assert!(format!("{error:#}").contains("transcript exceeds the scan size cap"));
+    assert!(format!("{error:#}").contains("JSONL line exceeds"));
     assert!(format!("{error:#}").contains(bad.to_str().unwrap()));
     assert_eq!(
         error.downcast_ref::<std::io::Error>().unwrap().kind(),

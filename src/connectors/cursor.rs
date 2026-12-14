@@ -56,7 +56,9 @@ use super::sqlite_source::{SqliteSource, sidecar_path};
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
 use serde_json::{Map, Value};
 
-use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
+use super::scan::{
+    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanProgressTick, ScanRoot,
+};
 #[cfg(feature = "cursor")]
 use super::utils::unwrap_skill_invocations;
 use super::utils::{
@@ -487,7 +489,14 @@ impl CursorConnector {
                     || cli_store::with_session(
                         path,
                         cli_store::remote_id(&source.root),
-                        |id| twins.owns(&source.root, id, &excluded_paths),
+                        |id| {
+                            twins.owns(
+                                &source.root,
+                                id,
+                                &excluded_paths,
+                                ctx.progress_tick.as_ref(),
+                            )
+                        },
                         |_, _| Ok(()),
                     )?
                     .is_some()
@@ -1439,36 +1448,30 @@ impl CursorConnector {
         Ok(Some(PathBuf::from(workspace)))
     }
 
-    /// Read a complete Agent transcript snapshot. Malformed lines remain tolerable, but
-    /// read and byte-budget failures must keep the source eligible for retry.
-    fn read_agent_transcript_messages(transcript: &Path) -> io::Result<Vec<NormalizedMessage>> {
+    /// Read a complete Agent transcript snapshot. Bound the opened generation,
+    /// not the total history size, and report progress while reading it.
+    fn read_agent_transcript_messages(
+        transcript: &Path,
+        progress_tick: Option<&ScanProgressTick>,
+    ) -> io::Result<Vec<NormalizedMessage>> {
         let file = std::fs::File::open(transcript)?;
-        if file.metadata()?.len() > MAX_SCAN_FILE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Cursor agent transcript exceeds the scan size cap",
-            ));
-        }
-        let reader = BufReader::new(file);
+        let opened_len = file.metadata()?.len();
+        let reader =
+            BufReader::new(BudgetReader::new(file, opened_len).with_progress_tick(progress_tick));
         if transcript.extension().is_some_and(|ext| ext == "txt") {
             return text_transcript::read(reader);
         }
-        Ok(
-            Self::read_agent_transcript_records_from(transcript, reader)?
-                .iter()
-                .filter_map(Self::agent_record_to_message)
-                .collect(),
-        )
+        Self::read_agent_transcript_messages_from(transcript, reader)
     }
 
-    fn read_agent_transcript_records_from(
+    fn read_agent_transcript_messages_from(
         transcript: &Path,
         reader: impl BufRead,
-    ) -> io::Result<Vec<Value>> {
-        let mut records = Vec::new();
-        for (lineno, line_res) in
-            JsonlLines::with_byte_limit(reader, MAX_SCAN_FILE_BYTES).enumerate()
-        {
+    ) -> io::Result<Vec<NormalizedMessage>> {
+        let mut messages = Vec::new();
+        // Each physical record remains bounded. Project it immediately so
+        // large archives never retain a second copy of all raw records.
+        for (lineno, line_res) in JsonlLines::new(reader).enumerate() {
             let line = match line_res {
                 Ok(line) => line,
                 Err(err) => {
@@ -1486,7 +1489,11 @@ impl CursorConnector {
                 continue;
             }
             match serde_json::from_str::<Value>(trimmed) {
-                Ok(value) => records.push(value),
+                Ok(value) => {
+                    if let Some(message) = Self::agent_record_to_message(&value) {
+                        messages.push(message);
+                    }
+                }
                 Err(err) => tracing::warn!(
                     transcript = %transcript.display(),
                     line = lineno + 1,
@@ -1495,7 +1502,7 @@ impl CursorConnector {
                 ),
             }
         }
-        Ok(records)
+        Ok(messages)
     }
 
     /// Map one transcript record to a normalized message, or `None` when it
@@ -1561,9 +1568,10 @@ impl CursorConnector {
     fn parse_agent_transcript(
         source: &agent_transcripts::Source,
         excluded_paths: &[PathBuf],
+        progress_tick: Option<&ScanProgressTick>,
     ) -> Result<Option<NormalizedConversation>> {
         let transcript = &source.path;
-        let mut messages = Self::read_agent_transcript_messages(transcript)?;
+        let mut messages = Self::read_agent_transcript_messages(transcript, progress_tick)?;
         if messages.is_empty() {
             return Ok(None);
         }
@@ -1673,7 +1681,11 @@ impl CursorConnector {
             ctx.tick();
             let parsed = snapshot.and_then(|snapshot| {
                 snapshot.check(&source.path)?;
-                let conversation = Self::parse_agent_transcript(&source, excluded_paths)?;
+                let conversation = Self::parse_agent_transcript(
+                    &source,
+                    excluded_paths,
+                    ctx.progress_tick.as_ref(),
+                )?;
                 snapshot.check(&source.path)?;
                 Ok((snapshot, conversation))
             });
@@ -1768,7 +1780,14 @@ impl CursorConnector {
                     cli_store::with_session(
                         db,
                         cli_store::remote_id(&source.root),
-                        |id| twins.owns(&source.root, id, &excluded_paths),
+                        |id| {
+                            twins.owns(
+                                &source.root,
+                                id,
+                                &excluded_paths,
+                                ctx.progress_tick.as_ref(),
+                            )
+                        },
                         |connection, meta| cli_store::conversation(connection, db, meta),
                     )
                     .and_then(|session| session.flatten().map_or(Ok(()), &mut deliver))
@@ -3797,7 +3816,7 @@ mod agent_transcript_tests {
         ] {
             let reader = BufReader::new(prefix.as_bytes().chain(FailingReader(kind)));
             assert!(
-                CursorConnector::read_agent_transcript_records_from(
+                CursorConnector::read_agent_transcript_messages_from(
                     Path::new("transcript.jsonl"),
                     reader
                 )
@@ -3810,14 +3829,14 @@ mod agent_transcript_tests {
         bytes.extend_from_slice(b"\xef\xbb\xbf{\"role\":\"user\",\"content\":\"first valid\"}\n");
         bytes.extend_from_slice(b"{\"role\":\"assistant\",\"content\":\"\xffcorrupt\"}\n");
         bytes.extend_from_slice(b"{\"role\":\"assistant\",\"content\":\"second valid\"}\n");
-        let records = CursorConnector::read_agent_transcript_records_from(
+        let records = CursorConnector::read_agent_transcript_messages_from(
             Path::new("transcript.jsonl"),
             Cursor::new(bytes),
         )
         .expect("corrupt UTF-8 line should be skipped");
         assert_eq!(records.len(), 2);
-        assert_eq!(records[0]["content"], "first valid");
-        assert_eq!(records[1]["content"], "second valid");
+        assert_eq!(records[0].content, "first valid");
+        assert_eq!(records[1].content, "second valid");
     }
 
     #[cfg(feature = "cursor")]

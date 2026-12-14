@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use super::super::{
-    AgentSourceSnapshot, CursorConnector, ScanContext, ScanRoot, SqliteSource, agent_transcripts,
+    AgentSourceSnapshot, CursorConnector, ScanContext, ScanProgressTick, ScanRoot, SqliteSource,
+    agent_transcripts,
 };
 
 pub(in crate::connectors::cursor) struct TranscriptTwins {
@@ -50,6 +51,7 @@ impl TranscriptTwins {
         root: &ScanRoot,
         id: &str,
         excluded: &[PathBuf],
+        progress_tick: Option<&ScanProgressTick>,
     ) -> bool {
         let key = (root.origin.source_id.clone(), id.to_owned());
         if let Some(&known) = self.usable.get(&key) {
@@ -66,7 +68,8 @@ impl TranscriptTwins {
             AgentSourceSnapshot::capture(source, excluded)
                 .and_then(|snapshot| {
                     snapshot.check(&source.path)?;
-                    let conversation = CursorConnector::parse_agent_transcript(source, excluded)?;
+                    let conversation =
+                        CursorConnector::parse_agent_transcript(source, excluded, progress_tick)?;
                     snapshot.check(&source.path)?;
                     Ok(conversation.is_some())
                 })
