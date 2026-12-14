@@ -149,22 +149,22 @@ impl NativeHistory {
         compact: bool,
         window: &mut UsageWindow,
         messages: &mut Vec<NormalizedMessage>,
-    ) {
+    ) -> Option<usize> {
         let payload = &record["payload"];
         let (Some(thread), Some(turn), Some(response)) = (
             label(payload, "thread_id"),
             label(payload, "turn_id"),
             label(payload, "response_id"),
         ) else {
-            return;
+            return None;
         };
         if self.thread_id.as_deref().is_some_and(|id| id != thread) {
-            return;
+            return None;
         }
         let Some(counts) =
             super::super::token_extraction::CodexTokenCounts::from_block(&payload["usage"])
         else {
-            return;
+            return None;
         };
         let key = (thread.to_owned(), turn.to_owned(), response.to_owned());
         let compatible = |message: &NormalizedMessage| {
@@ -243,6 +243,7 @@ impl NativeHistory {
             extra["model"] = Value::from(model);
         }
         self.usage_targets.insert(key, index);
+        Some(index)
     }
 }
 
@@ -828,10 +829,19 @@ fn merge(earlier: &mut NormalizedMessage, mut later: NormalizedMessage) {
 /// Same-stream repetitions, missing IDs, and different turn/thread scopes are
 /// preserved. Native item IDs and call IDs are distinct namespaces.
 pub(super) fn coalesce(messages: &mut Vec<NormalizedMessage>) {
+    coalesce_traced(messages, |_, _| {});
+}
+
+/// Report every input message's retained output position, including merges.
+/// The first source position survives; later representations can enrich it.
+pub(super) fn coalesce_traced(
+    messages: &mut Vec<NormalizedMessage>,
+    mut trace: impl FnMut(usize, usize),
+) {
     let mut pending: HashMap<(Key, bool), VecDeque<usize>> = HashMap::new();
     let mut paired = Vec::new();
     let mut output: Vec<NormalizedMessage> = Vec::with_capacity(messages.len());
-    for message in std::mem::take(messages) {
+    for (input, message) in std::mem::take(messages).into_iter().enumerate() {
         let origin = message
             .extra
             .pointer("/cass/record_type")
@@ -841,8 +851,10 @@ pub(super) fn coalesce(messages: &mut Vec<NormalizedMessage>) {
             Some("item_completed") => Some(true),
             _ => None,
         }) else {
+            let index = output.len();
             output.push(message);
             paired.push(false);
+            trace(input, index);
             continue;
         };
         let identities = keys(&message);
@@ -876,6 +888,7 @@ pub(super) fn coalesce(messages: &mut Vec<NormalizedMessage>) {
         if let Some(index) = partner {
             paired[index] = true;
             merge(&mut output[index], message);
+            trace(input, index);
         } else {
             let index = output.len();
             for key in identities {
@@ -886,6 +899,7 @@ pub(super) fn coalesce(messages: &mut Vec<NormalizedMessage>) {
             }
             output.push(message);
             paired.push(false);
+            trace(input, index);
         }
     }
     *messages = output;

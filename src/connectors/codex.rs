@@ -6,11 +6,15 @@ mod reader;
 mod realtime;
 mod response_items;
 mod rollback;
+pub(crate) mod rollout;
 mod sources;
 mod thread;
 mod user_prompts;
 
 pub(crate) use exec_capture::{project_completed_exec_item, project_exec_snapshot};
+pub(crate) use historical::{
+    is_header as is_historical_rollout_header, is_response as is_historical_rollout_response,
+};
 pub use reader::{
     codex_rollout_byte_budget, is_compressed_rollout, rollout_session_path,
     set_codex_rollout_byte_budget,
@@ -757,15 +761,7 @@ fn scan_codex_with_hooks(
             let mut native_thread = None;
             let mut exec_thread_metadata = None;
             let mut rollback_metadata = None;
-            // Pair individual records, not all occurrences of prompt text.
-            // Capture stream/turn identity before large-message extra compaction.
-            let mut user_prompts = user_prompts::UserPrompts::default();
-            let mut assistant_replies = assistant_replies::Replies::default();
-            let mut usage_window = UsageWindow::default();
-            let mut model_context = ModelContext::default();
-            let mut native_history = completed_items::NativeHistory::default();
-            let mut rollbacks = rollback::Rollbacks::default();
-            let mut mail_metadata = None;
+            let mut rollout_metadata = None;
 
             let snapshot;
             if matches!(
@@ -786,7 +782,14 @@ fn scan_codex_with_hooks(
                 .with_incomplete_tail_recovery(incomplete_tail_recovery);
 
                 let mut first_record = true;
-                let mut historical_records = false;
+                let mut reducer = rollout::Reducer::<()>::new(
+                    source_path.clone(),
+                    rollout::Options {
+                        compact_message_extra,
+                        skip_subagents,
+                        ..rollout::Options::default()
+                    },
+                );
                 // Accumulate privately until the complete opened snapshot is validated.
                 loop {
                     let (line_idx, val) = match reader.next_record() {
@@ -821,458 +824,27 @@ fn scan_codex_with_hooks(
                         );
                         continue 'sources;
                     }
-                    if first && historical::is_header(&val) {
-                        historical_records = true;
-                        native_thread = thread::Owner::from_header(&val);
-                        if skip_subagents && native_thread.as_ref().is_some_and(|t| t.is_subagent) {
-                            continue 'sources;
+                    match reducer.push(val, line_idx, None) {
+                        rollout::PushResult::Accepted => {}
+                        rollout::PushResult::SkipSource => continue 'sources,
+                        rollout::PushResult::Limited(_) => {
+                            unreachable!("scanner rollout limits are unbounded")
                         }
-                        session_cwd = val.get("cwd").and_then(Value::as_str).map(PathBuf::from);
-                        update_time_bounds(
-                            &mut started_at,
-                            &mut ended_at,
-                            val.get("timestamp").and_then(parse_timestamp),
-                        );
-                        continue;
-                    }
-                    if historical_records && historical::is_response(&val) {
-                        if let Some(message) = historical::message(val, compact_message_extra) {
-                            update_time_bounds(&mut started_at, &mut ended_at, message.created_at);
-                            messages.push(message);
-                        }
-                        continue;
-                    }
-                    // A paginated worker can carry its parent's messages, tools, usage
-                    // and routing records before its own first ordinal. Keep those
-                    // out of every projection, including title and accounting.
-                    if native_thread
-                        .as_ref()
-                        .is_some_and(|owner| owner.excludes_record(&val))
-                    {
-                        continue;
-                    }
-                    let entry_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    let created = val.get("timestamp").and_then(parse_timestamp);
-                    // Mail metadata applies only to the immediately following delivery.
-                    let mail_trigger = mail_metadata.take().and_then(|(previous, trigger)| {
-                        (line_idx.checked_sub(1) == Some(previous)).then_some(trigger)
-                    });
-                    if rollbacks.observe(&val, messages.len()) {
-                        native_history.close_rollback_scope();
-                        usage_window.reset(messages.len());
-                        model_context.model = None;
-                    }
-                    // Realtime speech has its own session and observation time. Interleaving
-                    // speech with agent work does not place it in that model turn.
-                    if entry_type == "realtime_item" {
-                        if let Some(speech) =
-                            realtime::speech(&val["payload"], created, native_history.scope().0)
-                        {
-                            update_time_bounds(&mut started_at, &mut ended_at, speech.created_at);
-                            messages.push(speech);
-                        }
-                        continue;
-                    }
-                    let identity = native_history.observe(&val);
-                    let reply_projection = assistant_replies::Projection::from_record(&val);
-
-                    let next_message = messages.len();
-                    match entry_type {
-                        "inter_agent_communication_metadata" => {
-                            mail_metadata = val["payload"]["trigger_turn"]
-                                .as_bool()
-                                .map(|flag| (line_idx, flag));
-                        }
-                        "inter_agent_communication" => {
-                            if let Some(mail) =
-                                response_items::standalone_mail(&val["payload"], created)
-                            {
-                                update_time_bounds(&mut started_at, &mut ended_at, created);
-                                messages.push(mail);
-                            }
-                        }
-                        "session_meta" => {
-                            if let Some(payload) = val.get("payload") {
-                                // Codex writes the owner's header first. Later headers may
-                                // be copies from the parent of a fork.
-                                if native_thread.is_none() {
-                                    native_thread = thread::Owner::from_header(payload);
-                                    if skip_subagents
-                                        && native_thread.as_ref().is_some_and(|t| t.is_subagent)
-                                    {
-                                        continue 'sources;
-                                    }
-                                }
-                                model_context.provider =
-                                    ModelContext::label(payload, "model_provider");
-                                model_context.model = None;
-                                // Inherited headers still scope their messages and usage,
-                                // but only the owning thread can change its workspace.
-                                // ID-less legacy logs retain their existing last-header rule.
-                                if native_thread
-                                    .as_ref()
-                                    .is_none_or(|owner| owner.owns_header(payload))
-                                {
-                                    session_cwd = payload
-                                        .get("cwd")
-                                        .and_then(Value::as_str)
-                                        .map(PathBuf::from);
-                                }
-                            }
-                            update_time_bounds(&mut started_at, &mut ended_at, created);
-                        }
-                        "turn_context" => {
-                            model_context.model = val
-                                .get("payload")
-                                .and_then(|p| ModelContext::label(p, "model"));
-                        }
-                        "token_usage_record" => {
-                            native_history.attach_usage(
-                                &val,
-                                created,
-                                compact_message_extra,
-                                &mut usage_window,
-                                &mut messages,
-                            );
-                            update_time_bounds(&mut started_at, &mut ended_at, created);
-                        }
-                        "response_item" => {
-                            if let Some(payload) = val.get("payload") {
-                                let payload_type = payload.get("type").and_then(|v| v.as_str());
-
-                                match payload_type {
-                                    Some(
-                                        "agent_message"
-                                        | "web_search_call"
-                                        | "local_shell_call"
-                                        | "tool_search_call"
-                                        | "tool_search_output"
-                                        | "image_generation_call",
-                                    ) => {
-                                        if let Some(mut message) = response_items::parse(
-                                            &val,
-                                            created,
-                                            compact_message_extra,
-                                        ) {
-                                            if payload_type == Some("agent_message")
-                                                && let Some(trigger) = mail_trigger
-                                            {
-                                                message.extra["cass"]["response_item"]["trigger_turn"] =
-                                                    Value::Bool(trigger);
-                                            }
-                                            update_time_bounds(
-                                                &mut started_at,
-                                                &mut ended_at,
-                                                created,
-                                            );
-                                            messages.push(message);
-                                        }
-                                    }
-                                    Some(
-                                        "function_call"
-                                        | "custom_tool_call"
-                                        | "function_call_output"
-                                        | "custom_tool_call_output",
-                                    ) => {
-                                        if let Some(message) = response_items::function(
-                                            val,
-                                            created,
-                                            compact_message_extra,
-                                        ) {
-                                            update_time_bounds(
-                                                &mut started_at,
-                                                &mut ended_at,
-                                                created,
-                                            );
-                                            messages.push(message);
-                                        }
-                                    }
-                                    // Plain messages: assistant `output_text`,
-                                    // user/developer `input_text`, or legacy
-                                    // string content. Encrypted `reasoning`
-                                    // items have no plaintext content and are
-                                    // intentionally skipped here (plaintext
-                                    // reasoning arrives via `event_msg`).
-                                    _ => {
-                                        let role = payload
-                                            .get("role")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("agent");
-                                        if role == "user" {
-                                            usage_window.reset(messages.len());
-                                        }
-
-                                        let (content_str, media_only) =
-                                            if matches!(payload_type, None | Some("message"))
-                                                && payload.get("role").is_some_and(Value::is_string)
-                                            {
-                                                response_content(&payload["content"])
-                                            } else {
-                                                (flatten_content(&payload["content"]), false)
-                                            };
-
-                                        if content_str.trim().is_empty() {
-                                            continue;
-                                        }
-
-                                        update_time_bounds(&mut started_at, &mut ended_at, created);
-                                        if role == "user"
-                                            && payload
-                                                .get("content")
-                                                .is_some_and(user_prompts::text_only_content)
-                                        {
-                                            user_prompts.observe(
-                                                user_prompts::Stream::Response,
-                                                line_idx,
-                                                messages.len(),
-                                                &content_str,
-                                                created,
-                                                identity.turn_id.as_deref(),
-                                            );
-                                        }
-                                        let mut invocations = payload.get("content").map_or_else(
-                                            Vec::new,
-                                            extract_invocations_from_content_blocks,
-                                        );
-                                        unwrap_skill_invocations(&mut invocations);
-
-                                        messages.push(NormalizedMessage {
-                                            idx: 0,
-                                            role: role.to_string(),
-                                            author: None,
-                                            created_at: created,
-                                            content: content_str,
-                                            extra: if compact_message_extra || media_only {
-                                                CodexConnector::compact_message_extra(&val)
-                                            } else {
-                                                val
-                                            },
-                                            invocations,
-                                            snippets: Vec::new(),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        "event_msg" => {
-                            if let Some(payload) = val.get("payload") {
-                                let event_type = payload.get("type").and_then(|v| v.as_str());
-
-                                match event_type {
-                                    Some("item_completed") => {
-                                        // Only native UserMessage text can be
-                                        // an event-side prompt copy. Media and
-                                        // unknown parts are not identified by
-                                        // their rendered text, and user-shell
-                                        // commands are distinct user activity.
-                                        let pairable_prompt =
-                                            payload.get("item").is_some_and(|item| {
-                                                item.get("type").and_then(Value::as_str)
-                                                    == Some("UserMessage")
-                                                    && item.get("content").is_some_and(
-                                                        user_prompts::text_only_content,
-                                                    )
-                                            });
-                                        for message in completed_items::parse(
-                                            &val,
-                                            created,
-                                            compact_message_extra,
-                                        ) {
-                                            if message.role == "user" {
-                                                usage_window.reset(messages.len());
-                                                if pairable_prompt {
-                                                    user_prompts.observe(
-                                                        user_prompts::Stream::Event,
-                                                        line_idx,
-                                                        messages.len(),
-                                                        &message.content,
-                                                        created,
-                                                        identity.turn_id.as_deref(),
-                                                    );
-                                                }
-                                            }
-                                            update_time_bounds(
-                                                &mut started_at,
-                                                &mut ended_at,
-                                                message.created_at,
-                                            );
-                                            messages.push(message);
-                                        }
-                                    }
-                                    Some("task_started" | "turn_started") => {
-                                        model_context.model = None;
-                                        usage_window.reset(messages.len());
-                                    }
-                                    Some("user_message") => {
-                                        usage_window.reset(messages.len());
-                                        let text = payload
-                                            .get("message")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("");
-                                        if !text.is_empty() {
-                                            update_time_bounds(
-                                                &mut started_at,
-                                                &mut ended_at,
-                                                created,
-                                            );
-                                            user_prompts.observe(
-                                                user_prompts::Stream::Event,
-                                                line_idx,
-                                                messages.len(),
-                                                text,
-                                                created,
-                                                identity.turn_id.as_deref(),
-                                            );
-                                            messages.push(NormalizedMessage {
-                                                idx: 0,
-                                                role: "user".to_string(),
-                                                author: None,
-                                                created_at: created,
-                                                content: text.to_string(),
-                                                extra: if compact_message_extra {
-                                                    CodexConnector::compact_message_extra(&val)
-                                                } else {
-                                                    val
-                                                },
-                                                invocations: Vec::new(),
-                                                snippets: Vec::new(),
-                                            });
-                                        }
-                                    }
-                                    Some("agent_message") => {
-                                        if let Some(reply) =
-                                            assistant_replies::legacy(&val, created)
-                                        {
-                                            update_time_bounds(
-                                                &mut started_at,
-                                                &mut ended_at,
-                                                created,
-                                            );
-                                            messages.push(reply);
-                                        }
-                                    }
-                                    Some("agent_reasoning") => {
-                                        let text = payload
-                                            .get("text")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("");
-                                        if !text.is_empty() {
-                                            update_time_bounds(
-                                                &mut started_at,
-                                                &mut ended_at,
-                                                created,
-                                            );
-                                            messages.push(NormalizedMessage {
-                                                idx: 0,
-                                                role: "assistant".to_string(),
-                                                author: Some("reasoning".to_string()),
-                                                created_at: created,
-                                                content: text.to_string(),
-                                                extra: if compact_message_extra {
-                                                    CodexConnector::compact_message_extra(&val)
-                                                } else {
-                                                    val
-                                                },
-                                                invocations: Vec::new(),
-                                                snippets: Vec::new(),
-                                            });
-                                        }
-                                    }
-                                    Some("tool_call") => {
-                                        // Codex event_msg/tool_call events carry structured
-                                        // tool data that should produce invocations.
-                                        let tool_name = payload
-                                            .get("name")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("unknown")
-                                            .to_string();
-                                        let arguments = payload
-                                            .get("input")
-                                            .or_else(|| payload.get("arguments"))
-                                            .cloned();
-                                        let call_id = payload
-                                            .get("call_id")
-                                            .or_else(|| payload.get("id"))
-                                            .and_then(|v| v.as_str())
-                                            .map(String::from);
-
-                                        let content_text = format!("[Tool: {tool_name}]");
-                                        update_time_bounds(&mut started_at, &mut ended_at, created);
-                                        let mut invocations = vec![NormalizedInvocation {
-                                            kind: "tool".to_string(),
-                                            name: tool_name,
-                                            raw_name: None,
-                                            call_id,
-                                            arguments,
-                                        }];
-                                        unwrap_skill_invocations(&mut invocations);
-                                        messages.push(NormalizedMessage {
-                                            idx: 0,
-                                            role: "assistant".to_string(),
-                                            author: None,
-                                            created_at: created,
-                                            content: content_text,
-                                            extra: if compact_message_extra {
-                                                CodexConnector::compact_message_extra(&val)
-                                            } else {
-                                                val
-                                            },
-                                            invocations,
-                                            snippets: Vec::new(),
-                                        });
-                                    }
-                                    Some("token_count") => {
-                                        if let Some(token_usage) =
-                                            CodexConnector::token_usage_from_payload(payload)
-                                        {
-                                            let target = usage_window.target(
-                                                &messages,
-                                                native_history.duplicates(),
-                                                native_history.scope(),
-                                            );
-                                            CodexConnector::attach_token_usage(
-                                                target.and_then(|index| messages.get_mut(index)),
-                                                token_usage,
-                                                &source_path,
-                                                line_idx + 1,
-                                            );
-                                        } else {
-                                            tracing::debug!(
-                                                path = %source_path.display(),
-                                                line_number = line_idx + 1,
-                                                "codex token_count event missing token fields; skipping"
-                                            );
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    for message in &mut messages[next_message..] {
-                        identity.annotate(message);
-                        let model_in_scope = !matches!(
-                            (identity.turn_id.as_deref(), native_history.scope().1),
-                            (Some(item_turn), Some(active_turn)) if item_turn != active_turn
-                        );
-                        model_context.annotate(message, model_in_scope);
-                    }
-                    let observed = assistant_replies.reconcile(
-                        line_idx,
-                        reply_projection,
-                        next_message,
-                        &mut messages,
-                    );
-                    for (offset, message) in messages[observed..].iter().enumerate() {
-                        native_history.observe_message(observed + offset, message);
                     }
                 }
                 snapshot = reader.into_snapshot();
-                rollback_metadata = rollbacks.annotate(&mut messages, user_prompts.event_copies());
-                user_prompts.finish(&mut messages);
-                completed_items::coalesce(&mut messages);
-                crate::types::reindex_messages(&mut messages);
+                if format == RolloutFormat::ExecCapture {
+                    completed_items::coalesce(&mut messages);
+                    crate::types::reindex_messages(&mut messages);
+                } else {
+                    let output = reducer.finish();
+                    messages = output.messages;
+                    started_at = output.started_at;
+                    ended_at = output.ended_at;
+                    session_cwd = output.workspace;
+                    rollback_metadata = output.metadata.pointer("/codex/rollback").cloned();
+                    rollout_metadata = Some(output.metadata);
+                }
             } else {
                 // Legacy single-file rollouts can be huge; enforce the
                 // project's 100MB scan cap (chatgpt policy).
@@ -1390,6 +962,12 @@ fn scan_codex_with_hooks(
                 }}),
                 messages,
             };
+            if let Some(Value::Object(metadata)) = rollout_metadata {
+                conv.metadata
+                    .as_object_mut()
+                    .expect("conversation metadata is an object")
+                    .extend(metadata);
+            }
             if let Some(thread) = native_thread {
                 thread.annotate(&mut conv.metadata);
             } else if let Some(thread) = exec_thread_metadata {

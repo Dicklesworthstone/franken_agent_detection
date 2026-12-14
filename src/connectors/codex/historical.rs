@@ -10,7 +10,7 @@ use super::{
     response_content, response_items, unwrap_skill_invocations,
 };
 
-pub(super) fn is_header(value: &Value) -> bool {
+pub(crate) fn is_header(value: &Value) -> bool {
     value.get("type").is_none()
         && value.get("record_type").is_none()
         && value.get("id").and_then(Value::as_str).is_some_and(|id| {
@@ -26,7 +26,7 @@ pub(super) fn is_header(value: &Value) -> bool {
         && value.get("timestamp").and_then(parse_timestamp).is_some()
 }
 
-pub(super) fn is_response(item: &Value) -> bool {
+pub(crate) fn is_response(item: &Value) -> bool {
     matches!(
         item["type"].as_str(),
         Some(
