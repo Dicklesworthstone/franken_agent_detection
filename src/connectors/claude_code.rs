@@ -668,13 +668,13 @@ fn usage_only_extra(
     content.clear();
     // Server-side results may already have an elided projection that drops
     // encrypted or encoded payloads while retaining usage and call links.
-    let mut extra = if let Some(projected) = projected {
-        projected.clone()
-    } else if compact {
-        ClaudeCodeConnector::compact_message_extra(raw)
-    } else {
-        raw.clone()
-    };
+    let mut extra = projected.cloned().unwrap_or_else(|| {
+        if compact {
+            ClaudeCodeConnector::compact_message_extra(raw)
+        } else {
+            raw.clone()
+        }
+    });
     if !extra.get("cass").is_some_and(Value::is_object) {
         extra["cass"] = Value::Object(Map::new());
     }
@@ -1114,13 +1114,13 @@ fn scan_claude_with_readers<R: BufRead>(
                         author,
                         created_at: created,
                         content: content_str,
-                        extra: if let Some(extra) = usage_extra.or(projected_extra) {
-                            extra
-                        } else if compact_message_extra {
-                            ClaudeCodeConnector::compact_message_extra(&val)
-                        } else {
-                            val
-                        },
+                        extra: usage_extra.or(projected_extra).unwrap_or_else(|| {
+                            if compact_message_extra {
+                                ClaudeCodeConnector::compact_message_extra(&val)
+                            } else {
+                                val
+                            }
+                        }),
                         invocations,
                         snippets: Vec::new(),
                     });

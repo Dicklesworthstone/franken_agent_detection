@@ -98,7 +98,7 @@ pub enum ImportAuthority {
     ObserveOnly,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportedJsonRecord {
     pub id: TranscriptRecordId,
     /// Zero-based delivery order within this source, not a timestamp sort.
@@ -185,7 +185,7 @@ pub struct TranscriptOutcome {
     pub reached_eof: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum TranscriptEvent {
     Record(ImportedJsonRecord),
@@ -297,7 +297,9 @@ pub struct SelectedTranscriptFile {
 }
 
 /// Read only explicitly selected files, continuing healthy siblings after a
-/// source failure. Empty selections do nothing; directories are refused.
+/// source failure.
+///
+/// Empty selections do nothing; directories are refused.
 /// Duplicate identities are rejected before opening any file.
 ///
 /// The opened file and its path are checked around record delivery and before
