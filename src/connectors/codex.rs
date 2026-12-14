@@ -906,10 +906,18 @@ fn scan_codex_with_hooks(
                                 model_context.provider =
                                     ModelContext::label(payload, "model_provider");
                                 model_context.model = None;
-                                session_cwd = payload
-                                    .get("cwd")
-                                    .and_then(|v| v.as_str())
-                                    .map(PathBuf::from);
+                                // Inherited headers still scope their messages and usage,
+                                // but only the owning thread can change its workspace.
+                                // ID-less legacy logs retain their existing last-header rule.
+                                if native_thread
+                                    .as_ref()
+                                    .is_none_or(|owner| owner.owns_header(payload))
+                                {
+                                    session_cwd = payload
+                                        .get("cwd")
+                                        .and_then(Value::as_str)
+                                        .map(PathBuf::from);
+                                }
                             }
                             update_time_bounds(&mut started_at, &mut ended_at, created);
                         }

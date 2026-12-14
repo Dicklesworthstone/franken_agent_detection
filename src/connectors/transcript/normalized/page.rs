@@ -101,7 +101,9 @@ impl NativeState {
 }
 
 /// Trusted caller-owned checkpoint for native normalization of an immutable
-/// snapshot. Persist it transactionally with accepted events after a page call
+/// snapshot.
+///
+/// Persist it transactionally with accepted events after a page call
 /// succeeds. Replaying an earlier checkpoint reproduces the same message keys.
 ///
 /// The checkpoint retains native session/model/lifecycle state, completed item
@@ -165,6 +167,7 @@ impl NormalizedTranscriptCursor {
 }
 
 /// Cumulative coverage through this page and an optional native checkpoint.
+///
 /// A clean page boundary reports `Limited` without adding a gap or finalizing
 /// native state. Only EOF can report `Complete`; failures retain the one-shot
 /// import's partial-coverage semantics. A missing continuation also occurs on

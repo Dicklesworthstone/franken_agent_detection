@@ -1,7 +1,9 @@
 //! Native Codex thread IDs correlate forks and spawned workers across rollout files.
 #![cfg(feature = "connectors")]
 
-use franken_agent_detection::{CodexConnector, Connector, ScanContext, ScanRoot};
+use franken_agent_detection::{
+    CodexConnector, Connector, ScanContext, ScanRoot, extract_codex_tokens,
+};
 use serde_json::{Value, json};
 use std::fs;
 
@@ -79,6 +81,191 @@ fn scope(path: &std::path::Path) -> ScanContext {
         vec![ScanRoot::local(path.to_path_buf())],
         None,
     )
+}
+
+fn write_rows(path: &std::path::Path, rows: &[Value]) {
+    fs::write(
+        path,
+        rows.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn only_owner_headers_can_change_an_identified_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let owner = json!({"id":"fork","cwd":"/owner","forked_from_id":"parent"});
+    let foreign = json!({"id":"parent","cwd":"/parent"});
+    let cases = [
+        (
+            "foreign_workspace",
+            vec![owner.clone(), foreign.clone()],
+            Some("/owner"),
+            Some("fork"),
+        ),
+        (
+            "foreign_missing_workspace",
+            vec![owner.clone(), json!({"id":"parent"})],
+            Some("/owner"),
+            Some("fork"),
+        ),
+        (
+            "unidentified_workspace",
+            vec![owner.clone(), json!({"cwd":"/unidentified"})],
+            Some("/owner"),
+            Some("fork"),
+        ),
+        (
+            "unidentified_missing_workspace",
+            vec![owner.clone(), json!({})],
+            Some("/owner"),
+            Some("fork"),
+        ),
+        (
+            "blank_identity",
+            vec![owner.clone(), json!({"id":" ","cwd":"/unidentified"})],
+            Some("/owner"),
+            Some("fork"),
+        ),
+        (
+            "same_owner_updated_workspace",
+            vec![
+                owner.clone(),
+                json!({"id":"fork","cwd":"/updated"}),
+                foreign.clone(),
+            ],
+            Some("/updated"),
+            Some("fork"),
+        ),
+        (
+            "same_owner_missing_workspace",
+            vec![owner, json!({"id":"fork"}), foreign.clone()],
+            None,
+            Some("fork"),
+        ),
+        (
+            "owner_has_no_workspace",
+            vec![json!({"id":"fork"}), foreign.clone()],
+            None,
+            Some("fork"),
+        ),
+        (
+            "legacy_updated_workspace",
+            vec![json!({"cwd":"/legacy"}), json!({"cwd":"/updated"})],
+            Some("/updated"),
+            None,
+        ),
+        (
+            "legacy_missing_workspace",
+            vec![json!({"cwd":"/legacy"}), json!({})],
+            None,
+            None,
+        ),
+        (
+            "first_identified_owner",
+            vec![
+                json!({"cwd":"/legacy"}),
+                json!({"id":"fork","cwd":"/identified"}),
+                foreign.clone(),
+            ],
+            Some("/identified"),
+            Some("fork"),
+        ),
+        (
+            "first_identified_owner_without_workspace",
+            vec![json!({"cwd":"/legacy"}), json!({"id":"fork"}), foreign],
+            None,
+            Some("fork"),
+        ),
+    ];
+    for (name, headers, workspace, owner_id) in cases {
+        let file = temp.path().join(format!("rollout-{name}.jsonl"));
+        let mut rows: Vec<_> = headers
+            .into_iter()
+            .map(|payload| json!({"type":"session_meta","payload":payload}))
+            .collect();
+        rows.push(
+            json!({"type":"response_item","payload":{"role":"user","content":"visible history"}}),
+        );
+        write_rows(&file, &rows);
+        let conversations = CodexConnector::new().scan(&scope(&file)).unwrap();
+        assert_eq!(conversations.len(), 1, "{name}");
+        let conversation = &conversations[0];
+        assert_eq!(
+            conversation.workspace.as_deref(),
+            workspace.map(std::path::Path::new),
+            "{name}"
+        );
+        assert_eq!(
+            conversation.metadata["codex"]["thread_id"].as_str(),
+            owner_id,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn inherited_headers_keep_message_and_accounting_scope_without_rewriting_owner_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("rollout-fork.jsonl");
+    write_rows(
+        &file,
+        &[
+            json!({"type":"session_meta","payload":{"id":"fork","cwd":"/owner/project",
+                "model_provider":"fork-provider","forked_from_id":"parent"}}),
+            json!({"type":"turn_context","payload":{"turn_id":"fork-turn","model":"fork-default"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":"fork answer"}]}}),
+            json!({"type":"token_usage_record","payload":{"thread_id":"fork","turn_id":"fork-turn",
+                "response_id":"fork-response","model":"fork-sampled",
+                "usage":{"input_tokens":4,"output_tokens":3}}}),
+            json!({"type":"session_meta","payload":{"id":"parent","cwd":"/parent/project",
+                "model_provider":"parent-provider"}}),
+            json!({"type":"turn_context","payload":{"turn_id":"parent-turn","model":"parent-default"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":"parent answer"}]}}),
+            json!({"type":"token_usage_record","payload":{"thread_id":"parent","turn_id":"parent-turn",
+                "response_id":"parent-response","model":"parent-sampled",
+                "usage":{"input_tokens":7,"output_tokens":5}}}),
+        ],
+    );
+    let ctx = ScanContext::with_roots(
+        temp.path().join("cass"),
+        vec![ScanRoot::local(file).with_rewrite("/owner", "/mapped")],
+        None,
+    );
+    let conversations = CodexConnector::new().scan(&ctx).unwrap();
+    assert_eq!(conversations.len(), 1);
+    let conversation = &conversations[0];
+    assert_eq!(
+        conversation.workspace.as_deref(),
+        Some(std::path::Path::new("/mapped/project"))
+    );
+    assert_eq!(
+        conversation.metadata["cass"]["workspace_original"],
+        "/owner/project"
+    );
+    assert_eq!(conversation.metadata["codex"]["thread_id"], "fork");
+    assert_eq!(conversation.messages.len(), 2);
+    for (message, thread, input, output) in [
+        (&conversation.messages[0], "fork", 4, 3),
+        (&conversation.messages[1], "parent", 7, 5),
+    ] {
+        assert_eq!(message.content, format!("{thread} answer"));
+        assert_eq!(message.extra["cass"]["thread_id"], thread);
+        assert_eq!(message.extra["cass"]["turn_id"], format!("{thread}-turn"));
+        assert_eq!(message.extra["cass"]["model"], format!("{thread}-sampled"));
+        assert_eq!(
+            message.extra["cass"]["provider"],
+            format!("{thread}-provider")
+        );
+        let tokens = extract_codex_tokens(&message.extra);
+        assert_eq!(tokens.input_tokens, Some(input));
+        assert_eq!(tokens.output_tokens, Some(output));
+    }
 }
 
 #[test]

@@ -77,6 +77,11 @@ impl Owner {
         })
     }
 
+    /// Later copies from another thread cannot change the owner's workspace.
+    pub(super) fn owns_header(&self, payload: &Value) -> bool {
+        label(&self.metadata, "thread_id").is_some_and(|owner| label(payload, "id") == Some(owner))
+    }
+
     /// The paginated projector requires a record ordinal and omits the
     /// persisted parent prefix from the child's own turns and realtime history.
     pub(super) fn excludes_record(&self, record: &Value) -> bool {
