@@ -343,6 +343,14 @@ scan roots limit both to the selected scope. Overlapping roots share one
 history, with the most specific selection supplying its origin and workspace
 mapping.
 
+Aider histories larger than 100 MiB remain readable when each individual launch
+fits within that bound. A first pass validates the text and resolves launch
+boundaries, including examples inside balanced Markdown fences. The connector
+then reads and delivers one launch at a time. The reader buffers one launch and its messages,
+alongside a list of launch offsets. Invalid UTF-8 or an oversized launch suppresses the
+entire file's delivery and completion. File changes or read failures require a
+retry, and long reads report progress during both passes.
+
 The `copilot` / `github-copilot` connector reads VS Code chat stores and
 extension exports. Copilot CLI histories belong to `copilot_cli`, including
 when both connectors scan one supplied home directory. Detection and source

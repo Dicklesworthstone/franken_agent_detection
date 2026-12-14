@@ -10,6 +10,8 @@
 //! Each run starts with `# aider chat started at …`. Markers inside a fenced
 //! block stay content.
 
+mod history;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -23,8 +25,10 @@ use super::scan::{
     SourceScanHooks,
 };
 use super::source_read::{SourceFailures, SourceSnapshot};
+#[cfg(test)]
+use super::utils::read_capped;
 use super::utils::{
-    excluded_scan_paths_from_env, path_is_excluded, read_capped, source_file_modified_since,
+    excluded_scan_paths_from_env, path_is_excluded, source_file_modified_since,
     unwrap_skill_invocations,
 };
 use super::{Connector, franken_detection_for_connector};
@@ -256,6 +260,7 @@ impl AiderConnector {
         Ok(run.conversation(path, 0, mtime, false))
     }
 
+    #[cfg(test)]
     fn read_chat_history(path: &Path) -> Result<Option<(String, i64)>> {
         // History files accumulate for years; enforce the project's 100MB scan cap.
         let text = match read_capped(path) {
@@ -474,8 +479,11 @@ impl Connector for AiderConnector {
                     continue;
                 }
             };
-            let parsed = match Self::read_chat_history(&discovered.source_path) {
-                Ok(conversation) => conversation,
+            let parsed = match history::HistoryReader::open(
+                &discovered.source_path,
+                ctx.progress_tick.as_ref(),
+            ) {
+                Ok(history) => history,
                 Err(error) => {
                     failures.record(&discovered.source_path, error);
                     continue;
@@ -485,16 +493,33 @@ impl Connector for AiderConnector {
                 failures.record(&discovered.source_path, error);
                 continue;
             }
-            if let Some((text, mtime)) = parsed {
+            if let Some(mut history) = parsed {
                 let owner = ctx.scan_roots.iter().find(|root| {
                     root.path == discovered.scan_root && root.origin == discovered.origin
                 });
                 let mut count = 0;
-                for run in history_runs(text.trim_start_matches('\u{feff}')) {
-                    let mut conv = run.conversation(
+                for index in 0..history.runs.len() {
+                    let range = history.runs[index];
+                    let text = match history
+                        .read_run(range, ctx.progress_tick.as_ref())
+                        .and_then(|text| {
+                            snapshot.check(&discovered.source_path)?;
+                            Ok(text)
+                        }) {
+                        Ok(text) => text,
+                        Err(error) => {
+                            failures.record(&discovered.source_path, error);
+                            continue 'sources;
+                        }
+                    };
+                    let mut conv = HistoryRun {
+                        content: &text,
+                        started: range.started,
+                    }
+                    .conversation(
                         &discovered.source_path,
-                        count,
-                        mtime,
+                        index,
+                        history.modified_at_ms,
                         discovered.origin.is_remote(),
                     );
                     conv.metadata["origin"] = json!(discovered.origin);
@@ -503,7 +528,10 @@ impl Connector for AiderConnector {
                     }
                     on_conversation(conv)?;
                     count += 1;
-                    if let Err(error) = snapshot.check(&discovered.source_path) {
+                    if let Err(error) = history
+                        .check()
+                        .and_then(|()| snapshot.check(&discovered.source_path))
+                    {
                         failures.record(&discovered.source_path, error);
                         continue 'sources;
                     }
@@ -589,6 +617,7 @@ impl HistoryRun<'_> {
 
 // Aider appends one native header per invocation, including launches that end
 // before the first prompt. Keep headerless imports and nonempty older prefixes.
+#[cfg(test)]
 fn history_runs(content: &str) -> impl Iterator<Item = HistoryRun<'_>> {
     let mut starts = Vec::new();
     let mut fence = None;
