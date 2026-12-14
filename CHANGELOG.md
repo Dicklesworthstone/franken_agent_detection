@@ -78,6 +78,13 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **Codebuff / Freebuff: ingest complete large native chat arrays.** Project
+  one bounded message at a time, removing the aggregate 100 MiB cutoff and the
+  duplicate raw conversation allocation. Keep per-message limits, byte progress,
+  strict complete-array validation and native message/tool/credit semantics.
+  Validate the transcript and admitted state through final delivery, retaining
+  healthy sibling chats and immediate consumer cancellation on source changes.
+
 - **Copilot: refresh native sessions when workspace metadata changes.** Share
   source selection across discovery and scanning, scope existing and deleted
   `workspace.json` events to their owning storage directory, honor sidecar

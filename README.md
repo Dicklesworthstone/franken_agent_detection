@@ -739,6 +739,15 @@ token estimates. State created after source selection is picked up by the next
 scan. This connector uses the streaming boundary fallback because a
 transcript-only receipt cannot certify optional metadata that appears later.
 
+Native chat arrays can exceed 100 MiB in total. The reader projects one bounded
+message at a time and moves it into the normalized history without retaining a
+second raw copy of the entire array. Each message keeps a 100 MiB limit, reads
+stop at the opened source's byte length, and byte progress continues during
+large records. Malformed or duplicate final records reject the complete chat.
+The selected transcript and admitted state are checked before and after parsing
+and through the final consumer callback. Changed sources require a retry after
+healthy sibling chats have streamed; consumer cancellation stops immediately.
+
 Whole-home SSH mirrors also retain the shared Codebuff / Freebuff store inside
 its selected copied home. Retained home basenames and explicit contents-only
 copies preserve source provenance and workspace mappings. Missing, malformed

@@ -8,6 +8,7 @@
 //! never the writing binary. The transcript is an unversioned `ChatMessage[]`.
 
 mod mirror;
+mod reader;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use walkdir::WalkDir;
 
+use super::source_read::GroupSnapshot;
 use super::utils::{
     env_var_nonempty, excluded_scan_paths_from_env, path_is_excluded, read_capped,
     unwrap_skill_invocations,
@@ -353,82 +355,84 @@ fn render_blocks(blocks: &[Value], invocations: &mut Vec<NormalizedInvocation>) 
 fn parse_session(
     source: &DiscoveredSourceFile,
     state_path: Option<&Path>,
+    ctx: &ScanContext,
 ) -> Result<Option<NormalizedConversation>> {
     let external_id =
         session_key(&source.source_path).context("not a shared CLI transcript path")?;
-    let raw =
-        read_capped(&source.source_path)?.context("shared CLI transcript exceeds scan size cap")?;
-    let records: Value =
-        serde_json::from_str(&raw).context("invalid Codebuff / Freebuff transcript JSON")?;
-    let records = records
-        .as_array()
-        .context("unsupported Codebuff / Freebuff transcript: expected ChatMessage array")?;
     let mut messages = Vec::new();
     let mut ids = HashSet::new();
-    for (idx, record) in records.iter().enumerate() {
-        let id = required_string(record, "id")?;
-        ensure!(
-            !id.trim().is_empty() && ids.insert(id),
-            "missing or duplicate shared CLI message ID at record {idx}"
-        );
-        let variant = required_string(record, "variant")?;
-        let role = match variant {
-            "user" => "user",
-            "ai" | "agent" => "assistant",
-            "error" => "system",
-            _ => bail!("unsupported shared CLI message variant at record {idx}"),
-        };
-        let base = required_string(record, "content")?;
-        let timestamp = required_string(record, "timestamp")?;
-        let (created_at, created_at_source) = message_created_at(id, timestamp)
-            .with_context(|| format!("invalid shared CLI timestamp at record {idx}"))?;
-        let mut invocations = Vec::new();
-        let block_text = record
-            .get("blocks")
-            .map(|blocks| {
-                render_blocks(
-                    blocks
-                        .as_array()
-                        .context("message blocks must be an array")?,
-                    &mut invocations,
-                )
-            })
-            .transpose()?
-            .unwrap_or_default();
-        unwrap_skill_invocations(&mut invocations);
-        let content = if block_text.is_empty() || block_text == base {
-            base.to_owned()
-        } else if base.is_empty() {
-            block_text
-        } else {
-            format!("{base}\n{block_text}")
-        };
-        // Preserve chat fields and all original blocks without projecting the
-        // embedded SDK execution state (file trees, system prompts, etc.) into
-        // the normalized transcript. Credits are never re-labelled as tokens.
-        let mut extra = record.clone();
-        if let Some(metadata) = extra.get_mut("metadata").and_then(Value::as_object_mut) {
-            metadata.remove("runState");
-        }
-        extra["codebuff_message_id"] = json!(id);
-        extra["codebuff_created_at_source"] = json!(created_at_source);
-        if !invocations.is_empty() {
-            extra["cass"] = json!({"tool_call_count": invocations.len()});
-        }
-        messages.push(NormalizedMessage {
-            idx: i64::try_from(idx).context("too many shared CLI messages")?,
-            role: role.into(),
-            author: record
+    reader::visit(
+        &source.source_path,
+        ctx.progress_tick.as_ref(),
+        &mut |record, idx| {
+            let id = required_string(&record, "id")?.to_owned();
+            ensure!(
+                !id.trim().is_empty() && ids.insert(id.clone()),
+                "missing or duplicate shared CLI message ID at record {idx}"
+            );
+            let variant = required_string(&record, "variant")?;
+            let role = match variant {
+                "user" => "user",
+                "ai" | "agent" => "assistant",
+                "error" => "system",
+                _ => bail!("unsupported shared CLI message variant at record {idx}"),
+            };
+            let base = required_string(&record, "content")?;
+            let timestamp = required_string(&record, "timestamp")?;
+            let (created_at, created_at_source) = message_created_at(&id, timestamp)
+                .with_context(|| format!("invalid shared CLI timestamp at record {idx}"))?;
+            let mut invocations = Vec::new();
+            let block_text = record
+                .get("blocks")
+                .map(|blocks| {
+                    render_blocks(
+                        blocks
+                            .as_array()
+                            .context("message blocks must be an array")?,
+                        &mut invocations,
+                    )
+                })
+                .transpose()?
+                .unwrap_or_default();
+            unwrap_skill_invocations(&mut invocations);
+            let content = if block_text.is_empty() || block_text == base {
+                base.to_owned()
+            } else if base.is_empty() {
+                block_text
+            } else {
+                format!("{base}\n{block_text}")
+            };
+            let author = record
                 .pointer("/agent/agentName")
                 .and_then(Value::as_str)
-                .map(str::to_owned),
-            created_at,
-            content,
-            extra,
-            snippets: Vec::new(),
-            invocations,
-        });
-    }
+                .map(str::to_owned);
+            // Move each projected record into its normalized message. The reader
+            // retains one encoded record, not a second full raw conversation.
+            // Preserve chat fields and all original blocks without projecting the
+            // embedded SDK execution state (file trees, system prompts, etc.) into
+            // the normalized transcript. Credits are never re-labelled as tokens.
+            let mut extra = record;
+            if let Some(metadata) = extra.get_mut("metadata").and_then(Value::as_object_mut) {
+                metadata.remove("runState");
+            }
+            extra["codebuff_message_id"] = json!(id);
+            extra["codebuff_created_at_source"] = json!(created_at_source);
+            if !invocations.is_empty() {
+                extra["cass"] = json!({"tool_call_count": invocations.len()});
+            }
+            messages.push(NormalizedMessage {
+                idx: i64::try_from(idx).context("too many shared CLI messages")?,
+                role: role.into(),
+                author,
+                created_at,
+                content,
+                extra,
+                snippets: Vec::new(),
+                invocations,
+            });
+            Ok(())
+        },
+    )?;
     if messages.is_empty() {
         return Ok(None);
     }
@@ -535,19 +539,39 @@ impl Connector for CodebuffConnector {
         let mut failures = 0_usize;
         for selected in Self::sources(ctx)? {
             let source = &selected.transcript;
+            // Keep the selected transcript and admitted state consistent even
+            // when a large chat takes several progress callbacks to parse.
+            // A sidecar absent at selection remains outside this scan, as it
+            // does in discovery; no durable receipt certifies its absence.
+            let snapshot = GroupSnapshot::capture(
+                std::iter::once(source.clone())
+                    .chain(selected.state.iter().cloned())
+                    .collect(),
+            );
             ctx.tick();
-            match parse_session(
-                source,
-                selected
-                    .state
-                    .as_ref()
-                    .map(|state| state.source_path.as_path()),
-            ) {
-                Ok(Some(mut conversation)) => {
+            let parsed = snapshot.and_then(|snapshot| {
+                snapshot.check()?;
+                let conversation = parse_session(
+                    source,
+                    selected
+                        .state
+                        .as_ref()
+                        .map(|state| state.source_path.as_path()),
+                    ctx,
+                )?;
+                snapshot.check()?;
+                Ok((conversation, snapshot))
+            });
+            match parsed {
+                Ok((Some(mut conversation), snapshot)) => {
                     selected.root.apply_workspace_rewrite(&mut conversation);
                     emit(conversation)?;
+                    if let Err(error) = snapshot.check() {
+                        failures += 1;
+                        first_failure.get_or_insert_with(|| (source.source_path.clone(), error));
+                    }
                 }
-                Ok(None) => {}
+                Ok((None, _)) => {}
                 Err(error) => {
                     failures += 1;
                     first_failure.get_or_insert_with(|| (source.source_path.clone(), error));
