@@ -17,6 +17,9 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::discovery::DiscoveredTranscriptFile;
+use super::selected::{self, FileSelection};
+
 use super::{
     ImportAuthority, ImportedJsonRecord, SelectedTranscriptFile, TranscriptEvent, TranscriptGap,
     TranscriptGapKind, TranscriptIdentity, TranscriptOptions, TranscriptOutcome,
@@ -534,14 +537,41 @@ pub fn stream_normalized_jsonl_files(
     options: NormalizedImportOptions,
     on_event: &mut dyn FnMut(NormalizedTranscriptEvent) -> Result<()>,
 ) -> Result<Vec<NormalizedTranscriptOutcome>> {
+    selected::validate_count(selections.len(), options.transcript)?;
+    let selections: Vec<_> = selections.iter().map(FileSelection::Plain).collect();
+    stream_selected_files(&selections, options, on_event)
+}
+
+/// Normalize files admitted by bounded directory discovery, preserving their
+/// original source identities and guarded directory capabilities.
+///
+/// The discovery observation is rechecked before reading and around delivery.
+/// A changed source cannot be imported as a new revision under its old replay
+/// keys. Discovery coverage remains separate: retain its gaps and outcomes even
+/// when every admitted file has complete normalization coverage.
+pub fn stream_discovered_normalized_jsonl_files(
+    selections: &[DiscoveredTranscriptFile],
+    options: NormalizedImportOptions,
+    on_event: &mut dyn FnMut(NormalizedTranscriptEvent) -> Result<()>,
+) -> Result<Vec<NormalizedTranscriptOutcome>> {
+    selected::validate_count(selections.len(), options.transcript)?;
+    let selections: Vec<_> = selections.iter().map(FileSelection::Discovered).collect();
+    stream_selected_files(&selections, options, on_event)
+}
+
+fn stream_selected_files(
+    selections: &[FileSelection<'_>],
+    options: NormalizedImportOptions,
+    on_event: &mut dyn FnMut(NormalizedTranscriptEvent) -> Result<()>,
+) -> Result<Vec<NormalizedTranscriptOutcome>> {
     options.validate()?;
-    for selection in selections {
-        validate_source(&selection.source)?;
+    for selected in selections {
+        validate_source(&selected.selection().source)?;
     }
     let stop = Cell::new(false);
     let mut active: Option<Normalizer> = None;
     let mut outcomes = Vec::new();
-    super::stream_jsonl_files_controlled(
+    selected::stream_files_controlled(
         selections,
         options.transcript,
         None,
@@ -555,9 +585,9 @@ pub fn stream_normalized_jsonl_files(
             if active.is_none() {
                 let source = selections
                     .iter()
-                    .find(|selected| &selected.source.identity == identity)
+                    .find(|selected| &selected.selection().source.identity == identity)
                     .ok_or_else(|| anyhow::anyhow!("framer emitted an unselected source"))?;
-                active = Some(Normalizer::new(&source.source, options));
+                active = Some(Normalizer::new(&source.selection().source, options));
             }
             let normalizer = active
                 .as_mut()
@@ -586,11 +616,31 @@ pub fn collect_normalized_jsonl_files(
     selections: &[SelectedTranscriptFile],
     options: NormalizedImportOptions,
 ) -> Result<Vec<CollectedNormalizedTranscript>> {
+    selected::validate_count(selections.len(), options.transcript)?;
+    let selections: Vec<_> = selections.iter().map(FileSelection::Plain).collect();
+    collect_selected_files(&selections, options)
+}
+
+/// Collect guarded native imports in the same order as the discovered selection.
+/// Gaps, unavailable files and changed files remain explicit per-source results.
+pub fn collect_discovered_normalized_jsonl_files(
+    selections: &[DiscoveredTranscriptFile],
+    options: NormalizedImportOptions,
+) -> Result<Vec<CollectedNormalizedTranscript>> {
+    selected::validate_count(selections.len(), options.transcript)?;
+    let selections: Vec<_> = selections.iter().map(FileSelection::Discovered).collect();
+    collect_selected_files(&selections, options)
+}
+
+fn collect_selected_files(
+    selections: &[FileSelection<'_>],
+    options: NormalizedImportOptions,
+) -> Result<Vec<CollectedNormalizedTranscript>> {
     let mut results = Vec::new();
     let mut messages = Vec::new();
     let mut observations = Vec::new();
     let mut gaps = Vec::new();
-    stream_normalized_jsonl_files(selections, options, &mut |event| {
+    stream_selected_files(selections, options, &mut |event| {
         match event {
             NormalizedTranscriptEvent::Message(message) => messages.push(message),
             NormalizedTranscriptEvent::Observation(observation) => observations.push(observation),

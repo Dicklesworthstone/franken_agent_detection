@@ -1540,6 +1540,18 @@ exact selected files, preserve replacement/mutation checks, and retain outcomes
 for unreadable sources while continuing healthy siblings. A consumer error stops
 immediately without a successful source outcome or later sibling delivery.
 
+For directory-discovered Claude archives, use
+`stream_discovered_normalized_jsonl_files` or
+`collect_discovered_normalized_jsonl_files` with the saved discovered selections.
+They retain the directory capabilities and original filesystem observations all
+the way through native message projection. A stale file produces a changed-source
+outcome before projection, and each file gets independent native session state,
+message budgets, gaps and coverage. The same SDK terminal-result requirements
+apply to discovered captures. Import batches must fit
+`options.transcript.limits.max_sources`; keep the directory discovery outcomes
+alongside the normalized results. Successful file normalization does not fill a
+missing or limited discovery scope.
+
 `into_conversations` groups the collected messages into the existing
 `NormalizedConversation` model in first-seen session order. It keeps authoritative
 per-message provenance in `extra.cass.import` and source coverage in
