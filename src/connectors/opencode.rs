@@ -39,6 +39,7 @@ use frankensqlite::compat::{OpenFlags, ParamValue, RowExt};
 #[cfg(feature = "opencode")]
 use frankensqlite::{Row, SqliteValue, params};
 
+use super::source_read::SourceFailures;
 use super::sqlite_source::database_for_wal;
 #[cfg(feature = "opencode")]
 use super::sqlite_source::{SqliteSource, sidecar_path};
@@ -85,6 +86,7 @@ use crate::types::{
 };
 
 mod exports;
+mod legacy;
 
 pub struct OpenCodeConnector;
 
@@ -588,7 +590,7 @@ impl OpenCodeConnector {
             }
         }
         if !Self::only_wal_events(ctx) {
-            Self::discover_legacy_storage_sources(ctx, &excluded_paths, &mut out);
+            Self::discover_legacy_storage_sources(ctx, &excluded_paths, &mut out)?;
         }
         Ok(out)
     }
@@ -597,7 +599,7 @@ impl OpenCodeConnector {
         ctx: &ScanContext,
         excluded_paths: &[PathBuf],
         out: &mut Vec<DiscoveredSourceFile>,
-    ) {
+    ) -> Result<()> {
         let mut seen_session_files = HashSet::new();
         for root in Self::storage_source_roots(ctx) {
             if path_is_excluded(&root.path, excluded_paths) {
@@ -606,25 +608,37 @@ impl OpenCodeConnector {
             let session_dir = root.path.join("session");
             let message_dir = root.path.join("message");
             let part_dir = root.path.join("part");
-            if !session_dir.exists() || path_is_excluded(&session_dir, excluded_paths) {
+            if path_is_excluded(&session_dir, excluded_paths) {
                 continue;
             }
 
-            let session_files: Vec<PathBuf> = WalkDir::new(&session_dir)
+            let session_files = WalkDir::new(&session_dir)
+                .sort_by_file_name()
                 .into_iter()
-                .filter_entry(|entry| !path_is_excluded(entry.path(), excluded_paths))
-                .flatten()
-                .filter(|entry| entry.file_type().is_file())
-                .filter(|entry| !path_is_excluded(entry.path(), excluded_paths))
-                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-                .map(|entry| entry.path().to_path_buf())
-                .collect();
+                .filter_entry(|entry| !path_is_excluded(entry.path(), excluded_paths));
+            let mut paths = Vec::new();
+            for entry in session_files {
+                let entry = entry.with_context(|| {
+                    format!("discover OpenCode sessions under {}", session_dir.display())
+                })?;
+                if entry.file_type().is_file()
+                    && entry.path().extension().is_some_and(|ext| ext == "json")
+                {
+                    paths.push(entry.into_path());
+                }
+            }
 
-            for session_file in session_files {
+            for session_file in paths {
                 if !seen_session_files.insert(dedupe_path_key(&session_file)) {
                     continue;
                 }
-                if !session_has_updates(&session_file, &message_dir, &part_dir, ctx.since_ts) {
+                if !session_has_updates(
+                    &session_file,
+                    &message_dir,
+                    &part_dir,
+                    ctx.since_ts,
+                    excluded_paths,
+                )? {
                     continue;
                 }
                 out.push(
@@ -645,9 +659,10 @@ impl OpenCodeConnector {
                     &part_dir,
                     excluded_paths,
                     out,
-                );
+                )?;
             }
         }
+        Ok(())
     }
 
     fn discover_legacy_session_sidecars(
@@ -657,28 +672,16 @@ impl OpenCodeConnector {
         part_dir: &Path,
         excluded_paths: &[PathBuf],
         out: &mut Vec<DiscoveredSourceFile>,
-    ) {
+    ) -> Result<()> {
         let Some(session_id) = session_file.file_stem().and_then(|name| name.to_str()) else {
-            return;
+            return Ok(());
         };
         let session_msg_dir = message_dir.join(session_id);
-        if !session_msg_dir.exists() || path_is_excluded(&session_msg_dir, excluded_paths) {
-            return;
+        if path_is_excluded(&session_msg_dir, excluded_paths) {
+            return Ok(());
         }
 
-        for entry in WalkDir::new(&session_msg_dir)
-            .into_iter()
-            .filter_entry(|entry| !path_is_excluded(entry.path(), excluded_paths))
-            .flatten()
-        {
-            if !entry.file_type().is_file()
-                || path_is_excluded(entry.path(), excluded_paths)
-                || !entry.path().extension().is_some_and(|ext| ext == "json")
-            {
-                continue;
-            }
-
-            let message_file = entry.path().to_path_buf();
+        for message_file in legacy::json_files(&session_msg_dir, excluded_paths)? {
             out.push(
                 DiscoveredSourceFile::new(
                     "opencode",
@@ -689,8 +692,15 @@ impl OpenCodeConnector {
                 )
                 .with_fs_metadata(),
             );
-            Self::discover_legacy_message_parts(root, &message_file, part_dir, excluded_paths, out);
+            Self::discover_legacy_message_parts(
+                root,
+                &message_file,
+                part_dir,
+                excluded_paths,
+                out,
+            )?;
         }
+        Ok(())
     }
 
     fn discover_legacy_message_parts(
@@ -699,39 +709,27 @@ impl OpenCodeConnector {
         part_dir: &Path,
         excluded_paths: &[PathBuf],
         out: &mut Vec<DiscoveredSourceFile>,
-    ) {
+    ) -> Result<()> {
         let Some(message_id) = message_file.file_stem().and_then(|name| name.to_str()) else {
-            return;
+            return Ok(());
         };
         let message_part_dir = part_dir.join(message_id);
         if path_is_excluded(&message_part_dir, excluded_paths) {
-            return;
+            return Ok(());
         }
-        for part_entry in WalkDir::new(&message_part_dir)
-            .into_iter()
-            .filter_entry(|entry| !path_is_excluded(entry.path(), excluded_paths))
-            .flatten()
-        {
-            if !part_entry.file_type().is_file()
-                || path_is_excluded(part_entry.path(), excluded_paths)
-                || part_entry
-                    .path()
-                    .extension()
-                    .is_none_or(|ext| ext != "json")
-            {
-                continue;
-            }
+        for part_path in legacy::json_files(&message_part_dir, excluded_paths)? {
             out.push(
                 DiscoveredSourceFile::new(
                     "opencode",
                     root,
-                    part_entry.path().to_path_buf(),
+                    part_path,
                     DiscoveredSourceRole::MetadataSidecar,
                     true,
                 )
                 .with_fs_metadata(),
             );
         }
+        Ok(())
     }
 }
 
@@ -1643,6 +1641,7 @@ impl OpenCodeConnector {
         // Use the same scoped roots as discovery, retaining their provenance.
         let mut seen_session_files: HashSet<PathBuf> = HashSet::new();
         let mut unchanged_legacy_ids = Vec::new();
+        let mut legacy_failures = SourceFailures::default();
 
         for root in Self::storage_source_roots(ctx) {
             if path_is_excluded(&root.path, &excluded_paths) {
@@ -1666,78 +1665,93 @@ impl OpenCodeConnector {
             let message_dir = root.path.join("message");
             let part_dir = root.path.join("part");
 
-            if !session_dir.exists() || path_is_excluded(&session_dir, &excluded_paths) {
+            if path_is_excluded(&session_dir, &excluded_paths) {
                 continue;
             }
 
-            // Collect all session files
-            let session_files: Vec<PathBuf> = WalkDir::new(&session_dir)
+            let mut session_files = Vec::new();
+            for entry in WalkDir::new(&session_dir)
+                .sort_by_file_name()
                 .into_iter()
-                .filter_entry(|e| !path_is_excluded(e.path(), &excluded_paths))
-                .flatten()
-                .filter(|e| e.file_type().is_file())
-                .filter(|e| !path_is_excluded(e.path(), &excluded_paths))
-                .filter(|e| {
-                    e.path()
-                        .extension()
-                        .map(|ext| ext == "json")
-                        .unwrap_or(false)
-                })
-                .map(|e| e.path().to_path_buf())
-                .collect();
+                .filter_entry(|entry| !path_is_excluded(entry.path(), &excluded_paths))
+            {
+                match entry {
+                    Ok(entry)
+                        if entry.file_type().is_file()
+                            && entry.path().extension().is_some_and(|ext| ext == "json") =>
+                    {
+                        session_files.push(entry.into_path());
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let path = error.path().unwrap_or(&session_dir).to_path_buf();
+                        legacy_failures.record(&path, error.into());
+                    }
+                }
+            }
 
             for session_file in session_files {
                 if !seen_session_files.insert(dedupe_path_key(&session_file)) {
                     continue;
                 }
-                if !session_has_updates(&session_file, &message_dir, &part_dir, ctx.since_ts) {
-                    if track_export_owners && let Ok(session) = parse_session_file(&session_file) {
-                        unchanged_legacy_ids.push((root.origin.source_id.clone(), session.id));
-                    }
-                    continue;
-                }
-                ctx.tick();
-
-                // Parse session
-                let session = match parse_session_file(&session_file) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::debug!(
-                            "opencode: failed to parse session {}: {e}",
-                            session_file.display()
-                        );
+                let modified = match session_has_updates(
+                    &session_file,
+                    &message_dir,
+                    &part_dir,
+                    ctx.since_ts,
+                    &excluded_paths,
+                ) {
+                    Ok(modified) => modified,
+                    Err(error) => {
+                        legacy_failures.record(&session_file, error);
                         continue;
                     }
                 };
-
-                let session_key = (root.origin.source_id.clone(), session.id.clone());
+                if !modified && !track_export_owners {
+                    continue;
+                }
+                let mut selected =
+                    match legacy::Session::open(&root, &session_file, &excluded_paths) {
+                        Ok(Some(selected)) => selected,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            legacy_failures.record(&session_file, error);
+                            continue;
+                        }
+                    };
+                let session_key = (root.origin.source_id.clone(), selected.info.id.clone());
+                if !modified {
+                    unchanged_legacy_ids.push(session_key);
+                    continue;
+                }
                 if native_ids
                     .get(&root.origin.source_id)
-                    .is_some_and(|ids| ids.contains(&session.id))
+                    .is_some_and(|ids| ids.contains(&selected.info.id))
                     || seen_ids.contains(&session_key)
                 {
                     continue;
                 }
-
-                // Load messages for this session
-                let session_msg_dir = message_dir.join(&session.id);
-                let messages = if session_msg_dir.exists()
-                    && !path_is_excluded(&session_msg_dir, &excluded_paths)
+                // A recognized native session retains ownership even if a
+                // required message/part subsequently fails. Export copies must
+                // not resurrect stale history from that failed source.
+                if track_export_owners {
+                    unchanged_legacy_ids.push(session_key.clone());
+                }
+                let messages = match selected
+                    .select(&message_dir, &part_dir)
+                    .and_then(|()| selected.read_messages(ctx))
                 {
-                    load_messages_with_exclusions(
-                        &session.id,
-                        &session_msg_dir,
-                        &part_dir,
-                        &excluded_paths,
-                    )?
-                } else {
-                    Vec::new()
+                    Ok(messages) => messages,
+                    Err(error) => {
+                        legacy_failures.record(&session_file, error);
+                        continue;
+                    }
                 };
-
                 if messages.is_empty() {
                     continue;
                 }
                 seen_ids.insert(session_key);
+                let session = &selected.info;
 
                 // Build normalized conversation
                 let msg_started_at = messages.iter().filter_map(|m| m.created_at).min();
@@ -1755,8 +1769,8 @@ impl OpenCodeConnector {
                     .or(msg_ended_at)
                     .or(started_at);
 
-                let workspace = session.directory.map(PathBuf::from);
-                let title = session.title.or_else(|| {
+                let workspace = session.directory.as_ref().map(PathBuf::from);
+                let title = session.title.clone().or_else(|| {
                     messages
                         .first()
                         .and_then(|m| m.content.lines().next())
@@ -1780,6 +1794,9 @@ impl OpenCodeConnector {
                 conv.metadata["origin"] = serde_json::to_value(&root.origin)?;
                 root.apply_workspace_rewrite(&mut conv);
                 on_conversation(conv)?;
+                if let Err(error) = selected.check() {
+                    legacy_failures.record(&session_file, error);
+                }
             }
         }
 
@@ -1789,7 +1806,7 @@ impl OpenCodeConnector {
                 seen_ids.extend(ids.into_iter().map(|id| (origin.clone(), id)));
             }
         }
-        sqlite_result
+        sqlite_result.and(legacy_failures.finish("opencode legacy"))
     }
 }
 
@@ -2337,65 +2354,27 @@ fn session_has_updates(
     message_root: &Path,
     part_root: &Path,
     since_ts: Option<i64>,
-) -> bool {
-    if since_ts.is_none() {
-        return true;
-    }
-
+    excluded_paths: &[PathBuf],
+) -> Result<bool> {
     if file_modified_since(session_file, since_ts) {
-        return true;
+        return Ok(true);
     }
-
-    let session_id = session_file
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::to_string);
-    let Some(session_id) = session_id else {
-        return true;
+    let Some(session_id) = session_file.file_stem().and_then(|s| s.to_str()) else {
+        return Ok(true);
     };
-
-    let session_msg_dir = message_root.join(&session_id);
-    if !session_msg_dir.exists() {
-        return false;
-    }
-
-    let mut message_ids = Vec::new();
-    if let Ok(entries) = fs::read_dir(&session_msg_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            if path.extension().map(|ext| ext == "json").unwrap_or(false) {
-                if file_modified_since(&path, since_ts) {
-                    return true;
-                }
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    message_ids.push(stem.to_string());
+    for message in legacy::json_files(&message_root.join(session_id), excluded_paths)? {
+        if file_modified_since(&message, since_ts) {
+            return Ok(true);
+        }
+        if let Some(message_id) = message.file_stem().and_then(|s| s.to_str()) {
+            for part in legacy::json_files(&part_root.join(message_id), excluded_paths)? {
+                if file_modified_since(&part, since_ts) {
+                    return Ok(true);
                 }
             }
         }
     }
-
-    for message_id in message_ids {
-        let part_dir = part_root.join(&message_id);
-        if !part_dir.exists() {
-            continue;
-        }
-        if let Ok(entries) = fs::read_dir(&part_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                if file_modified_since(&path, since_ts) {
-                    return true;
-                }
-            }
-        }
-    }
-
-    false
+    Ok(false)
 }
 
 /// Parse a session JSON file
@@ -2431,110 +2410,6 @@ fn parse_session_file(path: &Path) -> Result<SessionInfo> {
 // separators must be rejected when reading copies from another platform.
 fn valid_storage_id(id: &str) -> bool {
     !matches!(id, "" | "." | "..") && !id.contains(['/', '\\', ':', '\0'])
-}
-
-/// Load all messages for a session
-fn load_messages_with_exclusions(
-    session_id: &str,
-    session_msg_dir: &Path,
-    part_dir: &Path,
-    excluded_paths: &[PathBuf],
-) -> Result<Vec<NormalizedMessage>> {
-    let mut pending: Vec<(Option<i64>, String, NormalizedMessage)> = Vec::new();
-
-    // Find all message files for this session
-    let msg_files: Vec<PathBuf> = WalkDir::new(session_msg_dir)
-        .max_depth(1)
-        .into_iter()
-        .filter_entry(|e| !path_is_excluded(e.path(), excluded_paths))
-        .flatten()
-        .filter(|e| e.file_type().is_file())
-        .filter(|e| !path_is_excluded(e.path(), excluded_paths))
-        .filter(|e| {
-            e.path()
-                .extension()
-                .map(|ext| ext == "json")
-                .unwrap_or(false)
-        })
-        .map(|e| e.path().to_path_buf())
-        .collect();
-
-    for msg_file in msg_files {
-        // Cap the read (message JSONs embed full tool outputs) and strip a
-        // leading UTF-8 BOM, which serde_json rejects (same as session files).
-        let content = match read_capped(&msg_file) {
-            Ok(Some(c)) => c.trim_start_matches('\u{feff}').to_string(),
-            Ok(None) => {
-                tracing::debug!(
-                    file = %msg_file.display(),
-                    "opencode: message file exceeds the scan size cap; skipping"
-                );
-                continue;
-            }
-            Err(_) => continue,
-        };
-
-        let msg_info: MessageInfo = match serde_json::from_str(&content) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-
-        if !valid_storage_id(&msg_info.id)
-            || msg_info
-                .session_id
-                .as_deref()
-                .is_some_and(|owner| owner != session_id)
-        {
-            continue;
-        }
-
-        // Load parts for this specific message
-        let mut parts = Vec::new();
-        let msg_part_dir = part_dir.join(&msg_info.id);
-
-        if msg_part_dir.exists() && !path_is_excluded(&msg_part_dir, excluded_paths) {
-            for entry in WalkDir::new(&msg_part_dir)
-                .max_depth(1)
-                .into_iter()
-                .filter_entry(|e| !path_is_excluded(e.path(), excluded_paths))
-                .flatten()
-            {
-                if !entry.file_type().is_file() || path_is_excluded(entry.path(), excluded_paths) {
-                    continue;
-                }
-                let path = entry.path();
-                if path.extension().map(|e| e == "json").unwrap_or(false)
-                    && let Some(content) = read_capped(path)
-                        .ok()
-                        .flatten()
-                        .map(|c| c.trim_start_matches('\u{feff}').to_string())
-                    && let Ok(part) = serde_json::from_str::<PartInfo>(&content)
-                    && part
-                        .message_id
-                        .as_deref()
-                        .is_none_or(|owner| owner == msg_info.id)
-                {
-                    parts.push(part);
-                }
-            }
-        }
-        sort_parts_for_message(&mut parts);
-
-        if let Some(message) = normalize_v1_message(&msg_info, &parts) {
-            pending.push((message.created_at, msg_info.id, message));
-        }
-    }
-
-    // Sort by timestamp, then by message id to ensure deterministic ordering.
-    pending.sort_by(|a, b| {
-        let a_ts = a.0.unwrap_or(i64::MAX);
-        let b_ts = b.0.unwrap_or(i64::MAX);
-        a_ts.cmp(&b_ts).then_with(|| a.1.cmp(&b.1))
-    });
-    let mut messages: Vec<NormalizedMessage> = pending.into_iter().map(|(_, _, msg)| msg).collect();
-    crate::types::reindex_messages(&mut messages);
-
-    Ok(messages)
 }
 
 fn normalize_v1_message(msg_info: &MessageInfo, parts: &[PartInfo]) -> Option<NormalizedMessage> {
@@ -2852,12 +2727,16 @@ mod tests {
         let updated_message_file = message_dir.join("msg-2.json");
         fs::write(&updated_message_file, r#"{"id":"msg-2","role":"user"}"#).unwrap();
 
-        assert!(session_has_updates(
-            &session_file,
-            &storage.join("message"),
-            &storage.join("part"),
-            Some(since_ts)
-        ));
+        assert!(
+            session_has_updates(
+                &session_file,
+                &storage.join("message"),
+                &storage.join("part"),
+                Some(since_ts),
+                &[],
+            )
+            .unwrap()
+        );
     }
 
     #[test]
@@ -2883,12 +2762,16 @@ mod tests {
         fs::create_dir_all(&part_dir_for_message).unwrap();
         fs::write(part_dir_for_message.join("part-1.json"), r#"{"text":"hi"}"#).unwrap();
 
-        assert!(session_has_updates(
-            &session_file,
-            &storage.join("message"),
-            &storage.join("part"),
-            Some(since_ts)
-        ));
+        assert!(
+            session_has_updates(
+                &session_file,
+                &storage.join("message"),
+                &storage.join("part"),
+                Some(since_ts),
+                &[],
+            )
+            .unwrap()
+        );
     }
 
     fn file_mtime_ms(path: &Path) -> i64 {
