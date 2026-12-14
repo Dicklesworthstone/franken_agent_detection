@@ -100,6 +100,17 @@ several conversations; if it changes during delivery, the connector stops
 emitting that file, withholds its completion receipt, and continues healthy
 sibling files before reporting the failure.
 
+Prime Agent retains every supported branch in file order, emitting shared
+ancestors once and using the latest saved revision of a repeated native ID.
+Messages carry `extra.cass.entry_id`, `parent_id`, `on_active_branch` and
+`in_active_context`. Compacted-out turns and context-excluded shell commands
+remain searchable; model/provider fallback follows each entry's own ancestry.
+`branch_membership_known = false` marks broken active ancestry, where both
+membership flags are conservative false. `omitted_branch_entry_count` is now
+zero, and `inactive_branch_entry_count` counts retained historical branches.
+Consumers needing the prior active-only projection should filter
+`on_active_branch`; model-context consumers should filter `in_active_context`.
+
 Prime Agent remote mirrors accept exact copied session files, selected stores
 and project subtrees, and whole-home copies. The original remote selection
 controls admission: missing, malformed, foreign, excluded or symlinked

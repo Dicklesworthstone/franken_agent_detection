@@ -16,11 +16,13 @@
 //! messages, RLM child-usage attribution). This connector therefore keeps a
 //! separate slug, roots, tree semantics, record policy, and metadata.
 //!
-//! MVP scope (gh#388 in `coding_agent_session_search`): the ACTIVE branch
-//! (leaf-to-root walk) becomes the canonical conversation; abandoned sibling
-//! branches are not indexed as separate conversations, but
-//! `total_entry_count` / `active_branch_entry_count` /
-//! `omitted_branch_entry_count` make the omission explicit.
+//! Every branch remains searchable, in file order, without repeating shared
+//! ancestors. Each message retains its native entry and parent IDs and records
+//! `extra.cass.on_active_branch` / `in_active_context`. The latter accounts for
+//! the latest compaction and context-excluded shell commands. Model fallback
+//! follows the entry's own ancestors, never the preceding sibling branch.
+
+mod tree;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -46,6 +48,7 @@ use crate::types::{
     DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
     reindex_messages,
 };
+use tree::ArchiveProjection;
 
 /// Highest session-format version this connector understands.
 const SUPPORTED_MAX_VERSION: i64 = 3;
@@ -442,8 +445,8 @@ fn prime_invocations(content: &Value) -> Vec<NormalizedInvocation> {
 
 /// The active branch as file-order indices, walked leaf-to-root and reversed.
 ///
-/// Returns `None` when the tree is broken (missing parent or cycle); the
-/// caller falls back to file order and records the integrity downgrade —
+/// Returns `None` when the tree is broken (missing parent or cycle). The
+/// archive still keeps its records in file order, but membership is unknown:
 /// a broken tree must not silently emit an apparently complete orphan suffix.
 fn active_branch_indices(entries: &[PrimeEntry]) -> Option<Vec<usize>> {
     let mut by_id: HashMap<&str, usize> = HashMap::new();
@@ -581,6 +584,7 @@ fn parse_session_reader(
             id: value
                 .get("id")
                 .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
                 .map(ToString::to_string),
             parent_id: value
                 .get("parentId")
@@ -595,19 +599,19 @@ fn parse_session_reader(
     };
 
     let total_entry_count = entries.len();
-    let (branch, tree_integrity) = active_branch_indices(&entries).map_or_else(
-        || ((0..entries.len()).collect(), "broken_fallback_file_order"),
-        |branch| (branch, "ok"),
-    );
-    let active_branch_entry_count = branch.len();
-    let omitted_branch_entry_count = total_entry_count.saturating_sub(active_branch_entry_count);
+    let tree = ArchiveProjection::new(&entries);
+    let tree_integrity = if tree.membership_known {
+        "ok"
+    } else {
+        "broken_fallback_file_order"
+    };
+    let active_branch_entry_count = tree.active_branch.len();
 
     // Branch-sensitive metadata trackers.
     let mut messages: Vec<NormalizedMessage> = Vec::new();
     let mut started_at: Option<i64> = None;
     let mut ended_at: Option<i64> = None;
-    let mut current_provider: Option<String> = None;
-    let mut current_model: Option<String> = None;
+    let active_model = tree.active_branch.last().map(|&index| tree.models[index]);
     let mut git_state: Option<Value> = None;
     let mut agent_status: Option<Value> = None;
     let mut session_state: Option<String> = None;
@@ -621,8 +625,14 @@ fn parse_session_reader(
         }
     };
 
-    for &idx in &branch {
-        let entry = &entries[idx].value;
+    for (idx, native_entry) in entries.iter().enumerate() {
+        if !tree.retained[idx] {
+            continue;
+        }
+        let message_start = messages.len();
+        let model = tree.models[idx];
+        let on_active_branch = tree.on_active_branch[idx];
+        let entry = &native_entry.value;
         let entry_ts = entry.get("timestamp").and_then(parse_timestamp);
         let entry_type = entry.get("type").and_then(Value::as_str).unwrap_or("");
         match entry_type {
@@ -661,17 +671,16 @@ fn parse_session_reader(
                         if content.trim().is_empty() && invocations.is_empty() {
                             continue;
                         }
-                        if let Some(model) = message.get("model").and_then(Value::as_str) {
-                            current_model = Some(model.to_string());
-                        }
-                        if let Some(provider) = message.get("provider").and_then(Value::as_str) {
-                            current_provider = Some(provider.to_string());
-                        }
                         let mut extra = serde_json::Map::new();
                         extra.insert("prime_entry_type".into(), json!("message"));
                         for key in ["provider", "model", "api", "stopReason", "errorMessage"] {
                             if let Some(value) = message.get(key) {
                                 extra.insert(key.to_string(), bounded_json(value));
+                            }
+                        }
+                        for (key, value) in [("model", model.model), ("provider", model.provider)] {
+                            if let Some(value) = value {
+                                extra.insert(key.into(), bounded_json(&json!(value)));
                             }
                         }
                         if let Some(usage) = message.get("usage") {
@@ -686,7 +695,7 @@ fn parse_session_reader(
                         messages.push(NormalizedMessage {
                             idx: 0,
                             role: "assistant".to_string(),
-                            author: current_model.clone(),
+                            author: model.model.map(String::from),
                             created_at: created,
                             content,
                             extra: Value::Object(extra),
@@ -722,13 +731,6 @@ fn parse_session_reader(
                         });
                     }
                     "bashExecution" => {
-                        if message
-                            .get("excludeFromContext")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false)
-                        {
-                            continue;
-                        }
                         let command = message.get("command").and_then(Value::as_str).unwrap_or("");
                         let output = message.get("output").and_then(Value::as_str).unwrap_or("");
                         let content = format!("$ {command}\n{output}");
@@ -747,6 +749,7 @@ fn parse_session_reader(
                                 "exitCode": message.get("exitCode").cloned().unwrap_or(Value::Null),
                                 "cancelled": message.get("cancelled").cloned().unwrap_or(Value::Null),
                                 "truncated": message.get("truncated").cloned().unwrap_or(Value::Null),
+                                "excludeFromContext": message.get("excludeFromContext").cloned().unwrap_or(Value::Null),
                             }),
                             snippets: Vec::new(),
                             invocations: Vec::new(),
@@ -877,26 +880,18 @@ fn parse_session_reader(
                     invocations: Vec::new(),
                 });
             }
-            "model_change" => {
-                if let Some(model) = entry.get("modelId").and_then(Value::as_str) {
-                    current_model = Some(model.to_string());
-                }
-                if let Some(provider) = entry.get("provider").and_then(Value::as_str) {
-                    current_provider = Some(provider.to_string());
-                }
-            }
-            "git_state" => {
+            "git_state" if on_active_branch => {
                 git_state = Some(sanitize_metadata_value(entry));
             }
-            "agent_status" => {
+            "agent_status" if on_active_branch => {
                 agent_status = Some(sanitize_metadata_value(entry));
             }
-            "session_state" => {
+            "session_state" if on_active_branch => {
                 if let Some(state) = entry.get("state").and_then(Value::as_str) {
                     session_state = Some(state.to_string());
                 }
             }
-            "child_usage_attributed" => {
+            "child_usage_attributed" if on_active_branch => {
                 // RLM child sessions report their usage up to the parent.
                 // Prime folds it into the parent assistant aggregate on
                 // reload, so this is retained as explainable metadata ONLY:
@@ -915,6 +910,23 @@ fn parse_session_reader(
             // order).
             _ => {}
         }
+        for message in &mut messages[message_start..] {
+            let cass = &mut message.extra["cass"];
+            if let Some(id) = native_entry.id.as_deref() {
+                cass["entry_id"] = json!(id);
+            }
+            if let Some(parent) = native_entry.parent_id.as_deref() {
+                cass["parent_id"] = json!(parent);
+            }
+            cass["entry_type"] = json!(entry_type);
+            cass["branch_membership_known"] = json!(tree.membership_known);
+            cass["on_active_branch"] = json!(on_active_branch);
+            let excluded = entry
+                .pointer("/message/excludeFromContext")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            cass["in_active_context"] = json!(tree.in_active_context[idx] && !excluded);
+        }
     }
 
     if messages.is_empty() {
@@ -932,15 +944,25 @@ fn parse_session_reader(
         .filter(|name| !name.trim().is_empty())
         .map(ToString::to_string);
     let title = session_name.or_else(|| {
-        messages.iter().find(|m| m.role == "user").map(|m| {
-            m.content
-                .lines()
-                .next()
-                .unwrap_or(&m.content)
-                .chars()
-                .take(100)
-                .collect::<String>()
-        })
+        messages
+            .iter()
+            .find(|m| {
+                m.role == "user"
+                    && m.extra
+                        .pointer("/cass/on_active_branch")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+            })
+            .or_else(|| messages.iter().find(|m| m.role == "user"))
+            .map(|m| {
+                m.content
+                    .lines()
+                    .next()
+                    .unwrap_or(&m.content)
+                    .chars()
+                    .take(100)
+                    .collect::<String>()
+            })
     });
 
     let external_id = header
@@ -977,10 +999,25 @@ fn parse_session_reader(
         "active_branch_entry_count".into(),
         json!(active_branch_entry_count),
     );
+    metadata.insert("omitted_branch_entry_count".into(), json!(0));
     metadata.insert(
-        "omitted_branch_entry_count".into(),
-        json!(omitted_branch_entry_count),
+        "archive_entry_count".into(),
+        json!(total_entry_count - tree.duplicate_entry_count),
     );
+    metadata.insert(
+        "duplicate_entry_count".into(),
+        json!(tree.duplicate_entry_count),
+    );
+    metadata.insert(
+        "branch_membership_known".into(),
+        json!(tree.membership_known),
+    );
+    if tree.membership_known {
+        metadata.insert(
+            "inactive_branch_entry_count".into(),
+            json!(total_entry_count - tree.duplicate_entry_count - active_branch_entry_count),
+        );
+    }
     metadata.insert("tree_integrity".into(), json!(tree_integrity));
     if malformed_interior > 0 {
         metadata.insert(
@@ -994,10 +1031,10 @@ fn parse_session_reader(
     if let Some(depth) = header.get("rlmDepth") {
         metadata.insert("rlm_depth".into(), depth.clone());
     }
-    if let Some(model) = current_model {
+    if let Some(model) = active_model.and_then(|model| model.model) {
         metadata.insert("model".into(), json!(model));
     }
-    if let Some(provider) = current_provider {
+    if let Some(provider) = active_model.and_then(|model| model.provider) {
         metadata.insert("provider".into(), json!(provider));
     }
     if let Some(state) = session_state {
@@ -1253,7 +1290,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_projects_active_branch_and_counts_omitted_siblings() {
+    fn scan_keeps_sibling_branches_with_active_membership() {
         let tmp = TempDir::new().unwrap();
         let dir = sessions_dir(&tmp);
         write_session(
@@ -1292,23 +1329,22 @@ mod tests {
             Some("0192aa11-0000-7000-8000-000000000001")
         );
         assert_eq!(conv.workspace.as_deref(), Some(Path::new("/work/project")));
-        // Active branch = user + kept assistant; the abandoned sibling is
-        // omitted but counted.
-        assert_eq!(conv.messages.len(), 2);
-        assert!(conv.messages[1].content.contains("kept answer"));
-        assert!(conv.messages[1].content.contains("quiet plan"));
-        assert!(
-            !conv
-                .messages
-                .iter()
-                .any(|m| m.content.contains("abandoned"))
-        );
+        // The shared user entry occurs once. Both replies remain searchable,
+        // with the sibling excluded only from active branch/context selection.
+        assert_eq!(conv.messages.len(), 3);
+        assert!(conv.messages[1].content.contains("abandoned answer"));
+        assert_eq!(conv.messages[1].extra["cass"]["on_active_branch"], false);
+        assert_eq!(conv.messages[1].extra["cass"]["in_active_context"], false);
+        assert!(conv.messages[2].content.contains("kept answer"));
+        assert!(conv.messages[2].content.contains("quiet plan"));
+        assert_eq!(conv.messages[2].extra["cass"]["on_active_branch"], true);
         assert_eq!(conv.metadata["total_entry_count"], 3);
         assert_eq!(conv.metadata["active_branch_entry_count"], 2);
-        assert_eq!(conv.metadata["omitted_branch_entry_count"], 1);
+        assert_eq!(conv.metadata["omitted_branch_entry_count"], 0);
+        assert_eq!(conv.metadata["inactive_branch_entry_count"], 1);
         assert_eq!(conv.metadata["tree_integrity"], "ok");
         assert_eq!(conv.metadata["model"], "claude-sonnet-4-5");
-        assert_eq!(conv.messages[1].extra["usage"]["totalTokens"], 22);
+        assert_eq!(conv.messages[2].extra["usage"]["totalTokens"], 22);
         crate::connectors::assert_discovery_covers_scan_sources(&connector, &ctx);
     }
 
@@ -1394,8 +1430,14 @@ mod tests {
         // toolResult projected to role "tool" with join metadata.
         assert_eq!(conv.messages[2].role, "tool");
         assert_eq!(conv.messages[2].extra["toolCallId"], "call_1");
-        // excludeFromContext bash execution skipped; visible one kept.
-        assert!(!contents.iter().any(|c| c.contains("hidden")));
+        // Context-excluded shell runs are part of the archive but stay out of
+        // the active model context.
+        let excluded = conv
+            .messages
+            .iter()
+            .find(|m| m.content.contains("echo hidden"))
+            .unwrap();
+        assert_eq!(excluded.extra["cass"]["in_active_context"], false);
         assert!(contents.iter().any(|c| c.contains("visible-output")));
         // Extension message kept, session-command plumbing excluded, custom
         // extension STATE never becomes a message.
