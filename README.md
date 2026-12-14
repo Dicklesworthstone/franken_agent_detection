@@ -467,6 +467,20 @@ once. Matching respects source origin; standalone SDK copies keep their saved
 history. SDK teammate/child artifacts and model-context compaction files are
 not imported as separate conversations.
 
+Cline captures selected transcript and metadata revisions before reading
+migration manifests, and checks them again before parsing, after parsing and
+after every successful consumer callback, including the last. Native timestamp
+precision and available filesystem identity detect changes that a millisecond
+mtime and file size alone can miss. Newly created optional metadata and changes
+to a task's preferred UI/API transcript also require a retry; exact transcript
+selections keep their explicit choice. Healthy sibling tasks still stream after
+a source failure, and consumer cancellation stops immediately.
+
+These checks enumerate stores once and recheck only admitted dependencies and
+the selected task's native filenames. Cline does not advertise durable
+source-group or source-boundary receipts: companions or aliases created outside
+the admitted set are discovered on a subsequent scan.
+
 Cline token extraction reads recorded `tokensIn`, `tokensOut`, `cacheWrites`
 and `cacheReads` from request, deleted-request and subagent usage rows. These
 are four independent buckets. Legacy request start/finish pairs retain all

@@ -197,6 +197,15 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Fixed
 
+- **Cline: validate selected reconstruction inputs through delivery.**
+  Capture native transcript and metadata revisions before reading migration
+  manifests, and recheck them after every successful consumer callback,
+  including the last. Detect same-size replacements, sub-millisecond changes,
+  newly created optional metadata and native transcript preference changes.
+  Keep exact-file scope, healthy sibling delivery and immediate cancellation.
+  Enumerate stores once and pair candidates within session-ID/origin buckets,
+  without adding durable source-group or boundary receipts.
+
 - **Copilot: stream native VS Code file sessions and report read failures.**
   Deliver each selected source before reading later histories. Retain failures
   from missing, unreadable or changing JSON/append-log files while streaming

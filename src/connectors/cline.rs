@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde_json::Value;
 
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
@@ -16,6 +16,7 @@ use crate::types::{DetectionResult, NormalizedConversation, NormalizedMessage};
 
 mod api_history;
 mod native_messages;
+mod source_lifecycle;
 
 pub struct ClineConnector;
 impl Default for ClineConnector {
@@ -38,6 +39,20 @@ struct ClineSource {
 }
 
 impl ClineSource {
+    fn probe_migration(&mut self) {
+        self.migrated = self.sdk
+            && self
+                .metadata
+                .as_ref()
+                .and_then(|metadata| read_json(&metadata.source_path).ok().flatten())
+                .is_some_and(|manifest| {
+                    manifest.get("version").and_then(Value::as_u64) == Some(1)
+                        && manifest.get("session_id").and_then(Value::as_str)
+                            == ClineConnector::sdk_message_id(&self.primary.source_path)
+                        && is_migrated_sdk(&manifest)
+                });
+    }
+
     fn changed_since(&self, since: Option<i64>) -> bool {
         file_modified_since(&self.primary.source_path, since)
             || self
@@ -52,26 +67,6 @@ impl ClineSource {
                 .legacy
                 .as_ref()
                 .is_some_and(|legacy| legacy.changed_since(since))
-    }
-
-    fn snapshot_changed(&self) -> bool {
-        self.primary.fs_metadata_changed()
-            || self.metadata.as_ref().map_or_else(
-                || {
-                    let path = ClineConnector::sdk_manifest_path(&self.primary.source_path)
-                        .unwrap_or_else(|| {
-                            self.primary
-                                .source_path
-                                .with_file_name("task_metadata.json")
-                        });
-                    path.is_file()
-                },
-                DiscoveredSourceFile::fs_metadata_changed,
-            )
-            || self
-                .legacy
-                .as_ref()
-                .is_some_and(|legacy| legacy.snapshot_changed())
     }
 
     fn into_discovered(self, out: &mut Vec<DiscoveredSourceFile>) {
@@ -679,7 +674,7 @@ impl ClineConnector {
         files
     }
 
-    fn source_groups(ctx: &ScanContext) -> Result<Vec<ClineSource>> {
+    fn source_candidates(ctx: &ScanContext) -> Result<Vec<ClineSource>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut out = Vec::new();
         let mut seen_task_dirs = HashSet::new();
@@ -735,30 +730,32 @@ impl ClineConnector {
                     )
                     .with_fs_metadata()
                 });
-                let migrated = sdk
-                    && metadata
-                        .as_ref()
-                        .and_then(|metadata| read_json(&metadata.source_path).ok().flatten())
-                        .is_some_and(|manifest| {
-                            manifest.get("version").and_then(Value::as_u64) == Some(1)
-                                && manifest.get("session_id").and_then(Value::as_str)
-                                    == Self::sdk_message_id(&file)
-                                && is_migrated_sdk(&manifest)
-                        });
                 out.push(ClineSource {
                     root: root.clone(),
                     primary,
                     metadata,
                     legacy: None,
                     sdk,
-                    migrated,
+                    migrated: false,
                 });
             }
         }
-        Ok(Self::pair_migrated_sources(out)
-            .into_iter()
-            .filter(|source| source.changed_since(ctx.since_ts))
-            .collect())
+        Ok(out)
+    }
+
+    fn source_groups(ctx: &ScanContext) -> Result<Vec<ClineSource>> {
+        let mut out = Vec::new();
+        for mut candidates in source_lifecycle::candidate_groups(ctx)? {
+            for source in &mut candidates {
+                source.probe_migration();
+            }
+            out.extend(
+                Self::pair_migrated_sources(candidates)
+                    .into_iter()
+                    .filter(|source| source.changed_since(ctx.since_ts)),
+            );
+        }
+        Ok(out)
     }
 
     fn pair_migrated_sources(out: Vec<ClineSource>) -> Vec<ClineSource> {
@@ -861,61 +858,7 @@ impl Connector for ClineConnector {
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
-        let mut first_read_error = None;
-        let mut read_failure_count = 0usize;
-        for source in &Self::source_groups(ctx)? {
-            ctx.tick();
-            let parsed: Result<Option<NormalizedConversation>> = (|| {
-                ensure!(
-                    !source.snapshot_changed(),
-                    "Cline source changed before reading: {}",
-                    source.primary.source_path.display()
-                );
-                let conversation = parse_source_group(source)?;
-                ensure!(
-                    !source.snapshot_changed(),
-                    "Cline source changed while reading: {}",
-                    source.primary.source_path.display()
-                );
-                Ok(conversation)
-            })();
-            match parsed {
-                Ok(Some(mut conv)) => {
-                    // A malformed migrated SDK snapshot can fall back to its
-                    // native UI. That transcript keeps its own root mappings.
-                    let root = source
-                        .legacy
-                        .as_deref()
-                        .filter(|legacy| conv.source_path == legacy.primary.source_path)
-                        .map_or(&source.root, |legacy| &legacy.root);
-                    conv.metadata["origin"] = serde_json::to_value(&root.origin)?;
-                    root.apply_workspace_rewrite(&mut conv);
-                    // Consumer cancellation must not be deferred with a
-                    // source failure or allow another source to be opened.
-                    on_conversation(conv)?;
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    read_failure_count += 1;
-                    tracing::debug!(
-                        path = %source.primary.source_path.display(),
-                        error = %error,
-                        "cline: failed to read selected session"
-                    );
-                    if first_read_error.is_none() {
-                        first_read_error = Some(error.context(format!(
-                            "failed to read Cline session: {}",
-                            source.primary.source_path.display()
-                        )));
-                    }
-                }
-            }
-        }
-        first_read_error.map_or(Ok(()), |error| {
-            Err(error.context(format!(
-                "cline: failed to read {read_failure_count} selected source(s)"
-            )))
-        })
+        source_lifecycle::scan(ctx, on_conversation)
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
