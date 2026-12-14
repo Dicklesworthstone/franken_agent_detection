@@ -78,6 +78,12 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **Copilot: refresh native sessions when workspace metadata changes.** Share
+  source selection across discovery and scanning, scope existing and deleted
+  `workspace.json` events to their owning storage directory, honor sidecar
+  exclusions, and reject metadata changes through callback delivery. Preserve
+  generation deduplication and exact-event provenance and workspace rewrites.
+
 - **Cursor: ingest complete large native Agent histories.** Remove the
   aggregate 100 MiB cutoff for JSONL and legacy text transcripts, and normalize
   JSONL records as they arrive. Preserve all authored turns and tool activity

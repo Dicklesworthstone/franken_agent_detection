@@ -363,6 +363,15 @@ or a file change during reading or delivery requires a retry after healthy
 siblings have streamed; callback errors stop immediately. Generation priority,
 extension/native deduplication, and workspace rewriting remain in effect.
 
+Native VS Code sessions treat their owning `workspace.json` as an optional
+reconstruction dependency. A newer sidecar refreshes its sessions even when
+the transcripts are unchanged. Exact sidecar selections, including deletion
+notifications, stay scoped to that owner and preserve the event root's
+provenance and workspace rewrites. Detecting an already deleted sidecar needs
+such a notification or a full scan. Excluded sidecars are neither read nor used
+for freshness. Changes to admitted metadata during reading or delivery require
+a retry, including creation of a previously absent sidecar.
+
 VS Code append-log sessions can exceed 100 MiB in aggregate. Mutation replay
 retains the current session state and current log record, preserving the final
 snapshot and subsequent edits without keeping the raw journal in memory.

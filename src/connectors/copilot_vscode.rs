@@ -75,7 +75,7 @@ use serde_json::{Map, Value};
 
 use super::jsonl::JsonlLines;
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
-use super::source_read::{BudgetReader, SourceFailures, SourceSnapshot};
+use super::source_read::{BudgetReader, SourceFailures};
 use super::utils::{path_is_excluded, read_capped};
 use super::{file_modified_since, parse_timestamp};
 use crate::types::{
@@ -83,6 +83,8 @@ use crate::types::{
 };
 
 use crate::copilot_roots::PRODUCT_DIRS;
+
+mod workspace;
 
 /// Store labels carried into conversation metadata.
 const STORE_WORKSPACE: &str = "vscode-workspace";
@@ -315,6 +317,16 @@ fn push_source_for_file(out: &mut Vec<NativeSource>, file: &Path) {
 /// (`.config`, `Application Support`, `AppData/Roaming`), or a home-like root.
 pub fn native_sources_under(base: &Path) -> Vec<NativeSource> {
     let mut out = Vec::new();
+    if let Some(owner) = workspace::storage_dir_for_event(base) {
+        collect_session_container(
+            &mut out,
+            &owner.join("chatSessions"),
+            STORE_WORKSPACE,
+            Some(&owner),
+        );
+        push_state_db(&mut out, owner.join("state.vscdb"), Some(&owner));
+        return out;
+    }
     if base.is_file() {
         push_source_for_file(&mut out, base);
         return out;
@@ -720,48 +732,7 @@ fn parse_file_uri(uri: &str) -> Option<PathBuf> {
 /// Resolve the workspace folder for a `workspaceStorage/<id>` directory from
 /// its `workspace.json` sidecar.
 pub fn workspace_for_storage_dir(storage_dir: &Path) -> Option<PathBuf> {
-    let raw = match read_capped(&storage_dir.join("workspace.json")) {
-        Ok(Some(raw)) => raw,
-        Ok(None) => {
-            tracing::warn!(
-                dir = %storage_dir.display(),
-                "copilot: workspace.json sidecar exceeds scan size cap; skipping"
-            );
-            return None;
-        }
-        Err(err) => {
-            tracing::debug!(
-                dir = %storage_dir.display(),
-                %err,
-                "copilot: unreadable workspace.json sidecar"
-            );
-            return None;
-        }
-    };
-    let val: Value = match serde_json::from_str(raw.trim_start_matches('\u{feff}')) {
-        Ok(val) => val,
-        Err(err) => {
-            tracing::debug!(
-                dir = %storage_dir.display(),
-                %err,
-                "copilot: malformed workspace.json sidecar"
-            );
-            return None;
-        }
-    };
-    let uri = val
-        .get("folder")
-        .or_else(|| val.get("workspace"))
-        .or_else(|| val.get("configuration"))
-        // Multi-root workspaces store a `folders` array; take the first.
-        .or_else(|| {
-            val.get("folders")
-                .and_then(Value::as_array)
-                .and_then(|folders| folders.first())
-        })
-        .and_then(|entry| entry.get("uri").and_then(Value::as_str).or(entry.as_str()))
-        .map(String::from)?;
-    parse_file_uri(&uri)
+    workspace::read(&storage_dir.join("workspace.json"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1388,13 +1359,76 @@ fn collect_sources(bases: &[ScanRoot]) -> Vec<(ScanRoot, NativeSource)> {
     // ties to the wrong tree — e.g. `Code - Insiders/…` sorting before
     // `Code/…` because space < slash, shadowing the stable install's
     // copy of the same session with a stale Insiders one.
-    out.sort_by(|(_, a), (_, b)| {
+    out.sort_by(|(a_root, a), (b_root, b)| {
         a.format
             .cmp(&b.format)
             .then_with(|| b.modified_at_ms.cmp(&a.modified_at_ms))
+            // Preserve an exact sidecar event's provenance when the same
+            // transcript is also covered by a broad root.
+            .then_with(|| {
+                workspace::storage_dir_for_event(&b_root.path)
+                    .is_some()
+                    .cmp(&workspace::storage_dir_for_event(&a_root.path).is_some())
+            })
             .then_with(|| a.path.cmp(&b.path))
     });
     out
+}
+
+struct NativeSelection {
+    root: ScanRoot,
+    source: NativeSource,
+    workspace: workspace::Dependency,
+}
+
+/// Scanning and discovery share dependency admission, freshness, and exact
+/// event scope. Select the complete set before a host callback can mutate it.
+fn selected_sources(
+    bases: &[ScanRoot],
+    since_ts: Option<i64>,
+    excluded_paths: &[PathBuf],
+) -> Vec<NativeSelection> {
+    let metadata_events: HashSet<_> = bases
+        .iter()
+        .filter(|root| !path_is_excluded(&root.path, excluded_paths))
+        .filter_map(|root| workspace::storage_dir_for_event(&root.path))
+        .filter(|owner| !path_is_excluded(owner, excluded_paths))
+        .map(|owner| source_path_key(&owner))
+        .collect();
+    let mut seen_files = HashSet::new();
+    collect_sources(bases)
+        .into_iter()
+        .filter_map(|(root, source)| {
+            if path_is_excluded(&root.path, excluded_paths)
+                || path_is_excluded(&source.path, excluded_paths)
+                || source
+                    .workspace_dir
+                    .as_deref()
+                    .is_some_and(|dir| path_is_excluded(dir, excluded_paths))
+            {
+                return None;
+            }
+            let workspace = workspace::Dependency::select(&source, excluded_paths);
+            let metadata_event = source
+                .workspace_dir
+                .as_deref()
+                .is_some_and(|dir| metadata_events.contains(&source_path_key(dir)));
+            if !metadata_event
+                && !file_modified_since(&source.path, since_ts)
+                && !workspace.modified_since(since_ts)
+            {
+                return None;
+            }
+            if !seen_files.insert(source_path_key(&source.path)) {
+                return None;
+            }
+            Some(NativeSelection {
+                root,
+                source,
+                workspace,
+            })
+        })
+        .collect()
 }
 
 struct NativeConversation {
@@ -1402,11 +1436,12 @@ struct NativeConversation {
     dedupe_key: Option<String>,
 }
 
-fn parse_source(source: &NativeSource, ctx: &ScanContext) -> Result<Vec<NativeConversation>> {
-    let workspace = source
-        .workspace_dir
-        .as_deref()
-        .and_then(workspace_for_storage_dir);
+fn parse_source(
+    source: &NativeSource,
+    workspace_path: Option<&Path>,
+    ctx: &ScanContext,
+) -> Result<Vec<NativeConversation>> {
+    let workspace = workspace_path.and_then(workspace::read);
 
     let sessions: Vec<Value> = match source.format {
         NativeFormat::FlatJson => {
@@ -1472,24 +1507,6 @@ fn parse_source(source: &NativeSource, ctx: &ScanContext) -> Result<Vec<NativeCo
     Ok(out)
 }
 
-/// File-backed sessions must remain the same source through parsing and
-/// delivery. A live SQLite database has its own transaction/WAL semantics and
-/// must not be compared as an immutable file snapshot.
-fn source_snapshot(root: &ScanRoot, source: &NativeSource) -> Result<Option<SourceSnapshot>> {
-    if source.format == NativeFormat::StateDb {
-        return Ok(None);
-    }
-    let observed = DiscoveredSourceFile::new(
-        "copilot",
-        root,
-        source.path.clone(),
-        DiscoveredSourceRole::PrimarySessionLog,
-        true,
-    )
-    .with_fs_metadata();
-    SourceSnapshot::capture(&observed).map(Some)
-}
-
 /// Parse and deliver one native source at a time. Selected-source failures are
 /// reported after healthy siblings; consumer failures stop reading at once.
 pub fn scan_native_with_callback(
@@ -1498,27 +1515,17 @@ pub fn scan_native_with_callback(
     excluded_paths: &[PathBuf],
     on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
 ) -> Result<()> {
-    let mut seen_files = HashSet::new();
-    // Select freshness and ownership before any callback can mutate a later
-    // source. A subsequently missing selected file is a retry, not a skip.
-    let sources: Vec<_> = collect_sources(bases)
-        .into_iter()
-        .filter(|(root, source)| {
-            !path_is_excluded(&root.path, excluded_paths)
-                && !path_is_excluded(&source.path, excluded_paths)
-                && !source
-                    .workspace_dir
-                    .as_deref()
-                    .is_some_and(|dir| path_is_excluded(dir, excluded_paths))
-                && seen_files.insert(source_path_key(&source.path))
-                && file_modified_since(&source.path, ctx.since_ts)
-        })
-        .collect();
+    let sources = selected_sources(bases, ctx.since_ts, excluded_paths);
     let mut seen_sessions = HashSet::new();
     let mut failures = SourceFailures::default();
 
-    for (root, source) in sources {
-        let snapshot = match source_snapshot(&root, &source) {
+    for NativeSelection {
+        root,
+        source,
+        workspace,
+    } in sources
+    {
+        let snapshot = match workspace.snapshot(&root, &source) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 failures.record(&source.path, error);
@@ -1528,13 +1535,9 @@ pub fn scan_native_with_callback(
         // Capture before the liveness callback, which can run host code.
         ctx.tick();
         let parsed = (|| {
-            if let Some(snapshot) = &snapshot {
-                snapshot.check(&source.path)?;
-            }
-            let conversations = parse_source(&source, ctx)?;
-            if let Some(snapshot) = &snapshot {
-                snapshot.check(&source.path)?;
-            }
+            snapshot.check()?;
+            let conversations = parse_source(&source, workspace.path(), ctx)?;
+            snapshot.check()?;
             Ok::<_, anyhow::Error>(conversations)
         })();
         let conversations = match parsed {
@@ -1556,9 +1559,7 @@ pub fn scan_native_with_callback(
             }
             root.apply_workspace_rewrite(&mut conversation);
             on_conversation(conversation)?;
-            if let Some(snapshot) = &snapshot
-                && let Err(error) = snapshot.check(&source.path)
-            {
+            if let Err(error) = snapshot.check() {
                 failures.record(&source.path, error);
                 break;
             }
@@ -1590,25 +1591,14 @@ pub fn discover_native_with_exclusions(
     since_ts: Option<i64>,
     excluded_paths: &[PathBuf],
 ) -> Vec<DiscoveredSourceFile> {
-    let mut seen_files: HashSet<PathBuf> = HashSet::new();
     let mut seen_sidecars: HashSet<PathBuf> = HashSet::new();
     let mut out = Vec::new();
-    for (root, source) in collect_sources(bases) {
-        if path_is_excluded(&root.path, excluded_paths)
-            || path_is_excluded(&source.path, excluded_paths)
-            || source
-                .workspace_dir
-                .as_deref()
-                .is_some_and(|dir| path_is_excluded(dir, excluded_paths))
-        {
-            continue;
-        }
-        if !seen_files.insert(source_path_key(&source.path)) {
-            continue;
-        }
-        if !file_modified_since(&source.path, since_ts) {
-            continue;
-        }
+    for NativeSelection {
+        root,
+        source,
+        workspace,
+    } in selected_sources(bases, since_ts, excluded_paths)
+    {
         let role = match source.format {
             NativeFormat::StateDb => DiscoveredSourceRole::SqliteDatabase,
             NativeFormat::FlatJson | NativeFormat::AppendLog => {
@@ -1619,23 +1609,19 @@ pub fn discover_native_with_exclusions(
             DiscoveredSourceFile::new("copilot", &root, source.path.clone(), role, true)
                 .with_fs_metadata(),
         );
-        if let Some(workspace_dir) = &source.workspace_dir {
-            let sidecar = workspace_dir.join("workspace.json");
-            if sidecar.is_file()
-                && !path_is_excluded(&sidecar, excluded_paths)
-                && seen_sidecars.insert(source_path_key(&sidecar))
-            {
-                out.push(
-                    DiscoveredSourceFile::new(
-                        "copilot",
-                        &root,
-                        sidecar,
-                        DiscoveredSourceRole::MetadataSidecar,
-                        false,
-                    )
-                    .with_fs_metadata(),
-                );
-            }
+        if let Some(sidecar) = workspace.path()
+            && seen_sidecars.insert(source_path_key(sidecar))
+        {
+            out.push(
+                DiscoveredSourceFile::new(
+                    "copilot",
+                    &root,
+                    sidecar.to_path_buf(),
+                    DiscoveredSourceRole::MetadataSidecar,
+                    false,
+                )
+                .with_fs_metadata(),
+            );
         }
     }
     out
