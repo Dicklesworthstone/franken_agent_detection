@@ -19,6 +19,7 @@ use crate::connectors::utils::read_capped_bytes;
 pub(super) struct Selection {
     pub(super) include_stores: bool,
     pub(super) exports: Vec<ScanRoot>,
+    pub(super) events: Vec<ScanRoot>,
 }
 
 fn json_path(path: &Path) -> bool {
@@ -39,29 +40,44 @@ impl Selection {
     pub(super) fn new(ctx: &ScanContext) -> Self {
         if ctx.scan_roots.is_empty() {
             let root = ScanRoot::local(ctx.data_dir.clone());
-            return if selects_json(&root) {
+            return if super::legacy::events::is_event(&root) {
+                Self {
+                    include_stores: false,
+                    exports: Vec::new(),
+                    events: vec![root],
+                }
+            } else if selects_json(&root) {
                 Self {
                     include_stores: false,
                     exports: vec![root],
+                    events: Vec::new(),
                 }
             } else {
                 Self {
                     include_stores: true,
                     exports: Vec::new(),
+                    events: Vec::new(),
                 }
             };
         }
+        let events: Vec<_> = ctx
+            .scan_roots
+            .iter()
+            .filter(|root| super::legacy::events::is_event(root))
+            .cloned()
+            .collect();
         let exports: Vec<_> = ctx
             .scan_roots
             .iter()
-            .filter(|root| selects_json(root))
+            .filter(|root| selects_json(root) && !super::legacy::events::is_event(root))
             .cloned()
             .collect();
         // Store discovery must see every original origin, including remote
         // exports, when deciding whether local default databases are in scope.
         Self {
-            include_stores: exports.len() < ctx.scan_roots.len(),
+            include_stores: exports.len() + events.len() < ctx.scan_roots.len(),
             exports,
+            events,
         }
     }
 

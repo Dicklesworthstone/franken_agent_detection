@@ -14,6 +14,8 @@ use super::{
 };
 use crate::connectors::source_read::SourceSnapshot;
 
+pub(super) mod events;
+
 /// Match the parser's direct children. Missing optional directories are empty;
 /// an existing directory that cannot be traversed needs a retry.
 pub(super) fn json_files(directory: &Path, excluded: &[PathBuf]) -> Result<Vec<PathBuf>> {

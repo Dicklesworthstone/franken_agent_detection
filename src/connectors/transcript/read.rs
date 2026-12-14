@@ -294,8 +294,10 @@ pub(super) fn decode<R: Read>(
     stop: &mut dyn FnMut() -> bool,
     on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
 ) -> Result<TranscriptOutcome> {
-    decode_inner(reader, source, options, validator, check, stop, on_event, None)
-        .map(|(outcome, _, _)| outcome)
+    decode_inner(
+        reader, source, options, validator, check, stop, on_event, None,
+    )
+    .map(|(outcome, _, _)| outcome)
 }
 
 pub(super) fn decode_page<R: Read>(
@@ -306,7 +308,16 @@ pub(super) fn decode_page<R: Read>(
     check: &mut dyn FnMut() -> io::Result<()>,
     on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
 ) -> Result<(TranscriptOutcome, Position, bool)> {
-    decode_inner(reader, source, options, None, check, &mut || false, on_event, Some(page))
+    decode_inner(
+        reader,
+        source,
+        options,
+        None,
+        check,
+        &mut || false,
+        on_event,
+        Some(page),
+    )
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]

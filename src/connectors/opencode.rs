@@ -1501,9 +1501,11 @@ impl Connector for OpenCodeConnector {
         let selection = exports::Selection::new(ctx);
         let mut seen_ids = HashSet::new();
         let mut callback_failed = false;
-        let store_result = if selection.include_stores {
+        let store_result = if selection.include_stores || !selection.events.is_empty() {
             Self::scan_stores(
                 ctx,
+                selection.include_stores,
+                &selection.events,
                 !selection.exports.is_empty(),
                 &mut seen_ids,
                 &mut |conversation| {
@@ -1532,15 +1534,39 @@ impl Connector for OpenCodeConnector {
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let selection = exports::Selection::new(ctx);
-        let mut files = if selection.include_stores {
-            Self::discover_sources(ctx)?
-        } else {
-            Vec::new()
-        };
+        let excluded = excluded_scan_paths_from_env()?;
+        let mut files = Vec::new();
+        for event in &selection.events {
+            for source in legacy::events::resolve(event, &excluded)? {
+                files.push(
+                    DiscoveredSourceFile::new(
+                        "opencode",
+                        &source.root,
+                        source.session.clone(),
+                        DiscoveredSourceRole::PrimarySessionLog,
+                        true,
+                    )
+                    .with_fs_metadata(),
+                );
+                Self::discover_legacy_session_sidecars(
+                    &source.root,
+                    &source.session,
+                    &source.storage.join("message"),
+                    &source.storage.join("part"),
+                    &excluded,
+                    &mut files,
+                )?;
+            }
+        }
+        if selection.include_stores {
+            files.extend(Self::discover_sources(ctx)?);
+        }
         selection.visit(ctx, |file, _| {
             files.push(file);
             Ok(())
         })?;
+        let mut seen = HashSet::new();
+        files.retain(|file| seen.insert(dedupe_path_key(&file.source_path)));
         Ok(files)
     }
 }
@@ -1548,6 +1574,8 @@ impl Connector for OpenCodeConnector {
 impl OpenCodeConnector {
     fn scan_stores(
         ctx: &ScanContext,
+        include_stores: bool,
+        events: &[ScanRoot],
         track_export_owners: bool,
         seen_ids: &mut HashSet<(String, String)>,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
@@ -1559,7 +1587,12 @@ impl OpenCodeConnector {
             let mut failed_native_directories = HashSet::<(String, PathBuf)>::new();
             let mut sqlite_result = Ok(());
 
-            for source in Self::sqlite_sources(ctx, &excluded_paths) {
+            let databases = if include_stores {
+                Self::sqlite_sources(ctx, &excluded_paths)
+            } else {
+                Vec::new()
+            };
+            for source in databases {
                 let db = &source.database.source_path;
                 let source_id = &source.root.origin.source_id;
                 let mut owned_ids = HashSet::new();
@@ -1635,7 +1668,18 @@ impl OpenCodeConnector {
         let mut unchanged_legacy_ids = Vec::new();
         let mut legacy_failures = SourceFailures::default();
 
-        for root in Self::storage_source_roots(ctx) {
+        let mut legacy_sources = Vec::new();
+        for event in events {
+            match legacy::events::resolve(event, &excluded_paths) {
+                Ok(sources) => legacy_sources.extend(sources),
+                Err(error) => legacy_failures.record(&event.path, error),
+            }
+        }
+        for root in if include_stores {
+            Self::storage_source_roots(ctx)
+        } else {
+            Vec::new()
+        } {
             if path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
@@ -1654,8 +1698,6 @@ impl OpenCodeConnector {
                 continue;
             }
             let session_dir = root.path.join("session");
-            let message_dir = root.path.join("message");
-            let part_dir = root.path.join("part");
 
             if path_is_excluded(&session_dir, &excluded_paths) {
                 continue;
@@ -1682,113 +1724,146 @@ impl OpenCodeConnector {
                 }
             }
 
-            for session_file in session_files {
-                if !seen_session_files.insert(dedupe_path_key(&session_file)) {
-                    continue;
+            legacy_sources.extend(session_files.into_iter().map(|session| {
+                legacy::events::Source {
+                    root: root.clone(),
+                    storage: root.path.clone(),
+                    session,
+                    event: false,
                 }
-                let modified = match session_has_updates(
+            }));
+        }
+
+        for source in legacy_sources {
+            let root = &source.root;
+            let session_file = source.session;
+            let message_dir = source.storage.join("message");
+            let part_dir = source.storage.join("part");
+            let failed_native_store = |directory: &Path| {
+                failed_native_directories.contains(&(
+                    root.origin.source_id.clone(),
+                    fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf()),
+                ))
+            };
+            if failed_native_store(&source.storage)
+                || (source
+                    .storage
+                    .file_name()
+                    .is_some_and(|name| name == "storage")
+                    && source.storage.parent().is_some_and(failed_native_store))
+            {
+                // An unreadable native store does not make its migration
+                // leftovers authoritative. Unrelated stores still stream.
+                continue;
+            }
+            if !seen_session_files.insert(dedupe_path_key(&session_file)) {
+                continue;
+            }
+            let modified = match if source.event {
+                Ok(true)
+            } else {
+                session_has_updates(
                     &session_file,
                     &message_dir,
                     &part_dir,
                     ctx.since_ts,
                     &excluded_paths,
-                ) {
-                    Ok(modified) => modified,
-                    Err(error) => {
-                        legacy_failures.record(&session_file, error);
-                        continue;
-                    }
-                };
-                if !modified && !track_export_owners {
-                    continue;
-                }
-                let mut selected =
-                    match legacy::Session::open(&root, &session_file, &excluded_paths) {
-                        Ok(Some(selected)) => selected,
-                        Ok(None) => continue,
-                        Err(error) => {
-                            legacy_failures.record(&session_file, error);
-                            continue;
-                        }
-                    };
-                let session_key = (root.origin.source_id.clone(), selected.info.id.clone());
-                if !modified {
-                    unchanged_legacy_ids.push(session_key);
-                    continue;
-                }
-                if native_ids
-                    .get(&root.origin.source_id)
-                    .is_some_and(|ids| ids.contains(&selected.info.id))
-                    || seen_ids.contains(&session_key)
-                {
-                    continue;
-                }
-                // A recognized native session retains ownership even if a
-                // required message/part subsequently fails. Export copies must
-                // not resurrect stale history from that failed source.
-                if track_export_owners {
-                    unchanged_legacy_ids.push(session_key.clone());
-                }
-                let messages = match selected
-                    .select(&message_dir, &part_dir)
-                    .and_then(|()| selected.read_messages(ctx))
-                {
-                    Ok(messages) => messages,
-                    Err(error) => {
-                        legacy_failures.record(&session_file, error);
-                        continue;
-                    }
-                };
-                if messages.is_empty() {
-                    continue;
-                }
-                seen_ids.insert(session_key);
-                let session = &selected.info;
-
-                // Build normalized conversation
-                let msg_started_at = messages.iter().filter_map(|m| m.created_at).min();
-                let msg_ended_at = messages.iter().filter_map(|m| m.created_at).max();
-
-                let started_at = session
-                    .time
-                    .as_ref()
-                    .and_then(|t| normalize_opencode_timestamp(t.created))
-                    .or(msg_started_at);
-                let ended_at = session
-                    .time
-                    .as_ref()
-                    .and_then(|t| normalize_opencode_timestamp(t.updated))
-                    .or(msg_ended_at)
-                    .or(started_at);
-
-                let workspace = session.directory.as_ref().map(PathBuf::from);
-                let title = session.title.clone().or_else(|| {
-                    messages
-                        .first()
-                        .and_then(|m| m.content.lines().next())
-                        .map(|s| s.chars().take(100).collect())
-                });
-
-                let mut conv = NormalizedConversation {
-                    agent_slug: "opencode".into(),
-                    external_id: Some(session.id.clone()),
-                    title,
-                    workspace,
-                    source_path: session_file.clone(),
-                    started_at,
-                    ended_at,
-                    metadata: serde_json::json!({
-                        "session_id": session.id,
-                        "project_id": session.project_id,
-                    }),
-                    messages,
-                };
-                conv.metadata["origin"] = serde_json::to_value(&root.origin)?;
-                root.apply_workspace_rewrite(&mut conv);
-                on_conversation(conv)?;
-                if let Err(error) = selected.check() {
+                )
+            } {
+                Ok(modified) => modified,
+                Err(error) => {
                     legacy_failures.record(&session_file, error);
+                    continue;
                 }
+            };
+            if !modified && !track_export_owners {
+                continue;
+            }
+            let mut selected = match legacy::Session::open(root, &session_file, &excluded_paths) {
+                Ok(Some(selected)) => selected,
+                Ok(None) => continue,
+                Err(error) => {
+                    legacy_failures.record(&session_file, error);
+                    continue;
+                }
+            };
+            let session_key = (root.origin.source_id.clone(), selected.info.id.clone());
+            if !modified {
+                unchanged_legacy_ids.push(session_key);
+                continue;
+            }
+            if native_ids
+                .get(&root.origin.source_id)
+                .is_some_and(|ids| ids.contains(&selected.info.id))
+                || seen_ids.contains(&session_key)
+            {
+                continue;
+            }
+            // A recognized native session retains ownership even if a
+            // required message/part subsequently fails. Export copies must
+            // not resurrect stale history from that failed source.
+            if track_export_owners {
+                unchanged_legacy_ids.push(session_key.clone());
+            }
+            let messages = match selected
+                .select(&message_dir, &part_dir)
+                .and_then(|()| selected.read_messages(ctx))
+            {
+                Ok(messages) => messages,
+                Err(error) => {
+                    legacy_failures.record(&session_file, error);
+                    continue;
+                }
+            };
+            if messages.is_empty() {
+                continue;
+            }
+            seen_ids.insert(session_key);
+            let session = &selected.info;
+
+            // Build normalized conversation
+            let msg_started_at = messages.iter().filter_map(|m| m.created_at).min();
+            let msg_ended_at = messages.iter().filter_map(|m| m.created_at).max();
+
+            let started_at = session
+                .time
+                .as_ref()
+                .and_then(|t| normalize_opencode_timestamp(t.created))
+                .or(msg_started_at);
+            let ended_at = session
+                .time
+                .as_ref()
+                .and_then(|t| normalize_opencode_timestamp(t.updated))
+                .or(msg_ended_at)
+                .or(started_at);
+
+            let workspace = session.directory.as_ref().map(PathBuf::from);
+            let title = session.title.clone().or_else(|| {
+                messages
+                    .first()
+                    .and_then(|m| m.content.lines().next())
+                    .map(|s| s.chars().take(100).collect())
+            });
+
+            let mut conv = NormalizedConversation {
+                agent_slug: "opencode".into(),
+                external_id: Some(session.id.clone()),
+                title,
+                workspace,
+                source_path: session_file.clone(),
+                started_at,
+                ended_at,
+                metadata: serde_json::json!({
+                    "session_id": session.id,
+                    "project_id": session.project_id,
+                }),
+                messages,
+            };
+            conv.metadata["origin"] = serde_json::to_value(&root.origin)?;
+            root.apply_workspace_rewrite(&mut conv);
+            on_conversation(conv)?;
+            if let Err(error) = selected.check() {
+                legacy_failures.record(&session_file, error);
             }
         }
 
@@ -2204,7 +2279,8 @@ fn normalize_v2_message(
             .and_then(serde_json::Value::as_i64),
     )
     .or(fallback_ts);
-    let mut extra = build_v2_message_extra(id, session_id, message_type, seq, data, invocations.len());
+    let mut extra =
+        build_v2_message_extra(id, session_id, message_type, seq, data, invocations.len());
     if !finish_message_content(role, &mut content, &invocations, &mut extra) {
         return None;
     }

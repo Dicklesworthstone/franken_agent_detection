@@ -1641,6 +1641,13 @@ selected owner's metadata scope and exclusion policy.
 
 OpenCode can index a portable 1.x `opencode export` or 2.x `opencode session export` file. Pass its `.json` path as a scan root. Exported messages retain their recorded order, model and token metadata, tool calls, and workspace. When a native store and an export share a session ID within one origin, the native store takes precedence.
 
+OpenCode also accepts exact native legacy `session`, `message`, and `part` JSON
+paths from file watchers. A message or part event refreshes its owning session,
+including deletion events whose remaining files have older modification times.
+Event-only scans stay within that native store, preserve the event's origin and
+workspace mapping, and do not fall back to unrelated default databases. A remote
+copy scoped to one legacy leaf cannot reconstruct its missing sibling trees.
+
 OpenCode retains measured assistant API work even when the saved reply has no
 visible text or tool calls. Those records have empty content and
 `extra.cass.usage_only = true`, keeping message identity, serving model and token
