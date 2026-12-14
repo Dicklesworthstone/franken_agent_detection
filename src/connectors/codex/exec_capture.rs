@@ -259,6 +259,17 @@ fn project(item: &Value, complete: bool) -> Option<Item> {
     }
 }
 
+/// Project a completed stdout item without buffering the capture or assigning
+/// source identity. The caller validates the selected wire profile and retains
+/// the completion record's exact provenance.
+pub(crate) fn project_completed_exec_item(item: &Value) -> Vec<NormalizedMessage> {
+    project(item, true).map_or_else(Vec::new, |item| {
+        let mut messages = vec![item.first];
+        messages.extend(item.result);
+        messages
+    })
+}
+
 struct Position {
     first: usize,
     complete: bool,

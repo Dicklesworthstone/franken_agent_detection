@@ -1,12 +1,14 @@
 //! Native normalization with exact source provenance and explicit coverage.
 //!
-//! The supported Claude profiles reuse the connector's content, tool, image,
-//! and usage projection. Source identity, workspace and observation authority
+//! The supported Claude and Codex exec profiles reuse native content and tool
+//! projection. Source identity, workspace and observation authority
 //! remain caller-owned. Product versions are preserved as identity labels;
 //! [`NORMALIZER_VERSION`] identifies this normalization contract independently.
 //! Unknown envelopes or content produce gaps even when their JSON is valid.
 
+mod codex_exec;
 mod collect;
+mod project;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -23,10 +25,10 @@ use super::selected::{self, FileSelection};
 use super::{
     ImportAuthority, ImportedJsonRecord, SelectedTranscriptFile, TranscriptEvent, TranscriptGap,
     TranscriptGapKind, TranscriptIdentity, TranscriptOptions, TranscriptOutcome,
-    TranscriptRecordId, TranscriptRejection, TranscriptSource, TranscriptSpan, TranscriptStatus,
+    TranscriptRecordId, TranscriptSource, TranscriptSpan, TranscriptStatus,
 };
-use crate::connectors::claude_code::import::{ProjectionLimit, Projector};
 use crate::types::NormalizedMessage;
+use project::{ProjectionLimit, Projector};
 
 pub use collect::{CollectedImportedConversations, ImportedConversation};
 
@@ -40,6 +42,10 @@ pub const NORMALIZER_VERSION: u32 = 1;
 pub enum NativeTranscriptFormat {
     ClaudeCodeProject,
     ClaudeCodeStream,
+    /// Captured stdout from `codex exec --json`, not a native rollout file.
+    /// Completed items retain completion-record order and byte provenance.
+    /// At most 16,384 distinct item identities are tracked in one turn.
+    CodexExec,
 }
 
 /// Read limits apply per selected source. Message limits also bound native
@@ -129,8 +135,12 @@ pub enum NormalizedGapKind {
     UnsupportedVersion,
     InvalidRecord,
     IncompleteCapture,
+    /// The native capture reports an unrecoverable execution failure.
+    CaptureFailed,
     MessageLimit,
     SessionLimit,
+    /// The bounded native per-turn item registry is full.
+    ItemLimit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,10 +205,16 @@ struct Normalizer {
     last_line: u64,
 }
 
-fn validate_source(source: &TranscriptSource) -> Result<()> {
+fn validate_source(source: &TranscriptSource, format: NativeTranscriptFormat) -> Result<()> {
     source.validate()?;
-    if source.identity.provider != "claude_code" {
-        bail!("the selected native profile requires provider claude_code");
+    let provider = match format {
+        NativeTranscriptFormat::ClaudeCodeProject | NativeTranscriptFormat::ClaudeCodeStream => {
+            "claude_code"
+        }
+        NativeTranscriptFormat::CodexExec => "codex",
+    };
+    if source.identity.provider != provider {
+        bail!("the selected native profile requires provider {provider}");
     }
     Ok(())
 }
@@ -218,10 +234,7 @@ impl Normalizer {
         Self {
             source: source.clone(),
             options,
-            projector: Projector::new(
-                options.format == NativeTranscriptFormat::ClaudeCodeStream,
-                options.max_sessions,
-            ),
+            projector: Projector::new(options),
             sessions: HashMap::new(),
             messages: 0,
             observations: 0,
@@ -248,9 +261,9 @@ impl Normalizer {
             detail.truncate(end);
         }
         let status = match kind {
-            NormalizedGapKind::MessageLimit | NormalizedGapKind::SessionLimit => {
-                TranscriptStatus::Limited
-            }
+            NormalizedGapKind::MessageLimit
+            | NormalizedGapKind::SessionLimit
+            | NormalizedGapKind::ItemLimit => TranscriptStatus::Limited,
             _ => TranscriptStatus::Partial,
         };
         if status_rank(status) > status_rank(self.status) {
@@ -295,18 +308,7 @@ impl Normalizer {
             .unwrap_or(usize::MAX)
             .min(self.options.max_messages_per_record);
         let projection = self.projector.project(&record.value, remaining);
-        for rejection in projection.rejections {
-            let (kind, detail) = match rejection {
-                TranscriptRejection::UnknownRecord(detail) => {
-                    (NormalizedGapKind::UnknownRecord, detail)
-                }
-                TranscriptRejection::UnsupportedVersion(detail) => {
-                    (NormalizedGapKind::UnsupportedVersion, detail)
-                }
-                TranscriptRejection::InvalidRecord(detail) => {
-                    (NormalizedGapKind::InvalidRecord, detail)
-                }
-            };
+        for (kind, detail) in projection.gaps {
             self.gap(record.id.span, record.line, kind, detail, emit)?;
         }
         if let Some(limit) = projection.limit {
@@ -318,6 +320,10 @@ impl Normalizer {
                 ProjectionLimit::Sessions => (
                     NormalizedGapKind::SessionLimit,
                     "native session count budget exceeded",
+                ),
+                ProjectionLimit::Items => (
+                    NormalizedGapKind::ItemLimit,
+                    "Codex per-turn item count budget exceeded",
                 ),
             };
             self.gap(record.id.span, record.line, kind, detail.into(), emit)?;
@@ -416,13 +422,13 @@ impl Normalizer {
         raw: &TranscriptOutcome,
         emit: &mut dyn FnMut(NormalizedTranscriptEvent) -> Result<()>,
     ) -> Result<NormalizedTranscriptOutcome> {
-        if raw.reached_eof && self.options.format == NativeTranscriptFormat::ClaudeCodeStream {
-            let mut unfinished = self.projector.unfinished_sessions();
+        if raw.reached_eof {
+            let mut unfinished = self.projector.unfinished_sessions(raw.records_emitted);
             unfinished.sort();
-            for id in unfinished {
+            for (id, detail) in unfinished {
                 let (span, line) = self
                     .sessions
-                    .get(&Some(id))
+                    .get(&id)
                     .map_or((self.last_span, self.last_line), |session| {
                         (session.span, session.line)
                     });
@@ -430,16 +436,7 @@ impl Normalizer {
                     span,
                     line,
                     NormalizedGapKind::IncompleteCapture,
-                    "SDK session has no matching terminal result".into(),
-                    emit,
-                )?;
-            }
-            if raw.records_emitted == 0 {
-                self.gap(
-                    self.last_span,
-                    self.last_line,
-                    NormalizedGapKind::IncompleteCapture,
-                    "SDK capture has no initialization or terminal result".into(),
+                    detail.into(),
                     emit,
                 )?;
             }
@@ -471,7 +468,8 @@ impl Normalizer {
 ///
 /// A limit refuses the over-budget row and stops reading this source. A final
 /// `Complete` requires both framing and native normalization to be complete;
-/// SDK captures additionally need terminal results for every admitted session.
+/// SDK captures need terminal results; Codex exec captures need terminal turns
+/// and completed items. Progress snapshots remain observations.
 pub fn stream_normalized_jsonl<R: Read>(
     reader: R,
     source: &TranscriptSource,
@@ -479,7 +477,7 @@ pub fn stream_normalized_jsonl<R: Read>(
     on_event: &mut dyn FnMut(NormalizedTranscriptEvent) -> Result<()>,
 ) -> Result<NormalizedTranscriptOutcome> {
     options.validate()?;
-    validate_source(source)?;
+    validate_source(source, options.format)?;
     let stop = Cell::new(false);
     let mut normalizer = Normalizer::new(source, options);
     let mut outcome = None;
@@ -566,7 +564,7 @@ fn stream_selected_files(
 ) -> Result<Vec<NormalizedTranscriptOutcome>> {
     options.validate()?;
     for selected in selections {
-        validate_source(&selected.selection().source)?;
+        validate_source(&selected.selection().source, options.format)?;
     }
     let stop = Cell::new(false);
     let mut active: Option<Normalizer> = None;

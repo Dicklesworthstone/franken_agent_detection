@@ -10,6 +10,7 @@ mod sources;
 mod thread;
 mod user_prompts;
 
+pub(crate) use exec_capture::project_completed_exec_item;
 pub use reader::{
     codex_rollout_byte_budget, is_compressed_rollout, rollout_session_path,
     set_codex_rollout_byte_budget,

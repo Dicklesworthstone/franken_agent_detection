@@ -78,6 +78,15 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **Transcript import: normalize Codex exec stdout with exact provenance.**
+  Add the explicit `CodexExec` profile for completed native messages and tool
+  results, preserving completion-record byte spans, caller-qualified replay
+  identities and independent source/session limits. Keep progress and cumulative
+  thread usage as observations. Report failed, unfinished, malformed and
+  unsupported capture content as coverage gaps, bound tracked item identities,
+  and retain selected/discovered-file checks and immediate cancellation.
+  Existing Claude profiles retain their projection and lifecycle behavior.
+
 - **Copilot: retain native request attachments and attachment-only turns.**
   Project explicit image/file/directory descriptors and pasted code from
   `variableData.variables` across shared native session readers. Preserve

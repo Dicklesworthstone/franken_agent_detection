@@ -1498,10 +1498,10 @@ fill a gap where directory enumeration was limited.
 
 ### Native normalized imports
 
-`transcript::normalized` connects the bounded import reader to Claude's existing
-message projector. It supports native Claude project JSONL and, when explicitly
-selected with `NativeTranscriptFormat::ClaudeCodeStream`, SDK stream-json
-captures. The native formats are separate profiles: an SDK capture needs a
+`transcript::normalized` connects the bounded import reader to native message
+projectors. It supports Claude project JSONL, Claude SDK stream-json captures
+(`NativeTranscriptFormat::ClaudeCodeStream`), and captured Codex exec stdout
+(`NativeTranscriptFormat::CodexExec`). The native formats are separate profiles: an SDK capture needs a
 matching terminal result for every initialized session before it can be complete.
 A complete native project-log snapshot does not mean the agent's live session
 has ended.
@@ -1533,6 +1533,41 @@ assert_eq!(imported.conversations.len(), 1);
 assert_eq!(imported.conversations[0].conversation.messages[0].role, "user");
 # Ok::<(), anyhow::Error>(())
 ```
+
+For captures produced by `codex exec --json`, set the source provider to
+`codex` and select the exec profile explicitly:
+
+```rust
+use franken_agent_detection::transcript::normalized::{
+    NativeTranscriptFormat, NormalizedImportOptions,
+};
+
+let options = NormalizedImportOptions {
+    format: NativeTranscriptFormat::CodexExec,
+    ..NormalizedImportOptions::default()
+};
+```
+
+Codex text, reasoning, commands, file changes, MCP calls, web searches, delegated
+tool activity and plans use the existing native item projector. Only completed
+items emit messages, in completion-record order, with exact completion-record
+byte spans. Started and updated items remain compact observations; provisional
+output is not emitted a second time. The stdout format does not contain the
+original user prompt, so the importer does not reconstruct one.
+
+Each admitted Codex capture requires a terminal turn and completed items before
+coverage can be complete. Concatenated threads keep their native session
+identities, and resumed turns retain caller-qualified replay keys. Fatal errors
+and failed turns produce `CaptureFailed` gaps. Missing completions, duplicate or
+inconsistent item identities, malformed fields and unsupported content also
+remain explicit gaps. Readable supported parts can still survive a partial
+record. A per-turn bound of 16,384 item identities produces `ItemLimit` and stops
+the source when exhausted.
+
+Codex terminal token reports are cumulative thread observations at
+`metadata.thread_token_usage`; they are not added to individual messages as
+per-call API usage. The selected-file and guarded-discovery import APIs apply
+the same profile, source-change checks, limits and cancellation behavior.
 
 The streaming API emits `Message`, `Observation`, `Gap` and `End` events. Messages
 contain the normal `NormalizedMessage`, including tool invocations, tool-result
@@ -1586,10 +1621,11 @@ source-qualified; the original native session ID stays in the typed identity and
 metadata. Partial coverage remains visible even when
 all messages are rejected and no conversation is produced.
 
-These native profiles currently cover Claude. Other providers can use the raw
-framing API, but need their own faithful native projection before they can emit
-normalized completion outcomes. In particular, Codex's usage revisions and
-Prime's branch ancestry cannot safely be replaced with stateless field mapping.
+These native profiles cover Claude archives and Codex exec stdout captures.
+Full Codex rollout histories and other provider formats still need their own
+native projection before they can emit normalized completion outcomes. Codex
+rollout usage revisions and Prime's branch ancestry require their native
+reconstruction semantics; the exec profile does not stand in for those formats.
 
 `stream_jsonl_page` accepts an immutable `Read + Seek` snapshot and a separate
 physical-line page budget. `stream_jsonl_file_page` reads one exact selected file
