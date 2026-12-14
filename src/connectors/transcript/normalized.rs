@@ -9,8 +9,10 @@
 mod codex_exec;
 mod codex_rollout;
 mod collect;
+mod journal;
 mod page;
 mod project;
+mod state;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -35,6 +37,13 @@ use crate::types::NormalizedMessage;
 use project::{Projection, ProjectionLimit, Projector};
 
 pub use collect::{CollectedImportedConversations, ImportedConversation};
+pub use journal::{
+    NORMALIZED_JOURNAL_CURSOR_VERSION, NormalizedJournalConversationId, NormalizedJournalCursor,
+    NormalizedJournalEvent, NormalizedJournalGap, NormalizedJournalMessage,
+    NormalizedJournalMessageId, NormalizedJournalObservation, NormalizedJournalOptions,
+    NormalizedJournalOutcome, NormalizedJournalPoll, poll_normalized_jsonl_file_journal,
+    poll_normalized_jsonl_journal,
+};
 pub use page::{
     NORMALIZED_CURSOR_VERSION, NormalizedPageOptions, NormalizedTranscriptCursor,
     NormalizedTranscriptPage, stream_normalized_jsonl_file_page, stream_normalized_jsonl_page,

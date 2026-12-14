@@ -352,6 +352,7 @@ pub(super) fn decode_journal<R: Read>(
     options: TranscriptOptions,
     page: PageRead,
     check: &mut dyn FnMut() -> io::Result<()>,
+    stop: &mut dyn FnMut() -> bool,
     committed: &mut dyn FnMut(&[u8]),
     on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
 ) -> Result<(TranscriptOutcome, Position, bool)> {
@@ -361,7 +362,7 @@ pub(super) fn decode_journal<R: Read>(
         options,
         None,
         check,
-        &mut || false,
+        stop,
         on_event,
         Some(page),
         Some(committed),

@@ -1844,9 +1844,114 @@ only new lines are parsed as JSON. `lines_per_poll` bounds newly framed physical
 lines, while source-byte, record-size, line and record-count limits remain
 cumulative. Hard limits, read failures and observed source changes withhold
 continuation. Consumer errors stop immediately without returning a cursor or
-successful outcome. These APIs emit inert JSON objects with `ObserveOnly`
-authority; provider-native normalization state remains a separate layer.
+successful outcome. These raw APIs emit inert JSON objects with `ObserveOnly`
+authority. The native normalization layer below adds persistent provider state.
 
+### Normalized append-only journals
+
+`transcript::normalized::poll_normalized_jsonl_journal` normalizes newly committed
+lines from a growing `Read + Seek` source.
+`poll_normalized_jsonl_file_journal` provides the same behavior for one exact
+selected regular file. Both return a `NormalizedJournalPoll` containing cumulative
+coverage in a `NormalizedJournalOutcome` and an optional serializable
+`NormalizedJournalCursor`. Use the raw journal module's `JournalSource` and
+`JournalIdentity` to identify one append generation and its caller-selected
+workspace.
+
+The supported profiles are `ClaudeCodeProject`, `ClaudeCodeStream` and `CodexExec`.
+The default is `ClaudeCodeProject`. Native messages, observations and gaps retain
+generation-scoped identities; message replay keys include the original
+`JournalRecordId`, native format, normalizer version and projection index. Equal
+native session IDs from different sources or principals remain separate, and
+messages retain `ObserveOnly` authority.
+
+```rust
+use std::io::Cursor;
+use franken_agent_detection::transcript::{
+    journal::{JournalIdentity, JournalSource, JournalStatus},
+    normalized::{
+        NormalizedJournalEvent, NormalizedJournalOptions,
+        poll_normalized_jsonl_journal,
+    },
+};
+
+let source = JournalSource {
+    identity: JournalIdentity {
+        provider: "claude_code".into(),
+        principal_id: "selected-account".into(),
+        source_id: "selected-live-log".into(),
+        generation: "append-generation-1".into(),
+        provider_version: "unknown".into(),
+    },
+    workspace: None,
+};
+let options = NormalizedJournalOptions::default();
+let mut reader = Cursor::new(Vec::<u8>::new());
+let mut messages = Vec::new();
+let mut emit = |event| {
+    if let NormalizedJournalEvent::Message(message) = event {
+        messages.push(message);
+    }
+    Ok(())
+};
+let empty = poll_normalized_jsonl_journal(
+    &mut reader, &source, options, None, &mut emit,
+)?;
+reader.get_mut().extend_from_slice(concat!(
+    r#"{"type":"user","message":{"role":"user","content":"Hello"}}"#, "\n",
+).as_bytes());
+let appended = poll_normalized_jsonl_journal(
+    &mut reader, &source, options, empty.continuation.as_ref(), &mut emit,
+)?;
+let unchanged = poll_normalized_jsonl_journal(
+    &mut reader, &source, options, appended.continuation.as_ref(), &mut emit,
+)?;
+assert_eq!(unchanged.outcome.status, JournalStatus::CaughtUp);
+assert!(unchanged.continuation.is_some());
+assert_eq!(messages.len(), 1); // The unchanged poll did not repeat the message.
+# Ok::<(), anyhow::Error>(())
+```
+
+`NormalizedJournalEvent::PollEnd` finishes one poll. `CaughtUp` describes the
+committed lines in the extent observed at its start, even while a native session
+remains open. An incomplete JSON or UTF-8 tail waits for its newline without
+producing a gap. Repeated polls at the same EOF retain the cursor and do not
+repeat messages, observations or gaps; each poll still emits its own `PollEnd`.
+
+The cursor retains per-session message indices, Claude SDK initialization and
+result deduplication, and Codex exec turn/item state and pending snapshots.
+Temporary EOF does not flush pending native output or produce an
+`IncompleteCapture` gap merely because a session remains open. Native terminal
+records still apply their usual completion and failure rules. Claude SDK sessions
+can interleave; a result for one session does not finish another. Codex exec
+progress snapshots wait for item completion or the existing native turn/capture
+boundaries, retaining their original record provenance.
+
+`NormalizedJournalOptions` combines `import: NormalizedImportOptions` with a
+positive `lines_per_poll` budget. Framing, message and session counts remain
+cumulative across polls; retained native-state bounds also survive resumption.
+Hard limits produce explicit gaps and withhold continuation. A clean poll-budget
+boundary can return `Limited` with a cursor. Journal imports require newline
+commitment: `allow_unterminated_final_record` defaults to `false`, and setting it
+to `true` is an error.
+
+Persist accepted events, the outcome and the cursor together only after a poll
+returns successfully. The same source identity, workspace, options and versions
+must be used on resumption. Cancellation leaves the previous checkpoint reusable
+with the same replay keys. The cursor can contain retained native text; protect
+its serialized form like the source. Reader and file cursors cannot be exchanged.
+
+Append-only growth is allowed, including appends made during callbacks; newly
+appended bytes are left for the next poll. Rewriting or truncating accepted bytes,
+or replacing the selected file, invalidates resumption. Prefix verification also
+covers the final `PollEnd` callback, including native hard-limit receipts. Choose
+a new generation after rotation or rewriting previously accepted bytes. Immutable
+snapshot imports and their cursors retain their existing revision-bound contract.
+
+`CodexRollout` is rejected before source access by these live APIs. Later native
+rollout records can revise earlier usage, reconcile duplicate messages or change
+rollback history. Import those archives through the immutable normalized snapshot
+or page APIs, where reconstruction waits for the selected snapshot's actual EOF.
 
 ### Feature flags
 

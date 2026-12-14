@@ -131,6 +131,17 @@ impl Projector {
         source: &TranscriptSource,
         framing: &TranscriptCursor,
     ) -> Result<()> {
+        if let (Self::CodexRollout(inner), NativeTranscriptFormat::CodexRollout) =
+            (self, options.format)
+        {
+            return inner.validate_resume(options, source, framing);
+        }
+        self.validate_live_resume(options)
+    }
+
+    /// Forward-only profiles can retain native state across an append poll.
+    /// Retrospective archive formats require a separately sealed snapshot.
+    pub(super) fn validate_live_resume(&self, options: NormalizedImportOptions) -> Result<()> {
         match (self, options.format) {
             (
                 Self::Claude {
@@ -153,9 +164,6 @@ impl Projector {
                 options.max_native_bytes,
                 options.max_messages_per_record,
             ),
-            (Self::CodexRollout(inner), NativeTranscriptFormat::CodexRollout) => {
-                inner.validate_resume(options, source, framing)
-            }
             _ => bail!("normalized transcript continuation projector does not match its format"),
         }
     }

@@ -3,12 +3,12 @@
 use super::super::resume;
 use super::super::{
     SelectedTranscriptFile, TranscriptCursor, TranscriptEvent, TranscriptPage,
-    TranscriptPageOptions, TranscriptSource, TranscriptSpan, TranscriptStatus,
+    TranscriptPageOptions, TranscriptSource, TranscriptStatus,
 };
-use super::project::Projector;
+use super::state::NativeState;
 use super::{
-    FileGuard, FileSelection, NORMALIZER_VERSION, NormalizedImportOptions,
-    NormalizedTranscriptEvent, NormalizedTranscriptOutcome, Normalizer, Session,
+    FileSelection, NORMALIZER_VERSION, NormalizedImportOptions, NormalizedTranscriptEvent,
+    NormalizedTranscriptOutcome, Normalizer,
 };
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -43,59 +43,6 @@ impl NormalizedPageOptions {
         TranscriptPageOptions {
             transcript: self.import.transcript,
             lines_per_page: self.lines_per_page,
-        }
-    }
-}
-
-/// Only native interpretation state is persisted, never filesystem handles.
-/// A sequence preserves the source-local `None` session in JSON encodings.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NativeState {
-    projector: Projector,
-    sessions: Vec<(Option<String>, Session)>,
-    messages: u64,
-    observations: u64,
-    gaps: u64,
-    status: TranscriptStatus,
-    last_span: TranscriptSpan,
-    last_line: u64,
-}
-
-impl NativeState {
-    fn capture(normalizer: Normalizer) -> Self {
-        let mut sessions: Vec<_> = normalizer.sessions.into_iter().collect();
-        sessions.sort_by(|left, right| left.0.cmp(&right.0));
-        Self {
-            projector: normalizer.projector,
-            sessions,
-            messages: normalizer.messages,
-            observations: normalizer.observations,
-            gaps: normalizer.gaps,
-            status: normalizer.status,
-            last_span: normalizer.last_span,
-            last_line: normalizer.last_line,
-        }
-    }
-
-    fn restore(
-        self,
-        source: &TranscriptSource,
-        options: NormalizedImportOptions,
-        file: Option<FileSelection<'_>>,
-    ) -> Normalizer {
-        Normalizer {
-            source: source.clone(),
-            options,
-            projector: self.projector,
-            file_guard: file.map(FileGuard::capture),
-            sessions: self.sessions.into_iter().collect(),
-            messages: self.messages,
-            observations: self.observations,
-            gaps: self.gaps,
-            status: self.status,
-            last_span: self.last_span,
-            last_line: self.last_line,
         }
     }
 }
@@ -204,31 +151,11 @@ fn restore(
     native
         .projector
         .validate_resume(options.import, source, &cursor.framing)?;
-    if !matches!(
-        native.status,
-        TranscriptStatus::Complete | TranscriptStatus::Partial
-    ) || native.messages > options.import.max_messages
-        || native.sessions.len() > options.import.max_sessions
-        || native.last_span.start > native.last_span.end
-        || native.last_span.end > cursor.framing.byte_offset()
-        || native.gaps < cursor.framing.gaps()
-    {
-        bail!("invalid normalized transcript continuation state");
-    }
-    let mut message_count = 0_u64;
-    let mut previous = None;
-    for (id, session) in &native.sessions {
-        if session.next_index < 0 || previous.is_some_and(|previous| previous >= id) {
-            bail!("invalid normalized transcript session checkpoint");
-        }
-        previous = Some(id);
-        message_count = message_count
-            .checked_add(u64::try_from(session.next_index)?)
-            .ok_or_else(|| anyhow::anyhow!("normalized transcript message count overflow"))?;
-    }
-    if message_count != native.messages {
-        bail!("normalized transcript checkpoint message counts disagree");
-    }
+    native.validate_counts(
+        options.import,
+        cursor.framing.byte_offset(),
+        cursor.framing.gaps(),
+    )?;
     Ok(native.clone().restore(source, options.import, file))
 }
 

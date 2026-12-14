@@ -37,9 +37,9 @@ pub struct JournalSource {
 }
 
 impl JournalSource {
-    fn framing_source(&self) -> TranscriptSource {
-        // Private to framing. Public journal keys never present a generation
-        // as an immutable TranscriptIdentity snapshot.
+    pub(super) fn framing_source(&self) -> TranscriptSource {
+        // Private to framing and native projection. Public journal keys never
+        // present a generation as an immutable TranscriptIdentity snapshot.
         TranscriptSource {
             identity: TranscriptIdentity {
                 source_id: self.identity.source_id.clone(),
@@ -349,6 +349,7 @@ fn poll<R: Read + Seek>(
     length: u64,
     file: Option<FileIdentity>,
     check: &mut dyn FnMut() -> io::Result<()>,
+    stop: &mut dyn FnMut() -> bool,
     emit: &mut dyn FnMut(JournalEvent) -> Result<()>,
 ) -> Result<JournalPoll> {
     let position = position(source, options, cursor, length, file.as_ref())?;
@@ -368,6 +369,7 @@ fn poll<R: Read + Seek>(
     check().context("journal source changed before polling")?;
     reader.seek(SeekFrom::Start(position.offset))?;
     let framing = source.framing_source();
+    let mut committed_length = position.offset;
     let result = read::decode_journal(
         (&mut *reader).take(length - position.offset),
         &framing,
@@ -378,8 +380,10 @@ fn poll<R: Read + Seek>(
             snapshot_length: length,
         },
         check,
+        stop,
         &mut |bytes| {
             hash.update(bytes);
+            committed_length += bytes.len() as u64;
         },
         &mut |event| {
             match event {
@@ -415,8 +419,17 @@ fn poll<R: Read + Seek>(
                 TranscriptStatus::Complete | TranscriptStatus::Partial
             ));
     let prefix_hash = *hash.finalize().as_bytes();
-    if resume {
-        let final_check = verify_prefix(reader, length, position.offset, &prefix_hash, check);
+    // Both native and framing limits can follow accepted events. Verify their
+    // receipt even without a cursor, using only bytes covered by the hash: a
+    // byte-limit proof can advance the decoder into an uncommitted line.
+    // Actual read failures retain their explicit outcome without retrying I/O.
+    let mut verify_terminal = (resume || raw.status == TranscriptStatus::Limited)
+        && !matches!(
+            raw.status,
+            TranscriptStatus::Changed | TranscriptStatus::Unavailable
+        );
+    if verify_terminal {
+        let final_check = verify_prefix(reader, length, committed_length, &prefix_hash, check);
         if let Err(error) = final_check {
             changed(
                 &mut raw,
@@ -426,15 +439,16 @@ fn poll<R: Read + Seek>(
                 emit,
             )?;
             resume = false;
+            verify_terminal = false;
         }
     }
     let outcome = convert_outcome(&raw, source, length);
     emit(JournalEvent::PollEnd(outcome.clone()))?;
-    if resume {
-        // PollEnd is also a consumer callback. A cursor is only usable after
-        // this function returns, so an edit made there must not certify stale
-        // accepted bytes. Append-only growth still passes these checks.
-        verify_prefix(reader, length, position.offset, &prefix_hash, check)
+    if verify_terminal {
+        // PollEnd is also a consumer callback. A cursor or limited receipt
+        // is only usable after this function returns, so an edit made there
+        // must not certify stale bytes. Append-only growth still passes.
+        verify_prefix(reader, length, committed_length, &prefix_hash, check)
             .context("journal source changed during the poll-end callback")?;
     }
     let continuation = resume.then(|| JournalCursor {
@@ -474,6 +488,19 @@ pub fn poll_jsonl_journal<R: Read + Seek>(
     cursor: Option<&JournalCursor>,
     emit: &mut dyn FnMut(JournalEvent) -> Result<()>,
 ) -> Result<JournalPoll> {
+    poll_jsonl_journal_controlled(reader, source, options, cursor, &mut || false, emit)
+}
+
+/// A native projector can stop after reporting a hard limit without draining
+/// the source. The limited receipt still verifies the delivered prefix.
+pub(super) fn poll_jsonl_journal_controlled<R: Read + Seek>(
+    reader: &mut R,
+    source: &JournalSource,
+    options: JournalOptions,
+    cursor: Option<&JournalCursor>,
+    stop: &mut dyn FnMut() -> bool,
+    emit: &mut dyn FnMut(JournalEvent) -> Result<()>,
+) -> Result<JournalPoll> {
     validate(source, options)?;
     let length = reader.seek(SeekFrom::End(0))?;
     poll(
@@ -484,6 +511,7 @@ pub fn poll_jsonl_journal<R: Read + Seek>(
         length,
         None,
         &mut || Ok(()),
+        stop,
         emit,
     )
 }
@@ -523,6 +551,17 @@ pub fn poll_jsonl_file_journal(
     source: &JournalSource,
     options: JournalOptions,
     cursor: Option<&JournalCursor>,
+    emit: &mut dyn FnMut(JournalEvent) -> Result<()>,
+) -> Result<JournalPoll> {
+    poll_jsonl_file_journal_controlled(path, source, options, cursor, &mut || false, emit)
+}
+
+pub(super) fn poll_jsonl_file_journal_controlled(
+    path: &Path,
+    source: &JournalSource,
+    options: JournalOptions,
+    cursor: Option<&JournalCursor>,
+    stop: &mut dyn FnMut() -> bool,
     emit: &mut dyn FnMut(JournalEvent) -> Result<()>,
 ) -> Result<JournalPoll> {
     validate(source, options)?;
@@ -573,6 +612,7 @@ pub fn poll_jsonl_file_journal(
         length,
         Some(identity.clone()),
         &mut check,
+        stop,
         emit,
     )
 }
