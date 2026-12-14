@@ -78,6 +78,14 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **Kimi: retain delegated Python agent histories.** Project native
+  `SubagentEvent` envelopes into the parent timeline with bounded agent
+  lineage and independent step accounting. Preserve child prompts, reasoning,
+  tools and replies; keep relayed usage informational and suppress duplicate
+  token/call counts. Qualify native child IDs by owning session and include
+  admitted parent state in discovery, metadata refresh and delivery checks.
+  Preserve copied-subtree identity and metadata exclusions.
+
 - **Codebuff / Freebuff: ingest complete large native chat arrays.** Project
   one bounded message at a time, removing the aggregate 100 MiB cutoff and the
   duplicate raw conversation allocation. Keep per-message limits, byte progress,

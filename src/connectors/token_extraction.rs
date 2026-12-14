@@ -1587,6 +1587,15 @@ pub fn extract_tokens_for_agent(
         "amp" => extract_amp_tokens(extra, role),
         "opencode" => extract_opencode_tokens(extra, role),
         "goose" => extract_goose_tokens(extra, role),
+        // Python Kimi records child events both in the child's native wire
+        // file and as searchable relays in its parent. Relayed copies retain
+        // scoped informational reports, never additive tokens or calls.
+        "kimi" if extra.pointer("/cass/subagent/relayed") == Some(&Value::Bool(true)) => {
+            ExtractedTokenUsage {
+                data_source: TokenDataSource::Suppressed,
+                ..Default::default()
+            }
+        }
         // Both Kimi runtimes attach one step report to its owning assistant.
         // Older records expose ambiguous cache fields using different names.
         "kimi" => {

@@ -52,12 +52,20 @@ impl StepUsage {
     /// Wait until the step is complete, then attach exactly one copy. A step
     /// with no assistant output cannot borrow the preceding step's message.
     pub(super) fn finish(&mut self, messages: &mut [NormalizedMessage]) {
+        let owner = self
+            .messages(messages)
+            .iter_mut()
+            .rev()
+            .find(|m| m.role == "assistant");
+        self.finish_owner(owner);
+        self.start = messages.len();
+    }
+
+    /// Interleaved Python subagents have separate step owners in one timeline.
+    /// Their owner is selected by stream identity rather than by a shared slice.
+    pub(super) fn finish_owner(&mut self, owner: Option<&mut NormalizedMessage>) {
         if let Some(usage) = self.usage.take()
-            && let Some(owner) = self
-                .messages(messages)
-                .iter_mut()
-                .rev()
-                .find(|m| m.role == "assistant")
+            && let Some(owner) = owner
         {
             let cass = &mut owner.extra["cass"];
             if cass.is_object() || cass.is_null() {
@@ -67,6 +75,5 @@ impl StepUsage {
                 cass["token_usage"] = usage;
             }
         }
-        self.start = messages.len();
     }
 }

@@ -20,6 +20,7 @@
 //! `usage.record`, ...) and an RFC3339 `time` field. `state.json` carries
 //! `title`, `workDir`, `createdAt`, and `updatedAt`.
 
+mod subagent;
 mod usage;
 
 use usage::StepUsage;
@@ -199,13 +200,14 @@ impl KimiConnector {
         } else if base.file_name().is_some_and(|name| name == "sessions")
             || base.join("wire.jsonl").is_file()
             || base.join("agents").is_dir()
+            || base.join("subagents").is_dir()
         {
             roots.push(base.to_path_buf());
         }
     }
 
-    /// A state event belongs to one legacy session, or to all direct agents in
-    /// one modern session. Never recurse into sibling or nested sessions.
+    /// A state event belongs to one session and its directly persisted agents.
+    /// Never recurse into sibling or nested sessions.
     fn state_event_wires(path: &Path) -> Vec<PathBuf> {
         let Some(session) = path.parent() else {
             return Vec::new();
@@ -219,15 +221,17 @@ impl KimiConnector {
         if is_regular_file(&legacy) {
             out.push(legacy);
         }
-        let agents = session.join("agents");
-        if fs::symlink_metadata(&agents).is_ok_and(|metadata| metadata.is_dir()) {
-            for agent in fs::read_dir(agents).into_iter().flatten().flatten() {
-                if !agent.file_type().is_ok_and(|file_type| file_type.is_dir()) {
-                    continue;
-                }
-                let wire = agent.path().join("wire.jsonl");
-                if is_regular_file(&wire) {
-                    out.push(wire);
+        for container in ["agents", "subagents"] {
+            let agents = session.join(container);
+            if fs::symlink_metadata(&agents).is_ok_and(|metadata| metadata.is_dir()) {
+                for agent in fs::read_dir(agents).into_iter().flatten().flatten() {
+                    if !agent.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+                        continue;
+                    }
+                    let wire = agent.path().join("wire.jsonl");
+                    if is_regular_file(&wire) {
+                        out.push(wire);
+                    }
                 }
             }
         }
@@ -463,6 +467,7 @@ impl Connector for KimiConnector {
                 });
             match parsed {
                 Ok(Some(mut conversation)) => {
+                    subagent::apply_mirror_identity(&source.root, &mut conversation);
                     source.root.apply_workspace_rewrite(&mut conversation);
                     on_conversation(conversation)?;
                     match check() {
@@ -502,7 +507,7 @@ fn source_identity(path: &Path) -> PathBuf {
 }
 
 /// Qualified mirrors may only consume metadata copied with their provider
-/// scope. An agents subtree never owns the parent session's state.json.
+/// scope. An agents/subagents subtree never owns the parent's state.json.
 fn state_is_in_scope(root: &ScanRoot, path: &Path) -> bool {
     let Some(source) = root.mirrored_source_path.as_deref() else {
         return true;
@@ -514,7 +519,10 @@ fn state_is_in_scope(root: &ScanRoot, path: &Path) -> bool {
     if components.windows(2).enumerate().any(|(index, pair)| {
         matches!(pair[0], ".kimi" | ".kimi-code")
             && pair[1] == "sessions"
-            && components.get(index + 4) == Some(&"agents")
+            && matches!(
+                components.get(index + 4).copied(),
+                Some("agents" | "subagents")
+            )
     }) {
         return false;
     }
@@ -523,7 +531,12 @@ fn state_is_in_scope(root: &ScanRoot, path: &Path) -> bool {
 
 fn state_path_for_wire(wire_path: &Path) -> Option<PathBuf> {
     modern_wire_layout(wire_path).map_or_else(
-        || wire_path.parent().map(|parent| parent.join("state.json")),
+        || {
+            subagent::Layout::of(wire_path).map_or_else(
+                || wire_path.parent().map(|parent| parent.join("state.json")),
+                |layout| Some(layout.session_root.join("state.json")),
+            )
+        },
         |layout| Some(layout.session_root.join("state.json")),
     )
 }
@@ -749,12 +762,11 @@ fn parse_kimi_session_reader(
     reader: impl BufRead,
     state: Option<&Value>,
 ) -> Result<Option<NormalizedConversation>> {
-    let mut messages = Vec::new();
+    let mut transcript = subagent::Transcript::default();
     let mut started_at: Option<i64> = None;
     let mut ended_at: Option<i64> = None;
 
-    let mut step = StepUsage::default();
-    for line_res in JsonlLines::new(reader) {
+    for (line_number, line_res) in JsonlLines::new(reader).enumerate() {
         let line = line_res.with_context(|| format!("read kimi wire file {}", path.display()))?;
 
         if line.trim().is_empty() {
@@ -770,37 +782,34 @@ fn parse_kimi_session_reader(
         let created = val.get("timestamp").and_then(parse_kimi_timestamp);
         update_time_bounds(&mut started_at, &mut ended_at, created);
 
-        match val.pointer("/message/type").and_then(Value::as_str) {
-            Some(
-                "StepBegin" | "StepRetry" | "StepInterrupted" | "TurnBegin" | "SteerInput"
-                | "TurnEnd",
-            ) => {
-                step.finish(&mut messages);
-            }
-            Some("StatusUpdate") => {
-                if let Some(usage) = val.pointer("/message/payload/token_usage") {
-                    step.record(usage, None);
-                }
-                continue;
-            }
-            _ => {}
-        }
-        if let Some(message) = legacy_wire_message(val, created) {
-            messages.push(message);
-        }
+        transcript.push(val, created, path, line_number.saturating_add(1));
     }
 
-    step.finish(&mut messages);
+    let mut messages = transcript.finish();
     crate::types::reindex_messages(&mut messages);
 
     if messages.is_empty() {
         return Ok(None);
     }
 
-    let session_id = infer_session_id(path);
+    let child = subagent::Layout::of(path);
+    let session_id = child.as_ref().map_or_else(
+        || infer_session_id(path),
+        |layout| Some(layout.session_id.clone()),
+    );
+    let external_id = child
+        .as_ref()
+        .map_or_else(|| session_id.clone(), |layout| Some(layout.external_id()));
     let workspace = infer_workspace(state);
 
-    let title = messages.iter().find(|m| m.role == "user").map(|m| {
+    let first_user = messages
+        .iter()
+        .find(|m| {
+            m.role == "user"
+                && m.extra.pointer("/cass/subagent/relayed") != Some(&Value::Bool(true))
+        })
+        .or_else(|| messages.iter().find(|m| m.role == "user"));
+    let title = first_user.map(|m| {
         m.content
             .lines()
             .next()
@@ -810,18 +819,20 @@ fn parse_kimi_session_reader(
             .collect::<String>()
     });
 
+    let mut metadata = serde_json::json!({"source": "kimi", "sessionId": session_id});
+    if let Some(child) = child {
+        metadata["agentId"] = Value::from(child.agent_id);
+        metadata["source_format"] = Value::from("kimi_python_subagent");
+    }
     Ok(Some(NormalizedConversation {
         agent_slug: "kimi".into(),
-        external_id: session_id.clone(),
+        external_id,
         title,
         workspace,
         source_path: path.to_path_buf(),
         started_at,
         ended_at,
-        metadata: serde_json::json!({
-            "source": "kimi",
-            "sessionId": session_id,
-        }),
+        metadata,
         messages,
     }))
 }

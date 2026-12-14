@@ -817,9 +817,24 @@ traversal failures remain retryable errors after healthy sibling threads have
 been delivered. Excluded subtrees are pruned, and consumer cancellation stops
 immediately even when an earlier source has failed.
 
+Kimi's Python wire reader retains delegated prompts, reasoning, tool calls,
+tool results and replies carried by native `SubagentEvent` envelopes. Relayed
+messages stay in the parent's event order and carry bounded
+`extra.cass.subagent` lineage, without copying the enclosing event or inline
+media. Interleaved and nested agents keep separate step usage. The native
+`subagents/<agent>/wire.jsonl` histories use session-qualified agent IDs and
+share the owning session's admitted state metadata.
+
+Relayed usage is informational at `extra.cass.subagent.token_usage`.
+Relayed messages contribute no additive token or tool-call counts, including
+when only the parent log is selected; the native child logs are the accounting
+sources. This prevents duplicate charges when both copies are indexed. Relay
+nesting and active accounting state are bounded while accepted message history
+is retained. Malformed relays do not discard later parent events.
+
 Kimi discovery and scanning select the same transcript and optional state files.
-A change to `state.json` refreshes its legacy session or all agents in its modern
-session. Exact state-file events also refresh after deletion. Exact
+A change to `state.json` refreshes its owning session and directly persisted
+agents, including Python subagents. Exact state-file events also refresh after deletion. Exact
 `wire.jsonl` roots stay narrow, and explicit roots exclude unrelated histories
 in the context's data directory. Excluded state files are neither discovered
 nor read and do not affect incremental freshness. Overlapping roots retain the
