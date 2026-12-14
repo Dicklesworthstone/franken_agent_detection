@@ -80,6 +80,7 @@ pub mod sqlite_sync;
 #[cfg(feature = "t3code")]
 pub mod t3code;
 pub mod token_extraction;
+pub mod transcript;
 pub mod usage_summary;
 pub mod utils;
 pub mod vibe;

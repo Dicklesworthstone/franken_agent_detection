@@ -65,6 +65,10 @@ asupersync = { version = "0.6.2", default-features = false, optional = true }
 # `openclaw-sqlite` feature. Kept on 0.13 to share cass's existing copy.
 zstd = { version = "0.13", default-features = false, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+# Open caller-selected transcript files without blocking on a raced-in FIFO.
+libc = { version = "0.2", optional = true }
+
 [features]
 default = []
 # Base connector support: shared deps for built-in non-SQLite connectors
@@ -76,6 +80,7 @@ connectors = [
     "dep:bloomfilter",
     "dep:once_cell",
     "dep:base64",
+    "dep:libc",
 ]
 # ChatGPT: AES-256-GCM decryption for v2/v3 encrypted conversations
 chatgpt = ["chatgpt-zip", "dep:aes-gcm"]

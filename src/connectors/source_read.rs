@@ -57,7 +57,7 @@ pub(super) struct SourceRevision {
 }
 
 impl SourceRevision {
-    fn from_metadata(metadata: &Metadata) -> io::Result<Self> {
+    pub(super) fn from_metadata(metadata: &Metadata) -> io::Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
 

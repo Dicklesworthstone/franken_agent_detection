@@ -1276,6 +1276,60 @@ Consumer cancellation stops those reads immediately; a later unreadable session
 still allows earlier healthy delivery and subsequent healthy stores before the
 scan reports the source failure.
 
+### Bounded JSONL imports with coverage
+
+The `transcript` module provides a separate import boundary for caller-supplied
+readers and exact file selections. It emits inert JSON objects with caller-owned
+source, principal, revision, provider version and workspace attribution, stable
+record keys, byte spans and physical line/order information. It performs no
+home-directory discovery, indexing or transcript-directed actions.
+
+```rust
+use franken_agent_detection::transcript::{
+    collect_jsonl, TranscriptIdentity, TranscriptOptions, TranscriptSource,
+    TranscriptStatus,
+};
+
+let source = TranscriptSource {
+    identity: TranscriptIdentity {
+        source_id: "selected-archive".into(),
+        principal_id: "import-owner".into(),
+        revision: "immutable-snapshot-1".into(),
+        provider: "my-harness".into(),
+        provider_version: "1".into(),
+    },
+    workspace: Some("/work/project".into()),
+};
+let bytes = b"{\"role\":\"user\",\"content\":\"saved prompt\"}\n{\"unfinished\":";
+let imported = collect_jsonl(&bytes[..], &source, TranscriptOptions::default(), None)?;
+assert_eq!(imported.records.len(), 1);
+assert_eq!(imported.outcome.status, TranscriptStatus::Partial);
+assert_eq!(imported.gaps.len(), 1);
+# Ok::<(), anyhow::Error>(())
+```
+
+`stream_jsonl` yields records, gaps and a final outcome without collecting the
+source. `stream_jsonl_files` reads only the selected regular files and continues
+healthy files after a source failure. It checks opened-file and path revisions
+around delivery, so observed replacement or mutation yields `Changed`, not a
+successful completion. Consumer errors stop immediately. Limits cover selected
+source count, source bytes, physical record bytes, line count and emitted records;
+oversized records are refused before allocation or draining their tails.
+
+Gaps distinguish malformed JSON, invalid UTF-8, truncated tails, recovery limits,
+schema refusals, I/O failures and read limits. Bounded suffix recovery retains
+complete known envelopes with exact spans while still reporting discarded bytes.
+An optional stateful validator can reject unknown records or provider versions.
+By default, an unterminated final record is a gap; producers that commit complete
+JSON without a final newline can opt in to that policy.
+
+All records carry `ObserveOnly`. The caller must bind each revision to immutable
+input bytes, use the record keys for idempotent replay, and commit a source only
+after accepting its final outcome. Without a schema validator, `Complete` means
+complete JSON-object framing. Provider-specific normalization and per-message
+span mapping remain the connectors' separate responsibility; this API does not
+claim complete normalized provenance for every native format.
+
 ### Feature flags
 
 | Feature | Enables |

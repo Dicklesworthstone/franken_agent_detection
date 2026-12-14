@@ -88,6 +88,8 @@ pub use connectors::t3code::T3CodeConnector;
 #[cfg(feature = "connectors")]
 pub use connectors::token_extraction::{ExtractedTokenUsage, ModelInfo, TokenDataSource};
 #[cfg(feature = "connectors")]
+pub use connectors::transcript;
+#[cfg(feature = "connectors")]
 pub use connectors::usage_summary::{
     ConversationTokenUsage, TokenTotals, TokenUsageOverflow, summarize_conversation_usage,
 };
