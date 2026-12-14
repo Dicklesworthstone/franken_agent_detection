@@ -16,6 +16,12 @@
 
 pub mod normalized;
 mod read;
+mod resume;
+
+pub use resume::{
+    TRANSCRIPT_CURSOR_VERSION, TranscriptCursor, TranscriptPage, TranscriptPageOptions,
+    stream_jsonl_file_page, stream_jsonl_page,
+};
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -198,7 +204,7 @@ pub enum TranscriptEvent {
 }
 
 /// Read bounds apply before allocation/parsing, including corrupt input.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptLimits {
     pub max_source_bytes: u64,
     /// Includes a physical record's LF or CRLF terminator.
@@ -221,7 +227,7 @@ impl Default for TranscriptLimits {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptOptions {
     pub limits: TranscriptLimits,
     /// Conservative by default: an unterminated final line is an explicit gap.

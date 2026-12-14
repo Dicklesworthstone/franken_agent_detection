@@ -3,6 +3,7 @@
 use std::io::{self, BufRead, BufReader, Read, Take};
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
@@ -10,6 +11,23 @@ use super::{
     TranscriptGap, TranscriptGapKind, TranscriptOptions, TranscriptOutcome, TranscriptRecordId,
     TranscriptSource, TranscriptSpan, TranscriptStatus, TranscriptValidator,
 };
+
+/// Position committed only after an entire physical line was delivered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Position {
+    pub(super) offset: u64,
+    pub(super) lines: u64,
+    pub(super) records: u64,
+    pub(super) gaps: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PageRead {
+    pub(super) position: Position,
+    pub(super) lines_per_page: u64,
+    pub(super) snapshot_length: u64,
+}
 
 struct Frame {
     bytes: Vec<u8>,
@@ -40,15 +58,21 @@ struct Framer<R: Read> {
 }
 
 impl<R: Read> Framer<R> {
-    fn new(reader: R, options: TranscriptOptions) -> Self {
+    fn new(reader: R, options: TranscriptOptions, position: Position) -> Self {
         Self {
             reader: BufReader::with_capacity(
                 8192,
-                reader.take(options.limits.max_source_bytes.saturating_add(1)),
+                reader.take(
+                    options
+                        .limits
+                        .max_source_bytes
+                        .saturating_sub(position.offset)
+                        .saturating_add(1),
+                ),
             ),
             options,
-            offset: 0,
-            lines: 0,
+            offset: position.offset,
+            lines: position.lines,
             eof: false,
         }
     }
@@ -261,8 +285,32 @@ fn values(line: &str, base: u64) -> Vec<(Value, TranscriptSpan)> {
     values
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn decode<R: Read>(
+    reader: R,
+    source: &TranscriptSource,
+    options: TranscriptOptions,
+    validator: Option<&mut TranscriptValidator<'_>>,
+    check: &mut dyn FnMut() -> io::Result<()>,
+    stop: &mut dyn FnMut() -> bool,
+    on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
+) -> Result<TranscriptOutcome> {
+    decode_inner(reader, source, options, validator, check, stop, on_event, None)
+        .map(|(outcome, _, _)| outcome)
+}
+
+pub(super) fn decode_page<R: Read>(
+    reader: R,
+    source: &TranscriptSource,
+    options: TranscriptOptions,
+    page: PageRead,
+    check: &mut dyn FnMut() -> io::Result<()>,
+    on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
+) -> Result<(TranscriptOutcome, Position, bool)> {
+    decode_inner(reader, source, options, None, check, &mut || false, on_event, Some(page))
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn decode_inner<R: Read>(
     reader: R,
     source: &TranscriptSource,
     options: TranscriptOptions,
@@ -270,16 +318,37 @@ pub(super) fn decode<R: Read>(
     check: &mut dyn FnMut() -> io::Result<()>,
     stop: &mut dyn FnMut() -> bool,
     on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
-) -> Result<TranscriptOutcome> {
+    page: Option<PageRead>,
+) -> Result<(TranscriptOutcome, Position, bool)> {
+    let position = page.map_or_else(Position::default, |page| page.position);
     let mut outcome = outcome(source);
-    let mut framer = Framer::new(reader, options);
-    let mut last_span = TranscriptSpan { start: 0, end: 0 };
-    let mut last_line = 1;
+    outcome.records_emitted = position.records;
+    outcome.gaps = position.gaps;
+    outcome.bytes_consumed = position.offset;
+    if position.gaps > 0 {
+        outcome.status = TranscriptStatus::Partial;
+    }
+    let mut framer = Framer::new(reader, options, position);
+    let mut last_span = TranscriptSpan {
+        start: position.offset,
+        end: position.offset,
+    };
+    let mut last_line = position.lines.saturating_add(1);
     if !unchanged(check, &mut outcome, last_span, last_line, on_event)? {
         on_event(TranscriptEvent::End(outcome.clone()))?;
-        return Ok(outcome);
+        return Ok((outcome, position, false));
     }
+    let mut paused = false;
     'source: loop {
+        if page.is_some_and(|page| {
+            framer.lines.saturating_sub(position.lines) >= page.lines_per_page
+                && framer.offset < page.snapshot_length
+                && framer.lines < options.limits.max_lines
+                && framer.offset < options.limits.max_source_bytes
+        }) {
+            paused = true;
+            break;
+        }
         let frame = match framer.next() {
             Next::Eof => break,
             Next::Fault(fault) => {
@@ -441,6 +510,34 @@ pub(super) fn decode<R: Read>(
         // Includes empty/filtered sources and the final record callback.
         unchanged(check, &mut outcome, last_span, last_line, on_event)?;
     }
+    if outcome.status != TranscriptStatus::Changed
+        && framer.eof
+        && page.is_some_and(|page| framer.offset != page.snapshot_length)
+    {
+        gap(
+            &mut outcome,
+            TranscriptSpan {
+                start: framer.offset,
+                end: framer.offset,
+            },
+            framer.lines.saturating_add(1),
+            TranscriptGapKind::SourceChanged,
+            "transcript ended before its saved snapshot length".into(),
+            on_event,
+        )?;
+    }
+    if paused && outcome.status != TranscriptStatus::Changed {
+        // A page boundary is unfinished coverage, without discarding input.
+        // Prior gaps remain counted and prevent a later Complete outcome.
+        outcome.status = TranscriptStatus::Limited;
+    }
+    let position = Position {
+        offset: framer.offset,
+        lines: framer.lines,
+        records: outcome.records_emitted,
+        gaps: outcome.gaps,
+    };
+    paused &= outcome.status != TranscriptStatus::Changed;
     on_event(TranscriptEvent::End(outcome.clone()))?;
-    Ok(outcome)
+    Ok((outcome, position, paused))
 }

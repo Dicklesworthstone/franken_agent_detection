@@ -1444,6 +1444,26 @@ framing API, but need their own faithful native projection before they can emit
 normalized completion outcomes. In particular, Codex's usage revisions and
 Prime's branch ancestry cannot safely be replaced with stateless field mapping.
 
+`stream_jsonl_page` accepts an immutable `Read + Seek` snapshot and a separate
+physical-line page budget. `stream_jsonl_file_page` reads one exact selected file
+with the same page contract. Both return a `TranscriptPage` containing an outcome
+and an optional serializable `TranscriptCursor`. Save the cursor together with
+the accepted events, then supply it to the next call with the same source,
+workspace and `TranscriptPageOptions`. Resumption seeks to the saved boundary
+without parsing the accepted prefix again.
+
+Pages finish complete physical lines, keeping recovered records on the same
+line together. Byte spans, line numbers, record ordinals and coverage counts
+remain absolute across pages. Nonfinal outcomes are `Limited` with a continuation.
+Only EOF can produce `Complete`, and earlier gaps keep the final outcome `Partial`.
+Source byte, record and line limits remain cumulative. Hard limits, read failures,
+source changes and consumer cancellation do not issue a continuation.
+
+These page APIs frame JSON without schema validators. Generic readers require
+the caller to bind each revision to unchanged bytes. File cursors additionally
+check the selected path, length and native filesystem revision before resuming.
+They describe immutable snapshots. A growing journal needs a fresh import revision.
+
 ### Feature flags
 
 | Feature | Enables |
