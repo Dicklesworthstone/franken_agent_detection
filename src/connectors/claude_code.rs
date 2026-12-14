@@ -649,6 +649,39 @@ fn project_message(raw: &Value, role: &str, content: Option<&Value>) -> (String,
     (text, Some(Value::Object(extra)))
 }
 
+/// Empty or opaque-only replies can still account for an API call, including
+/// aborted calls and later counter corrections. Preserve measured counters
+/// without inventing searchable text or admitting unmeasured empty records.
+fn usage_only_extra(
+    raw: &Value,
+    role: &str,
+    content: &mut String,
+    compact: bool,
+    projected: Option<&Value>,
+) -> Option<Value> {
+    if role != "assistant"
+        || !content.trim().is_empty()
+        || !super::token_extraction::extract_claude_code_tokens(raw).has_token_data()
+    {
+        return None;
+    }
+    content.clear();
+    // Server-side results may already have an elided projection that drops
+    // encrypted or encoded payloads while retaining usage and call links.
+    let mut extra = if let Some(projected) = projected {
+        projected.clone()
+    } else if compact {
+        ClaudeCodeConnector::compact_message_extra(raw)
+    } else {
+        raw.clone()
+    };
+    if !extra.get("cass").is_some_and(Value::is_object) {
+        extra["cass"] = Value::Object(Map::new());
+    }
+    extra["cass"]["usage_only"] = Value::Bool(true);
+    Some(extra)
+}
+
 /// Tool results ride inside user content arrays in both JSONL envelopes and
 /// JSON snapshots. Emit their readable output as separate tool messages; no
 /// assistant usage or invocation is copied onto a result.
@@ -758,9 +791,16 @@ fn push_json_message(
         .or_else(|| item.get("text"));
     let first = messages.len();
     push_tool_results(content_val, created, messages);
-    let (content_str, projected_extra) = project_message(item, role, content_val);
+    let (mut content_str, projected_extra) = project_message(item, role, content_val);
+    let usage_extra = usage_only_extra(
+        item,
+        role,
+        &mut content_str,
+        compact_message_extra,
+        projected_extra.as_ref(),
+    );
 
-    if !content_str.trim().is_empty() {
+    if !content_str.trim().is_empty() || usage_extra.is_some() {
         let mut invocations = content_val.map_or_else(Vec::new, |v| {
             extract_typed_tool_invocations(v, role == "assistant")
         });
@@ -776,7 +816,7 @@ fn push_json_message(
                 .map(String::from),
             created_at: created,
             content: content_str,
-            extra: projected_extra.unwrap_or_else(|| {
+            extra: usage_extra.or(projected_extra).unwrap_or_else(|| {
                 if compact_message_extra {
                     ClaudeCodeConnector::compact_message_extra(item)
                 } else {
@@ -1042,11 +1082,19 @@ fn scan_claude_with_readers<R: BufRead>(
                         .get("message")
                         .and_then(|m| m.get("content"))
                         .or_else(|| val.get("content"));
-                    let (content_str, projected_extra) = project_message(&val, role, content_val);
+                    let (mut content_str, projected_extra) =
+                        project_message(&val, role, content_val);
+                    let usage_extra = usage_only_extra(
+                        &val,
+                        role,
+                        &mut content_str,
+                        compact_message_extra,
+                        projected_extra.as_ref(),
+                    );
 
                     push_tool_results(content_val, created, &mut messages);
 
-                    if content_str.trim().is_empty() {
+                    if content_str.trim().is_empty() && usage_extra.is_none() {
                         continue;
                     }
 
@@ -1066,7 +1114,7 @@ fn scan_claude_with_readers<R: BufRead>(
                         author,
                         created_at: created,
                         content: content_str,
-                        extra: if let Some(extra) = projected_extra {
+                        extra: if let Some(extra) = usage_extra.or(projected_extra) {
                             extra
                         } else if compact_message_extra {
                             ClaudeCodeConnector::compact_message_extra(&val)

@@ -161,8 +161,16 @@ fn narrow(
 /// A tuple avoids collisions from concatenated identifiers. Blank values do
 /// not identify a reply; whitespace on otherwise usable IDs is significant.
 fn claude_reply_key(extra: &Value) -> Option<(&str, &str)> {
+    // Flat JSON snapshots put the reply id on the message itself. When an
+    // envelope exists, its top-level id is not a fallback for message.id.
+    // This matches Claude's compact-extra projection in both representations.
+    let reply_path = if extra.get("message").is_some_and(Value::is_object) {
+        "/message/id"
+    } else {
+        "/id"
+    };
     Some((
-        first_nonblank_string(extra, &["/cass/message_id", "/message/id"])?,
+        first_nonblank_string(extra, &["/cass/message_id", reply_path])?,
         first_nonblank_string(extra, &["/cass/request_id", "/requestId"])?,
     ))
 }

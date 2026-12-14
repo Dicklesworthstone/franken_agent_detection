@@ -119,10 +119,13 @@ fn mixed_readable_blocks_keep_order_and_opaque_blocks_stay_out_of_search() {
         {"type": "image", "text": "not a transcript", "source": {"data": "binary-data"}},
         {"type": "text", "text": "Done."}
     ]));
-    let omitted = reply(json!([
+    let mut omitted = reply(json!([
         {"type": "thinking", "thinking": " ", "signature": "signature-only"},
         {"type": "redacted_thinking", "data": "redacted-only"}
     ]));
+    // Opaque content without measured usage remains absent. A billable
+    // opaque-only reply is retained separately as an empty accounting row.
+    omitted["message"].as_object_mut().unwrap().remove("usage");
     let (_dir, ctx) = fixture(&[raw, omitted], true, false);
     let conversation = one_conversation(&ctx);
     assert_eq!(conversation.messages.len(), 1);

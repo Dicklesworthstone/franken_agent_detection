@@ -220,6 +220,13 @@ ownership and terminal structured output, and records run totals separately
 from message usage. Incomplete captures get no completion receipt. Ordinary
 project logs remain readable while the session is active.
 
+Claude retains measured assistant replies even when they have no readable
+content, including aborted calls, cache-only consumption and later usage
+corrections. These records have empty searchable text and
+`extra.cass.usage_only = true`; unmeasured empty replies remain omitted.
+Opaque server-tool payloads stay elided. Flat JSON snapshots use their reply
+and request IDs for the same usage reconciliation as native and compact logs.
+
 Claude Code session files of **32 MiB or larger** retain compact metadata in
 `extra.cass` instead of duplicating the full raw record. Reply identifiers are
 preserved as strings at these locations:
