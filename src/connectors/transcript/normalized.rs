@@ -6,6 +6,8 @@
 //! [`NORMALIZER_VERSION`] identifies this normalization contract independently.
 //! Unknown envelopes or content produce gaps even when their JSON is valid.
 
+mod collect;
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Read;
@@ -22,6 +24,8 @@ use super::{
 };
 use crate::connectors::claude_code::import::{ProjectionLimit, Projector};
 use crate::types::NormalizedMessage;
+
+pub use collect::{CollectedImportedConversations, ImportedConversation};
 
 /// Incremented when projection semantics or normalized replay keys change.
 pub const NORMALIZER_VERSION: u32 = 1;
@@ -196,7 +200,7 @@ fn validate_source(source: &TranscriptSource) -> Result<()> {
     Ok(())
 }
 
-fn status_rank(status: TranscriptStatus) -> u8 {
+const fn status_rank(status: TranscriptStatus) -> u8 {
     match status {
         TranscriptStatus::Complete => 0,
         TranscriptStatus::Partial => 1,
@@ -406,7 +410,7 @@ impl Normalizer {
 
     fn finish(
         &mut self,
-        raw: TranscriptOutcome,
+        raw: &TranscriptOutcome,
         emit: &mut dyn FnMut(NormalizedTranscriptEvent) -> Result<()>,
     ) -> Result<NormalizedTranscriptOutcome> {
         if raw.reached_eof && self.options.format == NativeTranscriptFormat::ClaudeCodeStream {
@@ -486,7 +490,7 @@ pub fn stream_normalized_jsonl<R: Read>(
             match event {
                 TranscriptEvent::Record(record) => normalizer.record(record, &stop, on_event)?,
                 TranscriptEvent::Gap(gap) => normalizer.framing_gap(gap, on_event)?,
-                TranscriptEvent::End(raw) => outcome = Some(normalizer.finish(raw, on_event)?),
+                TranscriptEvent::End(raw) => outcome = Some(normalizer.finish(&raw, on_event)?),
             }
             Ok(())
         },
@@ -565,7 +569,7 @@ pub fn stream_normalized_jsonl_files(
                 TranscriptEvent::Record(record) => normalizer.record(record, &stop, on_event)?,
                 TranscriptEvent::Gap(gap) => normalizer.framing_gap(gap, on_event)?,
                 TranscriptEvent::End(raw) => {
-                    outcomes.push(normalizer.finish(raw, on_event)?);
+                    outcomes.push(normalizer.finish(&raw, on_event)?);
                     active = None;
                     stop.set(false);
                 }
@@ -597,7 +601,7 @@ pub fn collect_normalized_jsonl_files(
                     observations: std::mem::take(&mut observations),
                     gaps: std::mem::take(&mut gaps),
                     outcome,
-                })
+                });
             }
         }
         Ok(())

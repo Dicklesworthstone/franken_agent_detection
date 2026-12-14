@@ -1393,7 +1393,9 @@ let normalized = collect_normalized_jsonl(
     &bytes[..], &source, NormalizedImportOptions::default(),
 )?;
 assert_eq!(normalized.outcome.status, TranscriptStatus::Complete);
-assert_eq!(normalized.messages[0].message.role, "user");
+let imported = normalized.into_conversations("selected-archive.jsonl");
+assert_eq!(imported.conversations.len(), 1);
+assert_eq!(imported.conversations[0].conversation.messages[0].role, "user");
 # Ok::<(), anyhow::Error>(())
 ```
 
@@ -1427,6 +1429,15 @@ before its expanded output is allocated, and reading stops with `Limited`.
 exact selected files, preserve replacement/mutation checks, and retain outcomes
 for unreadable sources while continuing healthy siblings. A consumer error stops
 immediately without a successful source outcome or later sibling delivery.
+
+`into_conversations` groups the collected messages into the existing
+`NormalizedConversation` model in first-seen session order. It keeps authoritative
+per-message provenance in `extra.cass.import` and source coverage in
+`metadata.import.source_coverage`. Its `source_path` argument is a caller-provided
+location label and is never opened. Conversation `external_id` values are also
+source-qualified; the original native session ID stays in the typed identity and
+metadata. Partial coverage remains visible even when
+all messages are rejected and no conversation is produced.
 
 These native profiles currently cover Claude. Other providers can use the raw
 framing API, but need their own faithful native projection before they can emit

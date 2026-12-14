@@ -58,7 +58,7 @@ impl Projection {
         self.reject(TranscriptRejection::UnknownRecord(detail.to_owned()));
     }
 
-    fn budget(&mut self, needed: usize, remaining: usize) -> bool {
+    const fn budget(&mut self, needed: usize, remaining: usize) -> bool {
         if needed > remaining {
             self.limit = Some(ProjectionLimit::Messages);
             false
@@ -85,7 +85,7 @@ pub struct Projector {
 
 impl Projector {
     #[must_use]
-    pub fn new(sdk: bool, max_sessions: usize) -> Self {
+    pub const fn new(sdk: bool, max_sessions: usize) -> Self {
         Self {
             sdk,
             max_sessions,
@@ -117,7 +117,7 @@ impl Projector {
             return out;
         };
         let identity_field = if self.sdk { "session_id" } else { "sessionId" };
-        if raw.get(identity_field).is_some_and(|v| v.is_string())
+        if raw.get(identity_field).is_some_and(Value::is_string)
             && label(raw, identity_field).is_none()
         {
             out.invalid("Claude session identity must be nonblank when present");
@@ -253,6 +253,7 @@ impl Projector {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn project_sdk(&mut self, raw: &Value, kind: &str, max_messages: usize, out: &mut Projection) {
         let Some(id) = label(raw, "session_id") else {
             out.invalid("SDK record requires a nonblank session_id");
@@ -855,13 +856,13 @@ fn validate_server_result(block: &Value, out: &mut Projection) {
     match (kind, label(content, "type")) {
         ("advisor_tool_result", Some("advisor_result"))
             if content.get("text").is_some_and(Value::is_string) => {}
-        ("advisor_tool_result", Some("advisor_redacted_result")) => {}
+        ("advisor_tool_result", Some("advisor_redacted_result"))
+        | ("web_fetch_tool_result", Some("web_fetch_result")) => {}
         ("web_search_tool_result", _)
             if content.as_array().is_some_and(|rows| {
                 rows.iter()
                     .all(|row| label(row, "type") == Some("web_search_result"))
             }) => {}
-        ("web_fetch_tool_result", Some("web_fetch_result")) => {}
         _ => out.unknown("Unsupported Claude server tool result shape"),
     }
 }
