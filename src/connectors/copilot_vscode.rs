@@ -67,7 +67,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::BufRead;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -75,8 +75,8 @@ use serde_json::{Map, Value};
 
 use super::jsonl::JsonlLines;
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
-use super::source_read::{SourceFailures, SourceSnapshot};
-use super::utils::{MAX_SCAN_FILE_BYTES, open_capped_reader, path_is_excluded, read_capped};
+use super::source_read::{BudgetReader, SourceFailures, SourceSnapshot};
+use super::utils::{path_is_excluded, read_capped};
 use super::{file_modified_since, parse_timestamp};
 use crate::types::{
     NormalizedConversation, NormalizedInvocation, NormalizedMessage, reindex_messages,
@@ -464,7 +464,7 @@ fn apply_delete(state: &mut Value, path: &[Value]) -> bool {
 fn apply_push(
     state: &mut Value,
     path: &[Value],
-    values: Option<&[Value]>,
+    values: Option<Vec<Value>>,
     truncate_to: Option<usize>,
 ) -> bool {
     let Some((parent, last)) = walk_to_parent(state, path) else {
@@ -498,7 +498,7 @@ fn apply_push(
         arr.truncate(len);
     }
     if let Some(values) = values {
-        arr.extend(values.iter().cloned());
+        arr.extend(values);
     }
     true
 }
@@ -516,50 +516,56 @@ pub fn replay_append_log(content: &str, path: &Path) -> Option<Value> {
 }
 
 pub fn replay_append_log_reader(reader: impl BufRead, path: &Path) -> Result<Option<Value>> {
-    let mut lines: Vec<String> = Vec::new();
-    for line_res in JsonlLines::with_byte_limit(reader, MAX_SCAN_FILE_BYTES) {
+    replay_append_log_lines(JsonlLines::new(reader), path)
+}
+
+fn replay_append_log_lines(
+    lines: impl Iterator<Item = std::io::Result<String>>,
+    path: &Path,
+) -> Result<Option<Value>> {
+    let mut state: Option<Value> = None;
+    let mut position = 0usize;
+    // Only the warning for malformed JSON needs to wait for the next
+    // nonblank record. Replaying valid mutations never requires retaining
+    // superseded raw snapshots or response bodies.
+    let mut malformed = None;
+    for line_res in lines {
         let line = line_res
             .with_context(|| format!("read copilot append-log transcript {}", path.display()))?;
         let trimmed = line.trim_start_matches('\u{feff}').trim();
-        if !trimmed.is_empty() {
-            lines.push(trimmed.to_string());
+        if trimmed.is_empty() {
+            continue;
         }
-    }
-    let mut state: Option<Value> = None;
-
-    for (pos, line) in lines.iter().enumerate() {
-        let is_last = pos + 1 == lines.len();
-        let Ok(entry) = serde_json::from_str::<Value>(line) else {
-            if is_last {
-                tracing::debug!(
-                    transcript = %path.display(),
-                    "copilot: tolerating truncated final append-log line"
-                );
-            } else {
-                tracing::warn!(
-                    transcript = %path.display(),
-                    line = pos + 1,
-                    "copilot: skipping malformed append-log line"
-                );
-            }
+        if let Some(line) = malformed.take() {
+            tracing::warn!(
+                transcript = %path.display(),
+                line,
+                "copilot: skipping malformed append-log line"
+            );
+        }
+        position = position.saturating_add(1);
+        let Ok(mut entry) = serde_json::from_str::<Value>(trimmed) else {
+            malformed = Some(position);
             continue;
         };
         let Some(kind) = entry.get("kind").and_then(Value::as_u64) else {
             tracing::warn!(
                 transcript = %path.display(),
-                line = pos + 1,
+                line = position,
                 "copilot: skipping append-log entry without a kind"
             );
             continue;
         };
+        // Move the payload into the live state instead of copying a large
+        // response or replacement snapshot while the old state is retained.
+        let value = entry.as_object_mut().and_then(|entry| entry.remove("v"));
         if kind == 0 {
-            // Snapshot: full state (initial entry or post-compaction rewrite).
-            match entry.get("v") {
-                Some(v) => state = Some(v.clone()),
+            match value {
+                Some(value) => state = Some(value),
                 None => {
                     tracing::warn!(
                         transcript = %path.display(),
-                        line = pos + 1,
+                        line = position,
                         "copilot: skipping snapshot entry without a value"
                     );
                 }
@@ -569,16 +575,19 @@ pub fn replay_append_log_reader(reader: impl BufRead, path: &Path) -> Result<Opt
         let Some(current) = state.as_mut() else {
             tracing::warn!(
                 transcript = %path.display(),
-                line = pos + 1,
+                line = position,
                 "copilot: skipping mutation entry before any snapshot"
             );
             continue;
         };
         let path_ok = entry.get("k").and_then(Value::as_array);
         let applied = match (kind, path_ok) {
-            (1, Some(k)) => apply_set(current, k, entry.get("v").cloned().unwrap_or(Value::Null)),
+            (1, Some(k)) => apply_set(current, k, value.unwrap_or(Value::Null)),
             (2, Some(k)) => {
-                let values = entry.get("v").and_then(Value::as_array).map(Vec::as_slice);
+                let values = value.and_then(|value| match value {
+                    Value::Array(values) => Some(values),
+                    _ => None,
+                });
                 let truncate_to = entry
                     .get("i")
                     .and_then(Value::as_u64)
@@ -591,13 +600,19 @@ pub fn replay_append_log_reader(reader: impl BufRead, path: &Path) -> Result<Opt
         if !applied {
             tracing::warn!(
                 transcript = %path.display(),
-                line = pos + 1,
+                line = position,
                 kind,
                 "copilot: skipping inapplicable append-log mutation"
             );
         }
     }
 
+    if malformed.is_some() {
+        tracing::debug!(
+            transcript = %path.display(),
+            "copilot: tolerating truncated final append-log line"
+        );
+    }
     Ok(state)
 }
 
@@ -1387,7 +1402,7 @@ struct NativeConversation {
     dedupe_key: Option<String>,
 }
 
-fn parse_source(source: &NativeSource) -> Result<Vec<NativeConversation>> {
+fn parse_source(source: &NativeSource, ctx: &ScanContext) -> Result<Vec<NativeConversation>> {
     let workspace = source
         .workspace_dir
         .as_deref()
@@ -1417,15 +1432,14 @@ fn parse_source(source: &NativeSource) -> Result<Vec<NativeConversation>> {
             }
         }
         NativeFormat::AppendLog => {
-            let Some(reader) = open_capped_reader(&source.path)
-                .with_context(|| format!("open copilot append log {}", source.path.display()))?
-            else {
-                tracing::warn!(
-                    source = %source.path.display(),
-                    "copilot: append-log session exceeds the scan size cap; skipping"
-                );
-                return Ok(Vec::new());
-            };
+            let file = fs::File::open(&source.path)
+                .with_context(|| format!("open copilot append log {}", source.path.display()))?;
+            let length = file.metadata()?.len();
+            // Bound physical reads to the opened source, including one EOF
+            // probe. Each JSONL record retains its own 100 MiB limit.
+            let reader = BufReader::new(
+                BudgetReader::new(file, length).with_progress_tick(ctx.progress_tick.as_ref()),
+            );
             match replay_append_log_reader(reader, &source.path)? {
                 Some(session) => vec![session],
                 None => return Ok(Vec::new()),
@@ -1517,7 +1531,7 @@ pub fn scan_native_with_callback(
             if let Some(snapshot) = &snapshot {
                 snapshot.check(&source.path)?;
             }
-            let conversations = parse_source(&source)?;
+            let conversations = parse_source(&source, ctx)?;
             if let Some(snapshot) = &snapshot {
                 snapshot.check(&source.path)?;
             }
@@ -2308,5 +2322,19 @@ mod tests {
             io::ErrorKind::Other
         );
         assert!(format!("{error:#}").contains("simulated mid-stream I/O error"));
+    }
+
+    #[test]
+    fn append_log_record_limit_discards_an_otherwise_valid_prefix() {
+        use std::io::{self, Cursor};
+
+        let snapshot = json!({"kind": 0, "v": {"customTitle": "valid prefix"}});
+        let bytes = format!("{snapshot}\n{}\n", " ".repeat(129));
+        let lines = JsonlLines::with_line_byte_limit(Cursor::new(bytes), 128);
+        let error = replay_append_log_lines(lines, Path::new("oversized.jsonl"))
+            .expect_err("a record limit is a source failure, not a tolerated JSON error");
+        let error = error.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(super::super::jsonl::is_jsonl_read_limit_error(error));
     }
 }

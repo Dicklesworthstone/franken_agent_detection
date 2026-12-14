@@ -78,6 +78,13 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **Copilot: replay complete large native VS Code append logs.** Remove the
+  aggregate 100 MiB cutoff and apply snapshot, set, push and delete entries as
+  they are read. Move live payloads instead of retaining superseded raw history.
+  Keep the 100 MiB physical-record limit, opened-source byte budget, progress
+  callbacks, final-line tolerance and source mutation checks. Flat JSON
+  snapshots keep their existing whole-document bound.
+
 - **Grok: retain native image/file-only turns.** Preserve AI-SDK image and
   file parts as searchable placeholders with bounded MIME/name descriptors and
   original content indexes, without retaining encoded bytes or attachment URLs.

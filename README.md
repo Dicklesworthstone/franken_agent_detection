@@ -355,6 +355,13 @@ or a file change during reading or delivery requires a retry after healthy
 siblings have streamed; callback errors stop immediately. Generation priority,
 extension/native deduplication, and workspace rewriting remain in effect.
 
+VS Code append-log sessions can exceed 100 MiB in aggregate. Mutation replay
+retains the current session state and current log record, preserving the final
+snapshot and subsequent edits without keeping the raw journal in memory.
+Each record retains its 100 MiB limit, the opened file length bounds the read,
+and long reads report progress. Flat JSON snapshots retain their whole-document
+size limit.
+
 Copilot CLI Chronicle logs use `session.start.data.sessionId` for conversation
 identity and `data.context.cwd` for the initial workspace. Envelope event IDs
 remain in message metadata. Native tool completions retain detailed output,
@@ -624,12 +631,12 @@ separated from inclusive input, and reasoning remains a subset of output, so
 aggregate counts do not double-count either. Legacy token-count notifications
 remain supported without replacing an explicitly identified native response.
 
-`JsonlLines::with_byte_limit` also supports a whole-source raw-byte budget.
-Copilot CLI event logs, VS Code Copilot append logs, Cursor transcripts, Gemini,
-Goose and Pi-family JSONL readers enforce their existing 100 MiB source limit during reading, so a
-file growing after its metadata check cannot bypass the cap. Skipped invalid
-UTF-8 records consume this budget too. Overflow consumes at most one probe byte
-and stops without draining the source or issuing a successful completion receipt.
+`JsonlLines::with_byte_limit` also supports a whole-source raw-byte budget
+when a format requires one. Streaming connectors can instead bound input to
+the opened file's length while retaining the independent physical-record limit.
+Skipped invalid UTF-8 records consume these budgets too. Overflow consumes at
+most one probe byte and stops without draining the source or certifying a
+truncated read as successful.
 
 Clawdbot and Vibe accept exact transcript files and native session subtrees,
 including watcher selections and archived copies. Discovery, streaming and
