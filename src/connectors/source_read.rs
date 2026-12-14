@@ -74,6 +74,29 @@ impl SourceRevision {
             created: metadata.created().ok(),
         })
     }
+
+    /// Match capability-relative metadata against the same native observation
+    /// used by opened standard-library file handles.
+    pub(super) fn from_cap_metadata(metadata: &cap_std::fs::Metadata) -> io::Result<Self> {
+        #[cfg(unix)]
+        use cap_std::fs::MetadataExt;
+
+        Ok(Self {
+            modified: metadata.modified()?.into_std(),
+            #[cfg(unix)]
+            unix_identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+            #[cfg(not(unix))]
+            created: metadata
+                .created()
+                .ok()
+                .map(cap_std::time::SystemTime::into_std),
+        })
+    }
 }
 
 /// Validate the same file identities before parsing and after delivery.

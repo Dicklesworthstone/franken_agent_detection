@@ -14,16 +14,19 @@
 //! immutable input and persist records and completion transactionally. A partial
 //! scan can be replayed with the same keys without inventing new identities.
 
+pub mod discovery;
 pub mod normalized;
 mod read;
 mod resume;
+mod selected;
+
+pub use selected::{collect_discovered_jsonl_files, stream_discovered_jsonl_files};
 
 pub use resume::{
     TRANSCRIPT_CURSOR_VERSION, TranscriptCursor, TranscriptPage, TranscriptPageOptions,
     stream_jsonl_file_page, stream_jsonl_page,
 };
 
-use std::fs::{self, File};
 use std::io::Read;
 use std::path::PathBuf;
 
@@ -346,91 +349,14 @@ pub fn stream_jsonl_files(
 fn stream_jsonl_files_controlled(
     selections: &[SelectedTranscriptFile],
     options: TranscriptOptions,
-    mut validator: Option<&mut TranscriptValidator<'_>>,
+    validator: Option<&mut TranscriptValidator<'_>>,
     stop: &mut dyn FnMut() -> bool,
     on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
 ) -> Result<Vec<TranscriptOutcome>> {
-    if selections.len() > options.limits.max_sources {
-        bail!("transcript selection exceeds the source count limit");
-    }
-    let mut identities = std::collections::HashSet::new();
-    for selection in selections {
-        selection.source.validate()?;
-        if !identities.insert(&selection.source.identity) {
-            bail!("duplicate transcript source identity in selection");
-        }
-    }
-    let mut outcomes = Vec::with_capacity(selections.len());
-    for selection in selections {
-        let opened = fs::metadata(&selection.path).and_then(|metadata| {
-            if !metadata.is_file() {
-                return Err(std::io::Error::other(
-                    "selected transcript is not a regular file",
-                ));
-            }
-            let length = metadata.len();
-            let revision = SourceRevision::from_metadata(&metadata)?;
-            let mut options = File::options();
-            options.read(true);
-            // A regular file can be replaced by a FIFO between metadata and
-            // open. Nonblocking admission prevents that race from hanging the
-            // importer; the opened handle must still be a regular file.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
-            }
-            let file = options.open(&selection.path)?;
-            let metadata = file.metadata()?;
-            if !metadata.is_file() {
-                return Err(std::io::Error::other(
-                    "selected transcript is not a regular file",
-                ));
-            }
-            Ok((file, length, revision))
-        });
-        let (file, length, revision) = match opened {
-            Ok(opened) => opened,
-            Err(error) => {
-                outcomes.push(read::unavailable(&selection.source, &error, on_event)?);
-                continue;
-            }
-        };
-        let mut check = || {
-            for metadata in [file.metadata()?, fs::metadata(&selection.path)?] {
-                if !metadata.is_file()
-                    || metadata.len() != length
-                    || SourceRevision::from_metadata(&metadata)? != revision
-                {
-                    return Err(std::io::Error::other(
-                        "transcript source changed; retry required",
-                    ));
-                }
-            }
-            Ok(())
-        };
-        let outcome = if let Some(ref mut validate) = validator {
-            read::decode(
-                &file,
-                &selection.source,
-                options,
-                Some(&mut **validate),
-                &mut check,
-                stop,
-                on_event,
-            )?
-        } else {
-            read::decode(
-                &file,
-                &selection.source,
-                options,
-                None,
-                &mut check,
-                stop,
-                on_event,
-            )?
-        };
-        outcomes.push(outcome);
-    }
-    Ok(outcomes)
+    selected::validate_count(selections.len(), options)?;
+    let selections: Vec<_> = selections
+        .iter()
+        .map(selected::FileSelection::Plain)
+        .collect();
+    selected::stream_files_controlled(&selections, options, validator, stop, on_event)
 }

@@ -43,6 +43,10 @@ once_cell = { version = "1", optional = true }
 urlencoding = { version = "2", optional = true }
 # Stable source-qualified IDs for plaintext ChatGPT exports.
 base64 = { version = "0.23", optional = true }
+# Handle-relative, read-only traversal of explicitly selected transcript roots.
+# 4.0.3 includes the trailing-slash symlink confinement fixes.
+cap-std = { version = "4.0.3", optional = true }
+cap-fs-ext = { version = "4.0.3", optional = true }
 
 # --- Optional: ChatGPT encrypted conversations ---
 zip = { version = "~9.7.3", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
@@ -80,6 +84,8 @@ connectors = [
     "dep:bloomfilter",
     "dep:once_cell",
     "dep:base64",
+    "dep:cap-std",
+    "dep:cap-fs-ext",
     "dep:libc",
 ]
 # ChatGPT: AES-256-GCM decryption for v2/v3 encrypted conversations

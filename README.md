@@ -1394,6 +1394,83 @@ complete JSON-object framing. Provider-specific normalization and per-message
 span mapping remain the connectors' separate responsibility; this API does not
 claim complete normalized provenance for every native format.
 
+### Bounded directory discovery
+
+`transcript::discovery` discovers transcripts beneath explicit caller-selected
+directories. It applies independent per-root entry, file and depth budgets,
+reports each root's gaps and outcome, and keeps healthy selected roots available
+when another root is missing or unreadable. It never adds home directories or
+follows paths found in transcript text.
+
+```rust
+use franken_agent_detection::transcript::{
+    collect_discovered_jsonl_files, TranscriptIdentity, TranscriptOptions,
+    TranscriptSource,
+    discovery::{
+        collect_transcript_directories, SelectedTranscriptDirectory,
+        TranscriptDiscoveryOptions,
+    },
+};
+
+let selection = SelectedTranscriptDirectory {
+    path: "/archives/selected-project".into(),
+    source: TranscriptSource {
+        identity: TranscriptIdentity {
+            source_id: "project-archive".into(),
+            principal_id: "import-owner".into(),
+            revision: "immutable-snapshot-1".into(),
+            provider: "claude_code".into(),
+            provider_version: "producer-version-from-my-archive".into(),
+        },
+        workspace: Some("/work/project".into()),
+    },
+};
+let discovery = collect_transcript_directories(
+    &[selection], TranscriptDiscoveryOptions::default(),
+)?;
+let options = TranscriptOptions::default();
+for batch in discovery.files.chunks(options.limits.max_sources) {
+    let imports = collect_discovered_jsonl_files(batch, options, None)?;
+    // Retain each import's records, gaps and outcome, together with the
+    // discovery gaps/outcomes, before claiming complete archive coverage.
+    for imported in imports {
+        println!("{:?}: {} records", imported.outcome.status, imported.records.len());
+    }
+}
+# Ok::<(), anyhow::Error>(())
+```
+
+The default scope selects `.jsonl` files, with at most 64 roots, 100,000 entries
+and 1,024 files per root, and 32 nested directory levels. Extension matching is
+case-sensitive; an empty extension list selects every regular file. All directory
+entries count toward the entry budget, including filtered names and links. A
+directory is fully enumerated before its entries are sorted and delivered; if
+that enumeration exceeds its remaining budget, no arbitrary filesystem-order
+prefix is emitted. A file limit, depth limit, skipped link or read failure is an
+explicit gap. Only a fully observed selected scope can report `Complete`.
+
+Files are ordered deterministically within each root. Their source IDs combine
+the caller's root ID with the losslessly encoded relative path; same-named files
+in separate roots or principals remain distinct, including non-UTF-8 names.
+Moving an unchanged archive to another transport directory does not change those
+keys. The caller still owns the immutable revision-to-bytes binding.
+
+Discovered files retain private filesystem observations and a shared open root
+handle. `stream_discovered_jsonl_files` and `collect_discovered_jsonl_files` reopen
+descendants relative to directory handles, refusing symlinks at every component,
+and verify root, ancestor and file observations before reading and around record
+delivery. Replacing a file between discovery and import yields `Changed` before
+new content is delivered under the old observation. An observed mutation during
+delivery suppresses a successful completion. Consumer errors stop immediately.
+
+The explicit root's final component must be a directory, including when spelled
+with trailing separators. Ancestor aliases in the caller's root path are allowed
+and resolved at admission. Discovered selections are in-memory handles, not
+durable cursors. Metadata checks detect observed changes; they do not freeze a
+multi-file snapshot or replace immutable revision ownership. Keep discovery
+coverage separately from file coverage: importing every discovered file cannot
+fill a gap where directory enumeration was limited.
+
 ### Native normalized imports
 
 `transcript::normalized` connects the bounded import reader to Claude's existing
