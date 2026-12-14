@@ -87,6 +87,7 @@ connectors = [
     "dep:cap-std",
     "dep:cap-fs-ext",
     "dep:libc",
+    "dep:blake3",
 ]
 # ChatGPT: AES-256-GCM decryption for v2/v3 encrypted conversations
 chatgpt = ["chatgpt-zip", "dep:aes-gcm"]

@@ -1645,7 +1645,47 @@ source changes and consumer cancellation do not issue a continuation.
 These page APIs frame JSON without schema validators. Generic readers require
 the caller to bind each revision to unchanged bytes. File cursors additionally
 check the selected path, length and native filesystem revision before resuming.
-They describe immutable snapshots. A growing journal needs a fresh import revision.
+They describe immutable snapshots. Use the separate journal API below for a
+source that is expected to grow.
+
+### Append-only JSONL journals
+
+`transcript::journal` supports repeated polling with generation-scoped record
+identities. `poll_jsonl_journal` accepts a `Read + Seek` reader;
+`poll_jsonl_file_journal` reads one exact regular file. Both return a
+`JournalPoll` whose serializable `JournalCursor` remains available at EOF,
+for an empty source, and immediately before an unfinished final line.
+
+Use a caller-owned `JournalIdentity::generation` for one append generation.
+Record IDs combine the complete caller identity, decoder version and original
+byte span. Commit accepted events, the outcome and cursor together only after
+the polling call returns successfully. A source change inside the `PollEnd`
+callback can still reject the cursor. Resume with the same identity, workspace
+and options; choose a new generation after a rewrite or rotation.
+
+Only newline-terminated physical lines are committed. Partial JSON and split
+UTF-8 sequences remain pending without a gap until a later poll observes their
+newline. Pending bytes are reread rather than stored in the cursor. Completed
+blank and damaged lines advance the cursor; loss receipts remain cumulative.
+`JournalEvent::PollEnd` ends a poll, and `JournalStatus::CaughtUp` never claims
+that a live producer has finished. `pending_bytes` reports an unfinished tail
+when the captured extent has been examined.
+
+Each poll reads only the extent observed when it starts. Appends during callbacks
+are left for the next poll. BLAKE3 verifies the accepted prefix before resumption
+and the delivered prefix before a continuation is returned, including after the
+final callback. File cursors additionally bind the selected path and available
+native file identity metadata. Observed rewrites, truncation and replacement
+cannot silently reuse an accepted continuation, even when replacement bytes match.
+
+Prefix verification costs O(total accepted bytes) with bounded scratch memory;
+only new lines are parsed as JSON. `lines_per_poll` bounds newly framed physical
+lines, while source-byte, record-size, line and record-count limits remain
+cumulative. Hard limits, read failures and observed source changes withhold
+continuation. Consumer errors stop immediately without returning a cursor or
+successful outcome. These APIs emit inert JSON objects with `ObserveOnly`
+authority; provider-native normalization state remains a separate layer.
+
 
 ### Feature flags
 

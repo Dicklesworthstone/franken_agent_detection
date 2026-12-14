@@ -15,6 +15,7 @@
 //! scan can be replayed with the same keys without inventing new identities.
 
 pub mod discovery;
+pub mod journal;
 pub mod normalized;
 mod read;
 mod resume;

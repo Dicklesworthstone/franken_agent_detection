@@ -295,7 +295,7 @@ pub(super) fn decode<R: Read>(
     on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
 ) -> Result<TranscriptOutcome> {
     decode_inner(
-        reader, source, options, validator, check, stop, on_event, None,
+        reader, source, options, validator, check, stop, on_event, None, None,
     )
     .map(|(outcome, _, _)| outcome)
 }
@@ -317,6 +317,31 @@ pub(super) fn decode_page<R: Read>(
         &mut || false,
         on_event,
         Some(page),
+        None,
+    )
+}
+
+/// Journal mode hashes complete physical records and defers an unfinished tail.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_journal<R: Read>(
+    reader: R,
+    source: &TranscriptSource,
+    options: TranscriptOptions,
+    page: PageRead,
+    check: &mut dyn FnMut() -> io::Result<()>,
+    committed: &mut dyn FnMut(&[u8]),
+    on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
+) -> Result<(TranscriptOutcome, Position, bool)> {
+    decode_inner(
+        reader,
+        source,
+        options,
+        None,
+        check,
+        &mut || false,
+        on_event,
+        Some(page),
+        Some(committed),
     )
 }
 
@@ -330,6 +355,7 @@ fn decode_inner<R: Read>(
     stop: &mut dyn FnMut() -> bool,
     on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
     page: Option<PageRead>,
+    mut committed: Option<&mut dyn FnMut(&[u8])>,
 ) -> Result<(TranscriptOutcome, Position, bool)> {
     let position = page.map_or_else(Position::default, |page| page.position);
     let mut outcome = outcome(source);
@@ -350,6 +376,7 @@ fn decode_inner<R: Read>(
         return Ok((outcome, position, false));
     }
     let mut paused = false;
+    let mut pending_end = None;
     'source: loop {
         if page.is_some_and(|page| {
             framer.lines.saturating_sub(position.lines) >= page.lines_per_page
@@ -379,6 +406,17 @@ fn decode_inner<R: Read>(
         last_line = frame.line;
         if !unchanged(check, &mut outcome, frame.span, frame.line, on_event)? {
             break;
+        }
+        if !frame.terminated && committed.is_some() {
+            // A journal line is committed only by its newline. Keep the entire
+            // unfinished byte sequence outside the cursor, even invalid UTF-8.
+            pending_end = Some(frame.span.end);
+            framer.offset = frame.span.start;
+            framer.lines = frame.line - 1;
+            break;
+        }
+        if let Some(accept) = committed.as_mut() {
+            accept(&frame.bytes);
         }
         if !frame.terminated && !options.allow_unterminated_final_record {
             gap(
@@ -523,7 +561,7 @@ fn decode_inner<R: Read>(
     }
     if outcome.status != TranscriptStatus::Changed
         && framer.eof
-        && page.is_some_and(|page| framer.offset != page.snapshot_length)
+        && page.is_some_and(|page| pending_end.unwrap_or(framer.offset) != page.snapshot_length)
     {
         gap(
             &mut outcome,
