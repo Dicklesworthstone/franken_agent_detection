@@ -766,8 +766,9 @@ source discovery and per-source completion hooks. Invalid or interrupted
 snapshots never authorize a resume skip. The shared `sessions.json` list is
 not a transcript and is not required to reconstruct a session.
 
-Continue and Craft bound each source read to 100 MiB and detect replacement or
-modification around parsing and delivery. Selected-source I/O failures and
+Continue bounds each source read to 100 MiB. Craft bounds each physical JSONL
+record to 100 MiB and reads histories of any total size up to their opened
+snapshot length. Both detect replacement or modification around parsing and delivery. Selected-source I/O failures and
 changed snapshots require a retry after healthy sessions have streamed; the
 collecting API never returns a partial success. Failed or changed sources emit
 no completion receipt. Skipped sources remain no-ops, and consumer errors stop
@@ -1776,6 +1777,12 @@ conversation. Hidden sessions, unsent
 drafts, auth requests and cloud-evicted macOS files are skipped.
 `CASS_SKIP_SUBAGENTS` also skips sessions with a parent. The config directory
 contains credentials and has no raw remote probe.
+
+Craft reads large histories one physical record at a time and reports progress
+during long reads. The opened file and selected path must retain the same revision
+through delivery. Oversized individual records and real read failures discard the
+affected conversation while healthy siblings can still stream. Recovered malformed
+interior rows remain visible through skipped-row metadata and withhold completion.
 
 Explicit remote copies can select one Craft workspace, its sessions directory,
 one session directory, or one `session.jsonl`. The selected source stays scoped:

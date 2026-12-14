@@ -1,24 +1,25 @@
 //! Craft Agents workspace histories (craft-ai-agents/craft-agents-oss,
 //! packages/shared/src/sessions/{types,jsonl}.ts and packages/core/src/types/message.ts).
+mod lines;
 mod mirror;
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Split};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::source_read::{BudgetReader, SourceFailures, SourceSnapshot};
+use self::lines::SessionLines;
+use super::source_read::{SourceFailures, SourceSnapshot};
 use super::utils::{
-    MAX_SCAN_FILE_BYTES, excluded_scan_paths_from_env, path_is_excluded, read_capped,
-    unwrap_skill_invocations,
+    excluded_scan_paths_from_env, path_is_excluded, read_capped, unwrap_skill_invocations,
 };
 use super::{
-    Connector, DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
-    SourceScanHooks, file_modified_since, franken_detection_for_connector,
+    Connector, DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanProgressTick, ScanRoot,
+    SourceCompletion, SourceScanHooks, file_modified_since, franken_detection_for_connector,
 };
 use crate::types::{
     DetectionResult, NormalizedConversation, NormalizedInvocation, NormalizedMessage,
@@ -217,21 +218,25 @@ fn candidates(root: &Path, excluded: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-type SessionLines = Split<BufReader<BudgetReader<File>>>;
-
-fn open_session(path: &Path) -> Result<(Header, SessionLines)> {
-    let mut lines =
-        BufReader::new(BudgetReader::new(File::open(path)?, MAX_SCAN_FILE_BYTES)).split(b'\n');
-    let first = lines
-        .by_ref()
-        .find(|line| line.as_ref().map_or(true, |s| !s.trim_ascii().is_empty()))
-        .context("missing Craft session header")??;
-    let header: Header = serde_json::from_slice(&first)?;
-    ensure!(
-        !header.id.is_empty() && !header.workspace_root_path.trim().is_empty(),
-        "invalid Craft identity"
-    );
-    Ok((header, lines))
+fn open_session(
+    path: &Path,
+    progress: Option<&ScanProgressTick>,
+) -> Result<(Header, SessionLines)> {
+    let mut lines = SessionLines::open(path, progress)?;
+    let parsed: Result<Header> = (|| {
+        let first = lines
+            .by_ref()
+            .find(|line| line.as_ref().map_or(true, |s| !s.trim_ascii().is_empty()))
+            .context("missing Craft session header")??;
+        let header: Header = serde_json::from_slice(&first)?;
+        ensure!(
+            !header.id.is_empty() && !header.workspace_root_path.trim().is_empty(),
+            "invalid Craft identity"
+        );
+        Ok(header)
+    })();
+    lines.check()?;
+    Ok((parsed?, lines))
 }
 
 pub(crate) fn detect_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
@@ -248,7 +253,7 @@ pub(crate) fn detect_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
                     || candidates(root, &excluded).iter().any(|p| {
                         !path_is_excluded(p, &excluded)
                             && readable_file(p)
-                            && open_session(p).is_ok()
+                            && open_session(p, None).is_ok()
                     }))
         })
         .cloned()
@@ -408,27 +413,11 @@ fn message(
     })
 }
 
-fn read_conversation(
-    root: &ScanRoot,
-    path: &Path,
-    skip_subagents: bool,
-    remote_session_dir: Option<&str>,
-) -> Result<(Option<NormalizedConversation>, usize)> {
-    let (header, lines) = open_session(path)?;
-    if header.hidden == Some(true) || (skip_subagents && header.parent_session_id.is_some()) {
-        return Ok((None, 0));
-    }
-    let session_dir = if root.origin.is_remote() {
-        remote_session_dir.map_or_else(
-            || mirror::recorded_session_directory(&header.workspace_root_path, &header.id),
-            str::to_owned,
-        )
-    } else {
-        path.parent()
-            .context("missing session directory")?
-            .to_string_lossy()
-            .into_owned()
-    };
+fn read_rows(
+    lines: impl Iterator<Item = io::Result<Vec<u8>>>,
+    header: &Header,
+    session_dir: &str,
+) -> Result<(Vec<NormalizedMessage>, usize)> {
     let mut messages = Vec::new();
     let mut skipped_rows = 0;
     let mut tail_error = None;
@@ -443,7 +432,7 @@ fn read_conversation(
         match serde_json::from_slice::<Row>(&line) {
             Ok(row) => {
                 tail_error = None;
-                if let Some(m) = message(row, messages.len(), &header, &session_dir) {
+                if let Some(m) = message(row, messages.len(), header, session_dir) {
                     messages.push(m);
                 }
             }
@@ -456,6 +445,34 @@ fn read_conversation(
     if let Some(error) = tail_error {
         return Err(error.into());
     }
+    Ok((messages, skipped_rows))
+}
+
+fn read_conversation(
+    root: &ScanRoot,
+    path: &Path,
+    skip_subagents: bool,
+    remote_session_dir: Option<&str>,
+    progress: Option<&ScanProgressTick>,
+) -> Result<(Option<NormalizedConversation>, usize)> {
+    let (header, mut lines) = open_session(path, progress)?;
+    if header.hidden == Some(true) || (skip_subagents && header.parent_session_id.is_some()) {
+        return Ok((None, 0));
+    }
+    let session_dir = if root.origin.is_remote() {
+        remote_session_dir.map_or_else(
+            || mirror::recorded_session_directory(&header.workspace_root_path, &header.id),
+            str::to_owned,
+        )
+    } else {
+        path.parent()
+            .context("missing session directory")?
+            .to_string_lossy()
+            .into_owned()
+    };
+    let rows = read_rows(lines.by_ref(), &header, &session_dir);
+    lines.check()?;
+    let (messages, skipped_rows) = rows?;
     if messages.is_empty() {
         return Ok((None, skipped_rows));
     }
@@ -529,7 +546,7 @@ impl Connector for CraftAgentConnector {
         let mut discovered = Vec::new();
         let mut failures = SourceFailures::default();
         for Source { file: source, .. } in sources(ctx)? {
-            match open_session(&source.source_path) {
+            match open_session(&source.source_path, ctx.progress_tick.as_ref()) {
                 Ok(_) => discovered.push(source),
                 Err(error) if error.downcast_ref::<std::io::Error>().is_some() => {
                     failures.record(&source.source_path, error);
@@ -584,6 +601,7 @@ impl Connector for CraftAgentConnector {
                 &source.source_path,
                 skip_subagents,
                 remote_session_dir.as_deref(),
+                ctx.progress_tick.as_ref(),
             ) {
                 Ok(item) => item,
                 Err(error) => {
@@ -620,5 +638,48 @@ impl Connector for CraftAgentConnector {
             })?;
         }
         failures.finish(SLUG)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::io::{BufReader, Cursor, Read};
+
+    #[test]
+    fn reader_failures_discard_complete_prefix_without_retrying() {
+        struct Failure<'a> {
+            calls: &'a Cell<usize>,
+            kind: io::ErrorKind,
+        }
+        impl Read for Failure<'_> {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.calls.set(self.calls.get() + 1);
+                Err(io::Error::new(self.kind, "injected Craft read failure"))
+            }
+        }
+        let header: Header = serde_json::from_value(json!({
+            "id":"session", "workspaceRootPath":"/work", "createdAt":1, "lastUsedAt":2,
+        }))
+        .unwrap();
+        let prefix = b"{\"id\":\"first\",\"type\":\"user\",\"content\":\"complete prefix\"}\n{\"id\":\"unfinished";
+        for kind in [
+            io::ErrorKind::Other,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::Interrupted,
+        ] {
+            let calls = Cell::new(0);
+            let reader = Cursor::new(prefix).chain(Failure {
+                calls: &calls,
+                kind,
+            });
+            let mut lines = lines::Records::new(BufReader::with_capacity(7, reader), 1024);
+            let error = read_rows(&mut lines, &header, "/work/sessions/session").unwrap_err();
+            assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), kind);
+            assert_eq!(calls.get(), 1);
+            assert!(lines.next().is_none());
+            assert_eq!(calls.get(), 1);
+        }
     }
 }
