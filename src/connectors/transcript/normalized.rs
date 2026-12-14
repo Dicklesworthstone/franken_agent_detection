@@ -16,7 +16,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -650,6 +650,18 @@ impl Normalizer {
             reached_eof: raw.reached_eof,
         };
         emit(NormalizedTranscriptEvent::End(outcome.clone()))?;
+        // Native EOF delivery can emit deferred messages before End. A change
+        // observed there already has a Changed outcome; a new change inside
+        // End instead rejects the receipt without a second terminal event.
+        if !matches!(
+            status,
+            TranscriptStatus::Changed | TranscriptStatus::Unavailable
+        ) && let Some(guard) = &self.file_guard
+        {
+            guard
+                .check()
+                .context("native import source changed during completion callback")?;
+        }
         Ok(outcome)
     }
 }
@@ -723,6 +735,8 @@ pub fn collect_normalized_jsonl<R: Read>(
 ///
 /// Selections and identities are validated before any delivery. Normalizer
 /// state is reset between sources, including identically named native sessions.
+/// Commit source outcomes only after this call succeeds: a source mutation
+/// inside End returns an error and stops later selected files.
 pub fn stream_normalized_jsonl_files(
     selections: &[SelectedTranscriptFile],
     options: NormalizedImportOptions,
@@ -767,6 +781,10 @@ fn stream_selected_files(
         options.transcript,
         None,
         &mut || stop.get(),
+        // Native EOF projections have their own terminal verification. The
+        // framer's pre-callback status cannot reflect changes already reported
+        // by deferred native messages before the normalized End event.
+        false,
         &mut |event| {
             let identity = match &event {
                 TranscriptEvent::Record(record) => &record.id.source,

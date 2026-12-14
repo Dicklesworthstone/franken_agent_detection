@@ -279,6 +279,9 @@ fn open_file(path: &Path) -> std::io::Result<(File, u64, FileVersion)> {
 /// before delivery. The open handle and path are checked around record delivery
 /// and before the outcome, including after consumer callbacks. An observed change
 /// during reading yields `Changed` with no continuation.
+/// A change during the terminal callback instead returns an error, withholding
+/// the page and its cursor without emitting a second terminal event. Persist
+/// events and continuations only after this function returns successfully.
 ///
 /// Metadata checks supplement the caller's immutable revision-to-bytes binding.
 /// A missing initial selection produces an `Unavailable` outcome. An unavailable

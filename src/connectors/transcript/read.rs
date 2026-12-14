@@ -2,7 +2,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Take};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -308,7 +308,7 @@ pub(super) fn decode_page<R: Read>(
     check: &mut dyn FnMut() -> io::Result<()>,
     on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
 ) -> Result<(TranscriptOutcome, Position, bool)> {
-    decode_inner(
+    let result = decode_inner(
         reader,
         source,
         options,
@@ -318,7 +318,25 @@ pub(super) fn decode_page<R: Read>(
         on_event,
         Some(page),
         None,
-    )
+    )?;
+    check_after_end(&result.0, check)?;
+    Ok(result)
+}
+
+/// A terminal callback is still part of delivery. Returning an error instead
+/// of emitting another End keeps the receipt provisional until the call returns.
+/// Already failed sources retain their explicit outcome and sibling progress.
+pub(super) fn check_after_end(
+    outcome: &TranscriptOutcome,
+    check: &mut dyn FnMut() -> io::Result<()>,
+) -> Result<()> {
+    if !matches!(
+        outcome.status,
+        TranscriptStatus::Changed | TranscriptStatus::Unavailable
+    ) {
+        check().context("transcript source changed during the end callback")?;
+    }
+    Ok(())
 }
 
 /// Journal mode hashes complete physical records and defers an unfinished tail.

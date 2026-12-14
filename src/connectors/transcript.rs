@@ -338,6 +338,9 @@ pub struct SelectedTranscriptFile {
 /// the final outcome. Replacement, removal or mutation produces
 /// `Changed`, never `Complete`. These are filesystem observations, not content
 /// hashes: the caller still owns the immutable revision/byte binding.
+/// Mutation during the terminal callback returns an error without another End
+/// or later sibling delivery. Commit accepted events only after the call returns
+/// successfully; the terminal event alone is not a commit acknowledgement.
 pub fn stream_jsonl_files(
     selections: &[SelectedTranscriptFile],
     options: TranscriptOptions,
@@ -359,5 +362,5 @@ fn stream_jsonl_files_controlled(
         .iter()
         .map(selected::FileSelection::Plain)
         .collect();
-    selected::stream_files_controlled(&selections, options, validator, stop, on_event)
+    selected::stream_files_controlled(&selections, options, validator, stop, true, on_event)
 }

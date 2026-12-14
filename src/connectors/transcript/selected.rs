@@ -197,6 +197,7 @@ pub(super) fn stream_files_controlled(
     options: TranscriptOptions,
     mut validator: Option<&mut TranscriptValidator<'_>>,
     stop: &mut dyn FnMut() -> bool,
+    verify_terminal_callback: bool,
     on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
 ) -> Result<Vec<TranscriptOutcome>> {
     validate_count(selections.len(), options)?;
@@ -247,6 +248,11 @@ pub(super) fn stream_files_controlled(
                 on_event,
             )?
         };
+        if verify_terminal_callback {
+            // Native normalization verifies its own terminal event: deferred
+            // projections may already have converted raw Complete to Changed.
+            read::check_after_end(&outcome, &mut check)?;
+        }
         outcomes.push(outcome);
     }
     Ok(outcomes)
@@ -260,6 +266,8 @@ pub(super) fn stream_files_controlled(
 /// enumeration occurs here, and the display path cannot redirect the read.
 /// Healthy sibling files are still imported after a source failure. Consumer
 /// errors stop immediately and suppress that source's final outcome.
+/// A change during End returns an error without a second terminal event or
+/// later sibling delivery. Commit accepted events only after a successful call.
 ///
 /// Filesystem observations supplement the caller's immutable revision-to-bytes
 /// binding; they are not content hashes. Discovery's own gaps and outcomes must
@@ -272,7 +280,14 @@ pub fn stream_discovered_jsonl_files(
 ) -> Result<Vec<TranscriptOutcome>> {
     validate_count(selections.len(), options)?;
     let selections: Vec<_> = selections.iter().map(FileSelection::Discovered).collect();
-    stream_files_controlled(&selections, options, validator, &mut || false, on_event)
+    stream_files_controlled(
+        &selections,
+        options,
+        validator,
+        &mut || false,
+        true,
+        on_event,
+    )
 }
 
 /// Collect the same guarded records, gaps and outcomes, in selection order.

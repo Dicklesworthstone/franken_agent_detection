@@ -14,7 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use cap_fs_ext::DirExt;
 use cap_std::fs::{Dir, DirEntry};
@@ -471,19 +471,30 @@ impl Walker<'_> {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<()> {
-        if self.outcome.status != TranscriptStatus::Changed {
-            let directory_changed = self.root.check().is_err()
-                || self
-                    .directories
-                    .iter()
-                    .any(|saved| self.root.check_directory(saved).is_err());
-            let file_changed = self.files.iter().any(|file| file.check_metadata().is_err());
-            if directory_changed || file_changed {
-                self.changed(None)?;
-            }
+    fn check_observations(&self) -> io::Result<()> {
+        self.root.check()?;
+        for saved in &self.directories {
+            self.root.check_directory(saved)?;
         }
-        (self.on_event)(TranscriptDiscoveryEvent::End(self.outcome.clone()))
+        for file in &self.files {
+            file.check_metadata()?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        if self.outcome.status != TranscriptStatus::Changed && self.check_observations().is_err() {
+            self.changed(None)?;
+        }
+        (self.on_event)(TranscriptDiscoveryEvent::End(self.outcome.clone()))?;
+        // End participates in delivery: a host may persist its observations
+        // there, but the receipt is only usable after this call succeeds. Do
+        // not emit another terminal event after a newly observed mutation.
+        if self.outcome.status != TranscriptStatus::Changed {
+            self.check_observations()
+                .context("transcript discovery changed during completion callback")?;
+        }
+        Ok(())
     }
 }
 
@@ -499,10 +510,12 @@ impl Walker<'_> {
 /// Missing or unreadable roots do not stop healthy selected roots. A callback
 /// error is returned immediately and suppresses the current root's completion.
 ///
-/// Files and visited directory observations are checked around delivery and
-/// before End. These checks detect observed filesystem changes, not a frozen
-/// multi-file snapshot or cryptographic byte identity. The caller must still
-/// bind its revision label to immutable content before committing full history.
+/// Files and visited directory observations are checked around delivery,
+/// including after End. Commit a receipt only after this call succeeds; a
+/// mutation inside End returns an error without a second terminal event or
+/// later root delivery. These checks detect observed filesystem changes, not a
+/// frozen multi-file snapshot or cryptographic byte identity. The caller must
+/// still bind its revision label to immutable content before committing history.
 pub fn stream_transcript_directories(
     selections: &[SelectedTranscriptDirectory],
     options: TranscriptDiscoveryOptions,

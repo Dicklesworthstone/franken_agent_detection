@@ -1414,7 +1414,12 @@ JSON without a final newline can opt in to that policy.
 
 All records carry `ObserveOnly`. The caller must bind each revision to immutable
 input bytes, use the record keys for idempotent replay, and commit a source only
-after accepting its final outcome. Without a schema validator, `Complete` means
+after the import function returns successfully. A terminal callback is still part
+of delivery: changing a selected file or discovered directory inside that callback
+rejects the returned receipt without emitting a second terminal event or proceeding
+to later siblings. This also applies to native normalization and file-page cursors.
+Previously reported `Changed` and `Unavailable` outcomes still allow healthy sibling
+sources to continue. Without a schema validator, `Complete` means
 complete JSON-object framing. Provider-specific normalization and per-message
 span mapping remain the connectors' separate responsibility; this API does not
 claim complete normalized provenance for every native format.
