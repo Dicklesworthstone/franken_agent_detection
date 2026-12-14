@@ -45,7 +45,7 @@ use super::sqlite_source::database_for_wal;
 use super::sqlite_source::{SqliteSource, sidecar_path};
 #[cfg(feature = "opencode")]
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
-use super::token_extraction::first_nonblank_string;
+use super::token_extraction::{TokenDataSource, extract_tokens_for_agent, first_nonblank_string};
 use super::utils::read_capped;
 
 /// Max ids bound into a single `... IN (?, ?, …)` chunk. Kept well under
@@ -1177,17 +1177,6 @@ impl OpenCodeConnector {
                 String::new()
             };
 
-            if content_text.trim().is_empty() {
-                if invocations.is_empty() {
-                    continue;
-                }
-                content_text = invocations
-                    .iter()
-                    .map(|inv| format!("[Tool: {}]", inv.name))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-            }
-
             let role = msg_data.role.unwrap_or_else(|| "assistant".to_string());
             let col_ts = row
                 .time_created_raw
@@ -1209,7 +1198,7 @@ impl OpenCodeConnector {
 
             let message_id = row.id;
             let session_id = row.session_id;
-            let extra = build_v1_message_extra(
+            let mut extra = build_v1_message_extra(
                 &message_id,
                 Some(&session_id),
                 resolved_model_id.as_deref(),
@@ -1217,6 +1206,9 @@ impl OpenCodeConnector {
                 msg_data.tokens.as_ref(),
                 invocations.len(),
             );
+            if !finish_message_content(&role, &mut content_text, &invocations, &mut extra) {
+                continue;
+            }
             pending_by_session
                 .entry(session_id.clone())
                 .or_default()
@@ -2207,22 +2199,15 @@ fn normalize_v2_message(
 ) -> Option<NormalizedMessage> {
     let (role, author, mut content) = v2_message_content(message_type, data)?;
     let invocations = v2_message_invocations(message_type, data);
-    if content.trim().is_empty() {
-        if invocations.is_empty() {
-            return None;
-        }
-        content = invocations
-            .iter()
-            .map(|inv| format!("[Tool: {}]", inv.name))
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
     let created_at = normalize_opencode_timestamp(
         data.pointer("/time/created")
             .and_then(serde_json::Value::as_i64),
     )
     .or(fallback_ts);
-    let extra = build_v2_message_extra(id, session_id, message_type, seq, data, invocations.len());
+    let mut extra = build_v2_message_extra(id, session_id, message_type, seq, data, invocations.len());
+    if !finish_message_content(role, &mut content, &invocations, &mut extra) {
+        return None;
+    }
     Some(NormalizedMessage {
         idx: 0,
         role: role.to_owned(),
@@ -2412,19 +2397,36 @@ fn valid_storage_id(id: &str) -> bool {
     !matches!(id, "" | "." | "..") && !id.contains(['/', '\\', ':', '\0'])
 }
 
-fn normalize_v1_message(msg_info: &MessageInfo, parts: &[PartInfo]) -> Option<NormalizedMessage> {
-    let invocations = extract_invocations_from_parts(parts);
-    let mut content_text = assemble_content_from_parts(parts);
-    if content_text.trim().is_empty() {
-        if invocations.is_empty() {
-            return None;
-        }
-        content_text = invocations
+fn finish_message_content(
+    role: &str,
+    content: &mut String,
+    invocations: &[NormalizedInvocation],
+    extra: &mut serde_json::Value,
+) -> bool {
+    if !content.trim().is_empty() {
+        return true;
+    }
+    if !invocations.is_empty() {
+        *content = invocations
             .iter()
             .map(|inv| format!("[Tool: {}]", inv.name))
             .collect::<Vec<_>>()
             .join("\n");
+        return true;
     }
+    // Native messages start with zero-initialized counters. Use the same
+    // admission rules as accounting to retain completed, measured API work.
+    if extract_tokens_for_agent("opencode", extra, "", role).data_source == TokenDataSource::Api {
+        content.clear();
+        extra["cass"]["usage_only"] = true.into();
+        return true;
+    }
+    false
+}
+
+fn normalize_v1_message(msg_info: &MessageInfo, parts: &[PartInfo]) -> Option<NormalizedMessage> {
+    let invocations = extract_invocations_from_parts(parts);
+    let mut content_text = assemble_content_from_parts(parts);
 
     // Determine role
     let role = msg_info
@@ -2447,7 +2449,7 @@ fn normalize_v1_message(msg_info: &MessageInfo, parts: &[PartInfo]) -> Option<No
     };
 
     let message_id = &msg_info.id;
-    let extra = build_v1_message_extra(
+    let mut extra = build_v1_message_extra(
         message_id,
         msg_info.session_id.as_deref(),
         resolved_model_id.as_deref(),
@@ -2455,6 +2457,9 @@ fn normalize_v1_message(msg_info: &MessageInfo, parts: &[PartInfo]) -> Option<No
         msg_info.tokens.as_ref(),
         invocations.len(),
     );
+    if !finish_message_content(&role, &mut content_text, &invocations, &mut extra) {
+        return None;
+    }
     Some(NormalizedMessage {
         idx: 0,
         role,

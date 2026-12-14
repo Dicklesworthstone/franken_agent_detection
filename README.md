@@ -1641,6 +1641,13 @@ selected owner's metadata scope and exclusion policy.
 
 OpenCode can index a portable 1.x `opencode export` or 2.x `opencode session export` file. Pass its `.json` path as a scan root. Exported messages retain their recorded order, model and token metadata, tool calls, and workspace. When a native store and an export share a session ID within one origin, the native store takes precedence.
 
+OpenCode retains measured assistant API work even when the saved reply has no
+visible text or tool calls. Those records have empty content and
+`extra.cass.usage_only = true`, keeping message identity, serving model and token
+buckets available to conversation accounting. Native zero-initialized pending
+counters and invalid usage values retain their existing skip behavior. This
+projection applies to legacy files, portable exports and SQLite messages.
+
 Windsurf indexes the plaintext JSONL files saved by Cascade's
 `post_cascade_response_with_transcript` hook. Each trajectory retains its native
 filename ID, user prompts, planner replies, command output, file actions, and
