@@ -201,7 +201,9 @@ fn restore(
         bail!("normalized transcript continuation source, workspace or options changed");
     }
     let native = &cursor.native;
-    native.projector.validate_resume(options.import)?;
+    native
+        .projector
+        .validate_resume(options.import, source, &cursor.framing)?;
     if !matches!(
         native.status,
         TranscriptStatus::Complete | TranscriptStatus::Partial

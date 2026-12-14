@@ -73,6 +73,7 @@ impl CollectedNormalizedTranscript {
                 line,
                 workspace,
                 authority,
+                supporting_records,
                 mut message,
             } = imported;
             let index = *positions.entry(key.clone()).or_insert_with(|| {
@@ -121,6 +122,9 @@ impl CollectedNormalizedTranscript {
                 "line": line,
                 "authority": authority,
             });
+            if !supporting_records.is_empty() {
+                message.extra["cass"]["import"]["supporting_records"] = json!(supporting_records);
+            }
             let conversation = &mut conversations[index].conversation;
             if let Some(timestamp) = message.created_at {
                 conversation.started_at = Some(

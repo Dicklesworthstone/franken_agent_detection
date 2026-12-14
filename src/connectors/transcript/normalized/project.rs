@@ -3,19 +3,26 @@
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
-use super::{NativeTranscriptFormat, NormalizedGapKind, NormalizedImportOptions, codex_exec};
+use super::{
+    NativeTranscriptFormat, NormalizedGapKind, NormalizedImportOptions, codex_exec, codex_rollout,
+};
 use crate::connectors::claude_code::import::{
     ProjectionLimit as ClaudeLimit, Projector as ClaudeProjector,
 };
-use crate::connectors::transcript::{ImportedJsonRecord, TranscriptRecordId, TranscriptRejection};
+use crate::connectors::transcript::{
+    ImportedJsonRecord, TranscriptCursor, TranscriptRecordId, TranscriptRejection, TranscriptSource,
+};
 use crate::types::NormalizedMessage;
 
 pub(super) enum ProjectionLimit {
     Messages,
     Sessions,
     Items,
+    Records,
     Bytes,
+    Provenance,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -41,6 +48,7 @@ pub(super) struct Projection {
     pub origin: Option<ProjectionOrigin>,
     pub session_id: Option<String>,
     pub messages: Vec<NormalizedMessage>,
+    pub supporting_records: Vec<Vec<Arc<ProjectionOrigin>>>,
     pub metadata: Value,
     pub gaps: Vec<(NormalizedGapKind, String)>,
     pub limit: Option<ProjectionLimit>,
@@ -52,6 +60,7 @@ impl Projection {
             origin: None,
             session_id,
             messages: Vec::new(),
+            supporting_records: Vec::new(),
             metadata: json!({}),
             gaps: Vec::new(),
             limit: None,
@@ -87,11 +96,15 @@ pub(super) enum Projector {
         per_record: usize,
     },
     Codex(codex_exec::Projector),
+    CodexRollout(codex_rollout::Projector),
 }
 
 impl Projector {
     pub fn new(options: NormalizedImportOptions) -> Self {
         match options.format {
+            NativeTranscriptFormat::CodexRollout => {
+                Self::CodexRollout(codex_rollout::Projector::new(options))
+            }
             NativeTranscriptFormat::CodexExec => Self::Codex(codex_exec::Projector::new(
                 options.max_sessions,
                 options.max_native_items,
@@ -112,7 +125,12 @@ impl Projector {
 
     /// Serialized native state must keep the caller's selected wire profile
     /// and budgets. In particular, SDK state cannot disable terminal checks.
-    pub(super) fn validate_resume(&self, options: NormalizedImportOptions) -> Result<()> {
+    pub(super) fn validate_resume(
+        &self,
+        options: NormalizedImportOptions,
+        source: &TranscriptSource,
+        framing: &TranscriptCursor,
+    ) -> Result<()> {
         match (self, options.format) {
             (
                 Self::Claude {
@@ -135,6 +153,9 @@ impl Projector {
                 options.max_native_bytes,
                 options.max_messages_per_record,
             ),
+            (Self::CodexRollout(inner), NativeTranscriptFormat::CodexRollout) => {
+                inner.validate_resume(options, source, framing)
+            }
             _ => bail!("normalized transcript continuation projector does not match its format"),
         }
     }
@@ -142,6 +163,7 @@ impl Projector {
     pub fn project(&mut self, record: &ImportedJsonRecord, max_messages: usize) -> Vec<Projection> {
         let mut projections = match self {
             Self::Codex(inner) => inner.project(record, max_messages),
+            Self::CodexRollout(inner) => inner.project(record),
             Self::Claude {
                 inner, per_record, ..
             } => {
@@ -150,6 +172,7 @@ impl Projector {
                     origin: None,
                     session_id: result.session_id,
                     messages: result.messages,
+                    supporting_records: Vec::new(),
                     metadata: result.metadata,
                     gaps: result
                         .rejections
@@ -181,10 +204,12 @@ impl Projector {
         projections
     }
 
-    pub fn finish(&mut self, max_messages: usize) -> Vec<Projection> {
+    pub fn finish(&mut self, max_messages: usize, reached_eof: bool) -> Vec<Projection> {
         match self {
             Self::Claude { .. } => Vec::new(),
             Self::Codex(inner) => inner.finish(max_messages),
+            Self::CodexRollout(inner) if reached_eof => inner.finish(max_messages),
+            Self::CodexRollout(_) => Vec::new(),
         }
     }
 
@@ -194,6 +219,7 @@ impl Projector {
     ) -> Vec<(Option<String>, &'static str)> {
         match self {
             Self::Codex(inner) => inner.unfinished_capture(),
+            Self::CodexRollout(_) => Vec::new(),
             Self::Claude {
                 inner,
                 stream: true,

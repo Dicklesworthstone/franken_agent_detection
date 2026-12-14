@@ -1,12 +1,13 @@
 //! Native normalization with exact source provenance and explicit coverage.
 //!
-//! The supported Claude and Codex exec profiles reuse native content and tool
+//! The supported Claude and Codex profiles reuse native content and tool
 //! projection. Source identity, workspace and observation authority
 //! remain caller-owned. Product versions are preserved as identity labels;
 //! [`NORMALIZER_VERSION`] identifies this normalization contract independently.
 //! Unknown envelopes or content produce gaps even when their JSON is valid.
 
 mod codex_exec;
+mod codex_rollout;
 mod collect;
 mod page;
 mod project;
@@ -53,6 +54,9 @@ pub enum NativeTranscriptFormat {
     /// Completed items retain completion-record order and byte provenance.
     /// By default, at most 16,384 distinct items are tracked in one turn.
     CodexExec,
+    /// A selected native Codex rollout snapshot. Canonical messages are reduced
+    /// at actual source EOF, retaining reconciliation and accounting origins.
+    CodexRollout,
 }
 
 /// Read limits apply per selected source. Message limits also bound native
@@ -64,12 +68,22 @@ pub struct NormalizedImportOptions {
     pub max_messages: u64,
     pub max_messages_per_record: usize,
     pub max_sessions: usize,
-    /// Maximum tracked native item identities within one turn. Completed item
-    /// IDs remain tracked so repeated completion records cannot be duplicated.
+    /// Maximum tracked Codex exec item identities within one turn, or accepted
+    /// native rollout records retained across the entire selected snapshot.
+    /// Exec completed IDs remain tracked to suppress repeated completions.
     pub max_native_items: usize,
-    /// Maximum source bytes retained for latest unfinished item snapshots.
-    /// An accepted completion releases its earlier pending snapshot.
+    /// Maximum retained source bytes. Codex exec retains latest unfinished item
+    /// snapshots and releases them at completion; native rollouts retain all
+    /// accepted record spans until EOF because later rows can revise history.
     pub max_native_bytes: usize,
+    /// Maximum supporting source-record links retained during native history
+    /// reconstruction. This bounds provenance fan-out from rollback controls.
+    #[serde(default = "default_max_provenance_links")]
+    pub max_provenance_links: usize,
+}
+
+const fn default_max_provenance_links() -> usize {
+    131_072
 }
 
 impl Default for NormalizedImportOptions {
@@ -82,6 +96,7 @@ impl Default for NormalizedImportOptions {
             max_sessions: 1024,
             max_native_items: 16_384,
             max_native_bytes: 16 * 1024 * 1024,
+            max_provenance_links: default_max_provenance_links(),
         }
     }
 }
@@ -125,6 +140,10 @@ pub struct ImportedMessage {
     pub line: u64,
     pub workspace: Option<PathBuf>,
     pub authority: ImportAuthority,
+    /// Additional original rows used to contextualize, reconcile or revise this
+    /// message. Sorted by source position, unique, and excluding `id.record`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supporting_records: Vec<TranscriptRecordId>,
     pub message: NormalizedMessage,
 }
 
@@ -154,8 +173,10 @@ pub enum NormalizedGapKind {
     CaptureFailed,
     MessageLimit,
     SessionLimit,
-    /// The bounded native per-turn item registry is full.
+    /// A native item, retained-record or retained-byte budget is exhausted.
     ItemLimit,
+    /// The bounded history reconstruction exhausted its supporting-origin links.
+    ProvenanceLimit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,7 +314,7 @@ fn validate_source(source: &TranscriptSource, format: NativeTranscriptFormat) ->
         NativeTranscriptFormat::ClaudeCodeProject | NativeTranscriptFormat::ClaudeCodeStream => {
             "claude_code"
         }
-        NativeTranscriptFormat::CodexExec => "codex",
+        NativeTranscriptFormat::CodexExec | NativeTranscriptFormat::CodexRollout => "codex",
     };
     if source.identity.provider != provider {
         bail!("the selected native profile requires provider {provider}");
@@ -350,7 +371,8 @@ impl Normalizer {
         let status = match kind {
             NormalizedGapKind::MessageLimit
             | NormalizedGapKind::SessionLimit
-            | NormalizedGapKind::ItemLimit => TranscriptStatus::Limited,
+            | NormalizedGapKind::ItemLimit
+            | NormalizedGapKind::ProvenanceLimit => TranscriptStatus::Limited,
             NormalizedGapKind::Framing(TranscriptGapKind::SourceChanged) => {
                 TranscriptStatus::Changed
             }
@@ -478,9 +500,17 @@ impl Normalizer {
                     NormalizedGapKind::ItemLimit,
                     "Codex per-turn item count budget exceeded",
                 ),
+                ProjectionLimit::Records => (
+                    NormalizedGapKind::ItemLimit,
+                    "native rollout retained record budget exceeded",
+                ),
                 ProjectionLimit::Bytes => (
                     NormalizedGapKind::ItemLimit,
                     "Codex retained snapshot byte budget exceeded",
+                ),
+                ProjectionLimit::Provenance => (
+                    NormalizedGapKind::ProvenanceLimit,
+                    "native supporting source-record budget exceeded",
                 ),
             };
             self.gap(origin.record.span, origin.line, kind, detail.into(), emit)?;
@@ -534,12 +564,29 @@ impl Normalizer {
             format: self.options.format,
             native_session_id: projection.session_id.clone(),
         };
+        if !projection.supporting_records.is_empty()
+            && projection.supporting_records.len() != projection.messages.len()
+        {
+            bail!("native projection returned misaligned supporting provenance");
+        }
+        let mut supporting = projection.supporting_records.into_iter();
         for (projection_index, mut message) in projection.messages.into_iter().enumerate() {
             if !self.check_source(emit)? {
                 stop.set(true);
                 return Ok(());
             }
             message.idx = self.sessions[&projection.session_id].next_index;
+            let mut supporting_records = Vec::new();
+            for support in supporting.next().unwrap_or_default() {
+                if support.record.source != self.source.identity {
+                    bail!("native projector returned another source's supporting provenance");
+                }
+                if support.record != origin.record {
+                    supporting_records.push(support.record.clone());
+                }
+            }
+            supporting_records.sort_by_key(|record| (record.span.start, record.span.end));
+            supporting_records.dedup();
             emit(NormalizedTranscriptEvent::Message(ImportedMessage {
                 id: NormalizedMessageId {
                     record: origin.record.clone(),
@@ -552,6 +599,7 @@ impl Normalizer {
                 line: origin.line,
                 workspace: self.source.workspace.clone(),
                 authority: ImportAuthority::ObserveOnly,
+                supporting_records,
                 message,
             }))?;
             let session = self
@@ -613,7 +661,7 @@ impl Normalizer {
         ) {
             let remaining =
                 usize::try_from(self.options.max_messages - self.messages).unwrap_or(usize::MAX);
-            let projections = self.projector.finish(remaining);
+            let projections = self.projector.finish(remaining, raw.reached_eof);
             self.emit_projections(projections, &Cell::new(false), emit)?;
         }
         if raw.reached_eof && self.status != TranscriptStatus::Changed {
@@ -681,6 +729,8 @@ impl Normalizer {
 /// and completed non-plan items. Unfinished snapshots are delivered at a turn
 /// boundary or EOF with their original provenance and incomplete-state marker.
 /// Todo lists are finalized by a terminal turn even without item.completed.
+/// Native Codex rollouts defer canonical messages until the selected snapshot's
+/// EOF and require no terminal-turn marker for an open or header-only archive.
 pub fn stream_normalized_jsonl<R: Read>(
     reader: R,
     source: &TranscriptSource,

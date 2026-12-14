@@ -1504,12 +1504,17 @@ fill a gap where directory enumeration was limited.
 ### Native normalized imports
 
 `transcript::normalized` connects the bounded import reader to native message
-projectors. It supports Claude project JSONL, Claude SDK stream-json captures
-(`NativeTranscriptFormat::ClaudeCodeStream`), and captured Codex exec stdout
-(`NativeTranscriptFormat::CodexExec`). The native formats are separate profiles: an SDK capture needs a
-matching terminal result for every initialized session before it can be complete.
-A complete native project-log snapshot does not mean the agent's live session
-has ended.
+projectors. Select the wire format with `NativeTranscriptFormat`:
+
+| Profile | Input | Completion requirements |
+| --- | --- | --- |
+| `ClaudeCodeProject` (default) | Claude project JSONL | Complete coverage of the selected snapshot |
+| `ClaudeCodeStream` | Claude SDK stream-json capture | Matching terminal results for initialized sessions |
+| `CodexExec` | Captured `codex exec --json` stdout | Terminal turns and completed non-plan items |
+| `CodexRollout` | Native Codex rollout JSONL | Canonical history reconstructed at actual snapshot EOF |
+
+For native project logs and rollouts, a complete snapshot does not mean the
+agent's live session has ended.
 
 ```rust
 use franken_agent_detection::transcript::{
@@ -1538,6 +1543,8 @@ assert_eq!(imported.conversations.len(), 1);
 assert_eq!(imported.conversations[0].conversation.messages[0].role, "user");
 # Ok::<(), anyhow::Error>(())
 ```
+
+#### Codex exec captures
 
 For captures produced by `codex exec --json`, set the source provider to
 `codex` and select the exec profile explicitly:
@@ -1590,6 +1597,68 @@ delivery, and discovered imports retain their directory capabilities through
 terminal and EOF callbacks. Consumer cancellation stops further messages, source
 outcomes and later selected files immediately.
 
+#### Native Codex rollout snapshots
+
+For a selected native Codex rollout, use `CodexRollout` with source provider
+`codex`. This profile shares the Codex connector's history reducer, including
+modern envelopes and historical header-plus-Responses JSONL records.
+
+```rust
+use franken_agent_detection::transcript::{
+    TranscriptIdentity, TranscriptSource, TranscriptStatus,
+    normalized::{collect_normalized_jsonl, NativeTranscriptFormat, NormalizedImportOptions},
+};
+
+let source = TranscriptSource {
+    identity: TranscriptIdentity {
+        source_id: "selected-codex-rollout".into(),
+        principal_id: "archive-owner".into(),
+        revision: "immutable-snapshot-1".into(),
+        provider: "codex".into(),
+        provider_version: "producer-version-from-my-archive".into(),
+    },
+    workspace: Some("/work/project".into()),
+};
+let options = NormalizedImportOptions {
+    format: NativeTranscriptFormat::CodexRollout,
+    ..NormalizedImportOptions::default()
+};
+let bytes = br#"{"type":"session_meta","payload":{"id":"thread-a","model_provider":"openai"}}
+{"type":"turn_context","payload":{"turn_id":"turn-a","model":"saved-model"}}
+{"type":"response_item","payload":{"type":"message","id":"answer-a","role":"assistant","content":"The build passed."}}
+{"type":"token_usage_record","payload":{"thread_id":"thread-a","turn_id":"turn-a","response_id":"response-a","usage":{"input_tokens":12,"output_tokens":3}}}
+"#;
+let imported = collect_normalized_jsonl(&bytes[..], &source, options)?;
+assert_eq!(imported.outcome.status, TranscriptStatus::Complete);
+assert_eq!(imported.messages.len(), 1);
+assert!(!imported.messages[0].supporting_records.is_empty());
+# Ok::<(), anyhow::Error>(())
+```
+
+Canonical `Message` events wait until actual source EOF. Later rows can revise
+response usage, reconcile duplicate prompt or answer representations, enrich tool
+results, or change rollback membership. The shared reducer applies those changes
+before delivery, retaining archived rolled-back messages and their accounting.
+An otherwise complete archive may end with an open turn or only a session header;
+it does not need a stdout-style terminal-turn record.
+
+Each delivered message keeps its primary record ID and exact source location.
+`ImportedMessage.supporting_records` identifies additional context, reconciliation,
+usage-revision and rollback records used to reconstruct it. These keys are sorted
+by source position, unique, and exclude the primary record. Conversation conversion
+preserves them in `extra.cass.import.supporting_records`.
+
+For this profile, `max_native_items` (16,384 by default) and `max_native_bytes`
+(16 MiB) bound retained source records and bytes across the entire snapshot.
+`max_provenance_links` defaults to 131,072 supporting-source links during history
+reconstruction. Exhausting these bounds yields `Limited` with `ItemLimit` or
+`ProvenanceLimit`, without publishing a tentative canonical history or issuing a
+continuation. A read failure before EOF also leaves that private history
+undelivered. Source-wide and per-record message budgets still apply to final
+output. Unknown or malformed native data remains visible through explicit gaps.
+
+#### Shared provenance and delivery
+
 The streaming API emits `Message`, `Observation`, `Gap` and `End` events. Messages
 contain the normal `NormalizedMessage`, including tool invocations, tool-result
 links, sanitized media/server results, and usage-only replies. Recognized control
@@ -1614,21 +1683,22 @@ actions. `provider_version` preserves the caller's product/version label;
 The caller must still bind the source revision to immutable input bytes.
 
 `NormalizedImportOptions` adds source-wide and per-record message budgets and a
-session-count budget to the framing limits. An over-budget record is refused
-before its expanded output is allocated, and reading stops with `Limited`.
+session-count budget to the framing limits. A record's message fan-out is admitted
+together; refused output is not delivered, and a hard limit ends the source with
+`Limited`. Native-state and provenance limits also remain explicit coverage gaps.
 `stream_normalized_jsonl_files` and `collect_normalized_jsonl_files` read only the
 exact selected files, preserve replacement/mutation checks, and retain outcomes
 for unreadable sources while continuing healthy siblings. A consumer error stops
 immediately without a successful source outcome or later sibling delivery.
 
-For directory-discovered Claude archives, use
+For directory-discovered archives, select the native profile and use
 `stream_discovered_normalized_jsonl_files` or
 `collect_discovered_normalized_jsonl_files` with the saved discovered selections.
 They retain the directory capabilities and original filesystem observations all
 the way through native message projection. A stale file produces a changed-source
 outcome before projection, and each file gets independent native session state,
-message budgets, gaps and coverage. The same SDK terminal-result requirements
-apply to discovered captures. Import batches must fit
+message budgets, gaps and coverage. The selected profile's completion rules also
+apply to discovered sources. Import batches must fit
 `options.transcript.limits.max_sources`; keep the directory discovery outcomes
 alongside the normalized results. Successful file normalization does not fill a
 missing or limited discovery scope.
@@ -1642,11 +1712,8 @@ source-qualified; the original native session ID stays in the typed identity and
 metadata. Partial coverage remains visible even when
 all messages are rejected and no conversation is produced.
 
-These native profiles cover Claude archives and Codex exec stdout captures.
-Full Codex rollout histories and other provider formats still need their own
-native projection before they can emit normalized completion outcomes. Codex
-rollout usage revisions and Prime's branch ancestry require their native
-reconstruction semantics; the exec profile does not stand in for those formats.
+Other provider formats, including Prime's branch-aware histories, still need
+their own native projection before they can emit normalized completion outcomes.
 
 ### Resumable immutable imports
 
@@ -1655,8 +1722,8 @@ page from an immutable `Read + Seek` snapshot.
 `stream_normalized_jsonl_file_page` provides the same contract for one exact
 selected file, including native filesystem revision checks. Both return a
 `NormalizedTranscriptPage` with cumulative coverage and an optional serializable
-`NormalizedTranscriptCursor`. They support all three native profiles above and
-resume without reparsing the accepted prefix.
+`NormalizedTranscriptCursor`. They support all four native profiles above and
+resume from the saved byte boundary without rereading the accepted prefix.
 
 ```rust
 use std::io::Cursor;
@@ -1696,11 +1763,20 @@ assert!(last.continuation.is_none());
 ```
 
 Native cursors preserve per-session message indices, Claude SDK initialization,
-model and result-deduplication state, and Codex item identities and unfinished
-snapshots. Page boundaries do not finalize incomplete captures or flush pending
-Codex items. Final EOF output retains the same ordered messages, observations,
-gaps, byte provenance and replay keys as a one-shot import. Framing, message,
-session, native-item and retained-byte budgets remain cumulative.
+model and result-deduplication state, Codex exec item identities and unfinished
+snapshots, and the bounded records retained for native Codex rollout reconstruction.
+Page boundaries do not finalize incomplete captures or flush pending state.
+Final EOF output retains the same ordered messages, observations, gaps, primary
+and supporting record provenance, and replay keys as a one-shot import. Framing,
+message, session, native-item, retained-byte and provenance-link budgets apply
+across the whole source.
+
+For `CodexRollout`, nonfinal pages have no canonical messages; their continuation
+retains the staged records until actual EOF. The physical-line page budget bounds
+new input read by each call. The final page can deliver the bounded snapshot's
+entire reconstructed message history, including messages whose source rows were
+read on earlier pages. These APIs require immutable selected snapshots; import a
+new revision when the underlying archive changes.
 
 Commit accepted events and their cursor together only after the page call returns
 successfully. Consumer cancellation returns no new cursor and leaves the supplied
