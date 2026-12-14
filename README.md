@@ -1361,6 +1361,78 @@ complete JSON-object framing. Provider-specific normalization and per-message
 span mapping remain the connectors' separate responsibility; this API does not
 claim complete normalized provenance for every native format.
 
+### Native normalized imports
+
+`transcript::normalized` connects the bounded import reader to Claude's existing
+message projector. It supports native Claude project JSONL and, when explicitly
+selected with `NativeTranscriptFormat::ClaudeCodeStream`, SDK stream-json
+captures. The native formats are separate profiles: an SDK capture needs a
+matching terminal result for every initialized session before it can be complete.
+A complete native project-log snapshot does not mean the agent's live session
+has ended.
+
+```rust
+use franken_agent_detection::transcript::{
+    TranscriptIdentity, TranscriptSource, TranscriptStatus,
+    normalized::{collect_normalized_jsonl, NormalizedImportOptions},
+};
+
+let source = TranscriptSource {
+    identity: TranscriptIdentity {
+        source_id: "selected-claude-archive".into(),
+        principal_id: "import-owner".into(),
+        revision: "immutable-snapshot-1".into(),
+        provider: "claude_code".into(),
+        provider_version: "producer-version-from-my-archive".into(),
+    },
+    workspace: Some("/work/project".into()),
+};
+let bytes = br#"{"type":"user","sessionId":"session-a","message":{"role":"user","content":"Review this change"}}
+"#;
+let normalized = collect_normalized_jsonl(
+    &bytes[..], &source, NormalizedImportOptions::default(),
+)?;
+assert_eq!(normalized.outcome.status, TranscriptStatus::Complete);
+assert_eq!(normalized.messages[0].message.role, "user");
+# Ok::<(), anyhow::Error>(())
+```
+
+The streaming API emits `Message`, `Observation`, `Gap` and `End` events. Messages
+contain the normal `NormalizedMessage`, including tool invocations, tool-result
+links, sanitized media/server results, and usage-only replies. Recognized control
+records and SDK run summaries remain separate observations, so aggregate run
+usage is not counted again as another assistant call. Unknown envelopes,
+unsupported content and malformed native fields produce normalization gaps;
+known readable parts of the same record can still survive. A complete JSON frame
+alone never certifies complete normalization.
+
+Every message has a typed replay ID containing its original record key, native
+format profile, normalizer version and projection index. A user envelope can
+yield several tool results plus a prompt; those messages share the exact original
+byte span but have distinct projection indices. Session keys include the entire
+caller identity and native format, so equal native IDs, titles or timestamps in
+different sources or principals do not merge. Missing native session IDs use an
+explicit source-local session. SDK child ownership remains in message metadata.
+
+Caller workspace attribution and `ObserveOnly` authority are stored outside
+native metadata. Native paths and tool arguments do not cause file reads or
+actions. `provider_version` preserves the caller's product/version label;
+`NORMALIZER_VERSION` independently versions the supported projection contract.
+The caller must still bind the source revision to immutable input bytes.
+
+`NormalizedImportOptions` adds source-wide and per-record message budgets and a
+session-count budget to the framing limits. An over-budget record is refused
+before its expanded output is allocated, and reading stops with `Limited`.
+`stream_normalized_jsonl_files` and `collect_normalized_jsonl_files` read only the
+exact selected files, preserve replacement/mutation checks, and retain outcomes
+for unreadable sources while continuing healthy siblings. A consumer error stops
+immediately without a successful source outcome or later sibling delivery.
+
+These native profiles currently cover Claude. Other providers can use the raw
+framing API, but need their own faithful native projection before they can emit
+normalized completion outcomes. In particular, Codex's usage revisions and
+Prime's branch ancestry cannot safely be replaced with stateless field mapping.
+
 ### Feature flags
 
 | Feature | Enables |

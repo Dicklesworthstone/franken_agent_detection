@@ -597,12 +597,12 @@ fn bounded_recovery_reports_its_limit_and_keeps_later_lines() {
 #[cfg(unix)]
 #[test]
 fn special_files_are_refused_before_opening() {
-    let tmp = tempfile::tempdir().unwrap();
-    let socket = tmp.path().join("socket.jsonl");
-    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    // A character device exercises admission without requiring the process
+    // to create a Unix socket (which some read-only sandboxes forbid).
+    let special = Path::new("/dev/null");
     let mut gaps = Vec::new();
     let results = stream_jsonl_files(
-        &[selected(&socket, "special")],
+        &[selected(special, "special")],
         TranscriptOptions::default(),
         None,
         &mut |event| {

@@ -268,6 +268,7 @@ pub(super) fn decode<R: Read>(
     options: TranscriptOptions,
     mut validator: Option<&mut TranscriptValidator<'_>>,
     check: &mut dyn FnMut() -> io::Result<()>,
+    stop: &mut dyn FnMut() -> bool,
     on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
 ) -> Result<TranscriptOutcome> {
     let mut outcome = outcome(source);
@@ -423,6 +424,13 @@ pub(super) fn decode<R: Read>(
             }))?;
             outcome.records_emitted += 1;
             if !unchanged(check, &mut outcome, span, frame.line, on_event)? {
+                break 'source;
+            }
+            if stop() {
+                // An internal normalizer has emitted its own limit gap. Keep
+                // the exact framing position and perform the final revision
+                // check without reading or draining the rest of this source.
+                outcome.status = TranscriptStatus::Limited;
                 break 'source;
             }
         }

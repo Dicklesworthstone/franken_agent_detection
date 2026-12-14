@@ -20,6 +20,7 @@ use super::{
 use crate::types::{DetectionResult, NormalizedConversation, NormalizedMessage};
 
 mod headless;
+pub(super) mod import;
 mod local_sources;
 mod mirror;
 mod server_tools;

@@ -5,6 +5,8 @@
 //! a transcript path, executes tool text, or starts an index. JSON objects stay
 //! inert observations. A caller can supply a schema validator; otherwise
 //! `Complete` means complete JSON-object framing, not complete provider history.
+//! For native Claude message projection with normalization-aware coverage, use
+//! [`normalized`]. Its replay keys retain these exact source record spans.
 //!
 //! Record keys include the caller's source, principal, immutable revision and
 //! provider version plus the exact JSON byte span. They do not use display names,
@@ -12,6 +14,7 @@
 //! immutable input and persist records and completion transactionally. A partial
 //! scan can be replayed with the same keys without inventing new identities.
 
+pub mod normalized;
 mod read;
 
 use std::fs::{self, File};
@@ -252,8 +255,27 @@ pub fn stream_jsonl<R: Read>(
     validator: Option<&mut TranscriptValidator<'_>>,
     on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
 ) -> Result<TranscriptOutcome> {
+    stream_jsonl_controlled(reader, source, options, validator, &mut || false, on_event)
+}
+
+fn stream_jsonl_controlled<R: Read>(
+    reader: R,
+    source: &TranscriptSource,
+    options: TranscriptOptions,
+    validator: Option<&mut TranscriptValidator<'_>>,
+    stop: &mut dyn FnMut() -> bool,
+    on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
+) -> Result<TranscriptOutcome> {
     source.validate()?;
-    read::decode(reader, source, options, validator, &mut || Ok(()), on_event)
+    read::decode(
+        reader,
+        source,
+        options,
+        validator,
+        &mut || Ok(()),
+        stop,
+        on_event,
+    )
 }
 
 /// Collecting reads preserve the same explicit partial-coverage result as
@@ -309,7 +331,17 @@ pub struct SelectedTranscriptFile {
 pub fn stream_jsonl_files(
     selections: &[SelectedTranscriptFile],
     options: TranscriptOptions,
+    validator: Option<&mut TranscriptValidator<'_>>,
+    on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
+) -> Result<Vec<TranscriptOutcome>> {
+    stream_jsonl_files_controlled(selections, options, validator, &mut || false, on_event)
+}
+
+fn stream_jsonl_files_controlled(
+    selections: &[SelectedTranscriptFile],
+    options: TranscriptOptions,
     mut validator: Option<&mut TranscriptValidator<'_>>,
+    stop: &mut dyn FnMut() -> bool,
     on_event: &mut dyn FnMut(TranscriptEvent) -> Result<()>,
 ) -> Result<Vec<TranscriptOutcome>> {
     if selections.len() > options.limits.max_sources {
@@ -378,6 +410,7 @@ pub fn stream_jsonl_files(
                 options,
                 Some(&mut **validate),
                 &mut check,
+                stop,
                 on_event,
             )?
         } else {
@@ -387,6 +420,7 @@ pub fn stream_jsonl_files(
                 options,
                 None,
                 &mut check,
+                stop,
                 on_event,
             )?
         };

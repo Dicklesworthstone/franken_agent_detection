@@ -109,7 +109,11 @@ impl<'a> Output<'a> {
         self.finish_with_last(messages, last_text);
     }
 
-    fn finish_with_last(&self, messages: &mut Vec<NormalizedMessage>, last_text: Option<&Value>) {
+    pub(super) fn finish_with_last(
+        &self,
+        messages: &mut Vec<NormalizedMessage>,
+        last_text: Option<&Value>,
+    ) {
         let subtype = self.result["subtype"].as_str().unwrap_or_default();
         let failed =
             self.result["is_error"].as_bool() == Some(true) || subtype.starts_with("error_");
