@@ -111,6 +111,13 @@ zero, and `inactive_branch_entry_count` counts retained historical branches.
 Consumers needing the prior active-only projection should filter
 `on_active_branch`; model-context consumers should filter `in_active_context`.
 
+Prime also preserves billed empty replies, summarizer calls and native
+`model_usage` operations with their own serving models and entry provenance.
+Usage-only observations have empty content and `extra.cass.usage_only = true`.
+Cost-only or total-only reports remain available in metadata when additive token
+buckets are unknown. Auxiliary calls with incomplete model/provider attribution
+retain their measured usage without inheriting the conversational model.
+
 Prime Agent remote mirrors accept exact copied session files, selected stores
 and project subtrees, and whole-home copies. The original remote selection
 controls admission: missing, malformed, foreign, excluded or symlinked

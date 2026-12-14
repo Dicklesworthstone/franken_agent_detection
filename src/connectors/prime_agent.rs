@@ -23,6 +23,7 @@
 //! follows the entry's own ancestors, never the preceding sibling branch.
 
 mod tree;
+mod usage;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -668,7 +669,9 @@ fn parse_session_reader(
                         let content_value = message.get("content").unwrap_or(&Value::Null);
                         let content = flatten_prime_content(content_value);
                         let invocations = prime_invocations(content_value);
-                        if content.trim().is_empty() && invocations.is_empty() {
+                        let recorded_usage = usage::reported(message.get("usage"));
+                        let usage_only = content.trim().is_empty() && invocations.is_empty();
+                        if usage_only && recorded_usage.is_none() {
                             continue;
                         }
                         let mut extra = serde_json::Map::new();
@@ -683,8 +686,8 @@ fn parse_session_reader(
                                 extra.insert(key.into(), bounded_json(&json!(value)));
                             }
                         }
-                        if let Some(usage) = message.get("usage") {
-                            extra.insert("usage".into(), bounded_json(usage));
+                        if let Some(usage) = recorded_usage {
+                            extra.insert("usage".into(), usage);
                         }
                         if !invocations.is_empty() {
                             extra.insert(
@@ -692,12 +695,15 @@ fn parse_session_reader(
                                 json!({"tool_call_count": invocations.len()}),
                             );
                         }
+                        if usage_only {
+                            extra.insert("cass".into(), json!({"usage_only": true}));
+                        }
                         messages.push(NormalizedMessage {
                             idx: 0,
                             role: "assistant".to_string(),
                             author: model.model.map(String::from),
                             created_at: created,
-                            content,
+                            content: if usage_only { String::new() } else { content },
                             extra: Value::Object(extra),
                             snippets: Vec::new(),
                             invocations,
@@ -840,30 +846,68 @@ fn parse_session_reader(
                     invocations: Vec::new(),
                 });
             }
-            "compaction" => {
+            "compaction" | "branch_summary" => {
                 let summary = entry.get("summary").and_then(Value::as_str).unwrap_or("");
-                if summary.trim().is_empty() {
+                let recorded_usage = usage::reported(entry.get("usage"));
+                let usage_only = summary.trim().is_empty();
+                if usage_only && recorded_usage.is_none() {
                     continue;
                 }
+                let mut extra = usage::billed_extra(entry, recorded_usage, entry_type, usage_only);
+                extra.insert("prime_entry_type".into(), json!(entry_type));
+                let (label, detail) = if entry_type == "compaction" {
+                    ("compaction", "tokensBefore")
+                } else {
+                    ("branch summary", "fromId")
+                };
+                extra.insert(
+                    detail.into(),
+                    bounded_json(entry.get(detail).unwrap_or(&Value::Null)),
+                );
                 observe_timestamp(entry_ts);
                 messages.push(NormalizedMessage {
                     idx: 0,
                     role: "system".to_string(),
                     author: None,
                     created_at: entry_ts,
-                    content: format!("[compaction] {summary}"),
-                    extra: json!({
-                        "prime_entry_type": "compaction",
-                        "tokensBefore": entry.get("tokensBefore").cloned().unwrap_or(Value::Null),
-                    }),
+                    content: if usage_only {
+                        String::new()
+                    } else {
+                        format!("[{label}] {summary}")
+                    },
+                    extra: Value::Object(extra),
                     snippets: Vec::new(),
                     invocations: Vec::new(),
                 });
             }
-            "branch_summary" => {
-                let summary = entry.get("summary").and_then(Value::as_str).unwrap_or("");
-                if summary.trim().is_empty() {
+            "custom" if entry.get("customType").and_then(Value::as_str) == Some("model_usage") => {
+                // These are independent billed operations (for example, side
+                // questions and refinement), not snapshots of assistant usage.
+                // Other opaque custom data remains outside the transcript.
+                let Some(data) = entry.get("data") else {
                     continue;
+                };
+                // The producer requires both fields to be strings, but
+                // accepts blank values as a call with unknown attribution.
+                // Do not discard its observed usage or infer a serving model.
+                if data.get("provider").and_then(Value::as_str).is_none()
+                    || data.get("modelId").and_then(Value::as_str).is_none()
+                {
+                    continue;
+                }
+                let Some(recorded_usage) = usage::reported(data.get("usage")) else {
+                    continue;
+                };
+                let mut extra =
+                    usage::billed_extra(data, Some(recorded_usage), "model_usage", true);
+                extra.insert("prime_entry_type".into(), json!("custom"));
+                extra.insert("customType".into(), json!("model_usage"));
+                if let Some(source) = data
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .filter(|source| !source.trim().is_empty())
+                {
+                    extra.insert("usage_source".into(), bounded_json(&json!(source)));
                 }
                 observe_timestamp(entry_ts);
                 messages.push(NormalizedMessage {
@@ -871,11 +915,8 @@ fn parse_session_reader(
                     role: "system".to_string(),
                     author: None,
                     created_at: entry_ts,
-                    content: format!("[branch summary] {summary}"),
-                    extra: json!({
-                        "prime_entry_type": "branch_summary",
-                        "fromId": entry.get("fromId").cloned().unwrap_or(Value::Null),
-                    }),
+                    content: String::new(),
+                    extra: Value::Object(extra),
                     snippets: Vec::new(),
                     invocations: Vec::new(),
                 });
@@ -925,7 +966,9 @@ fn parse_session_reader(
                 .pointer("/message/excludeFromContext")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            cass["in_active_context"] = json!(tree.in_active_context[idx] && !excluded);
+            let usage_only = cass.get("usage_only").and_then(Value::as_bool) == Some(true);
+            cass["in_active_context"] =
+                json!(tree.in_active_context[idx] && !excluded && !usage_only);
         }
     }
 

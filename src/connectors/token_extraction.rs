@@ -1671,7 +1671,7 @@ pub fn extract_tokens_for_agent(
             }
             usage
         }
-        // Prime Agent assistant messages carry a full usage block
+        // Prime Agent assistant messages and auxiliary billed calls carry a usage block
         // (`input`/`output`/`cacheRead`/`cacheWrite`), which the connector
         // preserves under `extra.usage`. Child-usage attribution entries are
         // deliberately NOT summed here: Prime folds them into the parent
@@ -1681,10 +1681,12 @@ pub fn extract_tokens_for_agent(
             let model_name = extra
                 .get("model")
                 .and_then(|v| v.as_str())
+                .filter(|value| !value.trim().is_empty())
                 .map(String::from);
             let provider = extra
                 .get("provider")
                 .and_then(|v| v.as_str())
+                .filter(|value| !value.trim().is_empty())
                 .map(String::from)
                 .or_else(|| {
                     model_name
@@ -1692,7 +1694,12 @@ pub fn extract_tokens_for_agent(
                         .map(|name| normalize_model(name).provider)
                 });
             let usage = extra.get("usage");
-            let read = |key: &str| usage.and_then(|u| u.get(key)).and_then(Value::as_i64);
+            let read = |key: &str| {
+                usage
+                    .and_then(|u| u.get(key))
+                    .and_then(Value::as_i64)
+                    .filter(|count| *count >= 0)
+            };
             let input_tokens = read("input");
             let output_tokens = read("output");
             let cache_read_tokens = read("cacheRead");
@@ -1717,7 +1724,10 @@ pub fn extract_tokens_for_agent(
                             .unwrap_or(u32::MAX)
                         })
                 });
-            let has_api_data = input_tokens.is_some() || output_tokens.is_some();
+            let has_api_data = input_tokens.is_some()
+                || output_tokens.is_some()
+                || cache_read_tokens.is_some()
+                || cache_creation_tokens.is_some();
             ExtractedTokenUsage {
                 model_name,
                 provider,

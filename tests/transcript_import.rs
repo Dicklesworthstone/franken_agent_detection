@@ -54,8 +54,9 @@ fn streaming_and_collecting_preserve_exact_spans_across_every_utf8_split() {
     for (index, record) in expected.records.iter().enumerate() {
         assert_eq!(record.ordinal, index as u64);
         let span = record.id.span;
-        let from_span: Value =
-            serde_json::from_slice(&bytes[span.start as usize..span.end as usize]).unwrap();
+        let start = usize::try_from(span.start).unwrap();
+        let end = usize::try_from(span.end).unwrap();
+        let from_span: Value = serde_json::from_slice(&bytes[start..end]).unwrap();
         assert_eq!(from_span, record.value);
         assert_eq!(record.authority, ImportAuthority::ObserveOnly);
         assert_eq!(record.workspace, source.workspace);
@@ -146,7 +147,10 @@ fn suffix_recovery_keeps_exact_record_keys_without_erasing_the_discarded_prefix(
     for record in &recovered.records {
         let span = record.id.span;
         assert_eq!(
-            serde_json::from_str::<Value>(&text[span.start as usize..span.end as usize]).unwrap(),
+            serde_json::from_str::<Value>(
+                &text[usize::try_from(span.start).unwrap()..usize::try_from(span.end).unwrap()]
+            )
+            .unwrap(),
             record.value
         );
     }
