@@ -1767,6 +1767,69 @@ all messages are rejected and no conversation is produced.
 Other provider formats, including Prime's branch-aware histories, still need
 their own native projection before they can emit normalized completion outcomes.
 
+#### Mixed native import batches
+
+`stream_normalized_jsonl_batch` and `collect_normalized_jsonl_batch` accept an
+ordered manifest with an explicit native profile for each source. Use
+`NativeTranscriptSelection::selected(&file, format)` for an exact
+`SelectedTranscriptFile`, or `::discovered(&file, format)` for an existing
+`DiscoveredTranscriptFile`. Both kinds can appear together, across all six
+profiles. Discovered entries retain their original directory capabilities and
+filesystem observations. The `source()` and `format()` getters expose each
+entry's selected identity and profile.
+
+For example, import a selected Claude project log and Pi archive together:
+
+```rust
+use franken_agent_detection::transcript::{
+    SelectedTranscriptFile, TranscriptIdentity, TranscriptSource,
+    normalized::{
+        NativeTranscriptFormat, NativeTranscriptSelection, NormalizedBatchOptions,
+        collect_normalized_jsonl_batch,
+    },
+};
+
+let selected = |path: &str, provider: &str| SelectedTranscriptFile {
+    path: path.into(),
+    source: TranscriptSource {
+        identity: TranscriptIdentity {
+            source_id: path.into(),
+            principal_id: "archive-owner".into(),
+            revision: "sealed-copy-1".into(),
+            provider: provider.into(),
+            provider_version: "unknown".into(),
+        },
+        workspace: Some("/work/project".into()),
+    },
+};
+let claude = selected("/archives/claude/session.jsonl", "claude_code");
+let pi = selected("/archives/pi/session.jsonl", "pi_agent");
+let manifest = [
+    NativeTranscriptSelection::selected(&claude, NativeTranscriptFormat::ClaudeCodeProject),
+    NativeTranscriptSelection::selected(&pi, NativeTranscriptFormat::PiAgent),
+];
+let imports = collect_normalized_jsonl_batch(&manifest, NormalizedBatchOptions::default())?;
+assert_eq!(imports.len(), 2); // Every selected source retains its own outcome.
+# Ok::<(), anyhow::Error>(())
+```
+
+`NormalizedBatchOptions` contains the shared `NormalizedImportOptions` settings
+without a batch-wide format. It supports `Default` and conversion from existing
+import options. `transcript.limits.max_sources` bounds the entire manifest; every
+other limit applies independently to each source. The complete manifest,
+provider/profile pairings and duplicate identities are validated before any file
+is opened or event is delivered. Empty manifests do not discover inputs.
+
+Each source starts with fresh native state and budgets, preserving its selected
+principal, revision, workspace and native completion rules. Results follow
+manifest order, including sources with no messages. Unreadable, changed, partial
+or limited sources keep explicit outcomes while healthy later entries continue.
+Consumer cancellation or mutation during a terminal callback returns an error
+and stops later delivery; persist streamed events only after successful return.
+The manifest operates over independently checked source snapshots, with discovery
+coverage retained separately. Existing homogeneous file and discovered-file APIs
+use the same engine and preserve their signatures and behavior.
+
 ### Resumable immutable imports
 
 `transcript::normalized::stream_normalized_jsonl_page` normalizes one physical-line
@@ -1774,7 +1837,7 @@ page from an immutable `Read + Seek` snapshot.
 `stream_normalized_jsonl_file_page` provides the same contract for one exact
 selected file, including native filesystem revision checks. Both return a
 `NormalizedTranscriptPage` with cumulative coverage and an optional serializable
-`NormalizedTranscriptCursor`. They support all four native profiles above and
+`NormalizedTranscriptCursor`. They support all native profiles above and
 resume from the saved byte boundary without rereading the accepted prefix.
 
 ```rust
@@ -1823,12 +1886,13 @@ and supporting record provenance, and replay keys as a one-shot import. Framing,
 message, session, native-item, retained-byte and provenance-link budgets apply
 across the whole source.
 
-For `CodexRollout`, nonfinal pages have no canonical messages; their continuation
-retains the staged records until actual EOF. The physical-line page budget bounds
-new input read by each call. The final page can deliver the bounded snapshot's
-entire reconstructed message history, including messages whose source rows were
-read on earlier pages. These APIs require immutable selected snapshots; import a
-new revision when the underlying archive changes.
+For `CodexRollout`, `PiAgent` and `OhMyPi`, nonfinal pages have no canonical
+messages; their continuation retains the staged records until actual EOF. The
+physical-line page budget bounds new input read by each call. The final page can
+deliver the bounded snapshot's entire reconstructed message history, including
+messages whose source rows were read on earlier pages. These APIs require
+immutable selected snapshots; import a new revision when the underlying archive
+changes.
 
 Commit accepted events and their cursor together only after the page call returns
 successfully. Consumer cancellation returns no new cursor and leaves the supplied

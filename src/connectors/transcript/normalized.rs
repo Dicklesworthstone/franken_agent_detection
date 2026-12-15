@@ -6,6 +6,7 @@
 //! [`NORMALIZER_VERSION`] identifies this normalization contract independently.
 //! Unknown envelopes or content produce gaps even when their JSON is valid.
 
+mod batch;
 mod codex_exec;
 mod codex_rollout;
 mod collect;
@@ -37,6 +38,10 @@ use crate::connectors::source_read::SourceRevision;
 use crate::types::NormalizedMessage;
 use project::{Projection, ProjectionLimit, Projector};
 
+pub use batch::{
+    NativeTranscriptSelection, NormalizedBatchOptions, collect_normalized_jsonl_batch,
+    stream_normalized_jsonl_batch,
+};
 pub use collect::{CollectedImportedConversations, ImportedConversation};
 pub use journal::{
     NORMALIZED_JOURNAL_CURSOR_VERSION, NormalizedJournalConversationId, NormalizedJournalCursor,
@@ -845,58 +850,11 @@ fn stream_selected_files(
     options: NormalizedImportOptions,
     on_event: &mut dyn FnMut(NormalizedTranscriptEvent) -> Result<()>,
 ) -> Result<Vec<NormalizedTranscriptOutcome>> {
-    options.validate()?;
-    for selected in selections {
-        validate_source(&selected.selection().source, options.format)?;
-    }
-    let stop = Cell::new(false);
-    let mut active: Option<Normalizer> = None;
-    let mut outcomes = Vec::new();
-    selected::stream_files_controlled(
-        selections,
-        options.transcript,
-        None,
-        &mut || stop.get(),
-        // Native EOF projections have their own terminal verification. The
-        // framer's pre-callback status cannot reflect changes already reported
-        // by deferred native messages before the normalized End event.
-        false,
-        &mut |event| {
-            let identity = match &event {
-                TranscriptEvent::Record(record) => &record.id.source,
-                TranscriptEvent::Gap(gap) => &gap.source,
-                TranscriptEvent::End(outcome) => &outcome.source.identity,
-            };
-            if active.is_none() {
-                let source = selections
-                    .iter()
-                    .find(|selected| &selected.selection().source.identity == identity)
-                    .ok_or_else(|| anyhow::anyhow!("framer emitted an unselected source"))?;
-                active = Some(Normalizer::new(
-                    &source.selection().source,
-                    options,
-                    Some(*source),
-                ));
-            }
-            let normalizer = active
-                .as_mut()
-                .ok_or_else(|| anyhow::anyhow!("missing source normalizer"))?;
-            if &normalizer.source.identity != identity {
-                bail!("framer changed source before its completion outcome");
-            }
-            match event {
-                TranscriptEvent::Record(record) => normalizer.record(record, &stop, on_event)?,
-                TranscriptEvent::Gap(gap) => normalizer.framing_gap(gap, on_event)?,
-                TranscriptEvent::End(raw) => {
-                    outcomes.push(normalizer.finish(&raw, on_event)?);
-                    active = None;
-                    stop.set(false);
-                }
-            }
-            Ok(())
-        },
-    )?;
-    Ok(outcomes)
+    let selections: Vec<_> = selections
+        .iter()
+        .map(|selection| NativeTranscriptSelection::from_selection(*selection, options.format))
+        .collect();
+    stream_normalized_jsonl_batch(&selections, options.into(), on_event)
 }
 
 /// Collect each selected source independently, including unavailable sources
@@ -925,25 +883,9 @@ fn collect_selected_files(
     selections: &[FileSelection<'_>],
     options: NormalizedImportOptions,
 ) -> Result<Vec<CollectedNormalizedTranscript>> {
-    let mut results = Vec::new();
-    let mut messages = Vec::new();
-    let mut observations = Vec::new();
-    let mut gaps = Vec::new();
-    stream_selected_files(selections, options, &mut |event| {
-        match event {
-            NormalizedTranscriptEvent::Message(message) => messages.push(message),
-            NormalizedTranscriptEvent::Observation(observation) => observations.push(observation),
-            NormalizedTranscriptEvent::Gap(gap) => gaps.push(gap),
-            NormalizedTranscriptEvent::End(outcome) => {
-                results.push(CollectedNormalizedTranscript {
-                    messages: std::mem::take(&mut messages),
-                    observations: std::mem::take(&mut observations),
-                    gaps: std::mem::take(&mut gaps),
-                    outcome,
-                });
-            }
-        }
-        Ok(())
-    })?;
-    Ok(results)
+    let selections: Vec<_> = selections
+        .iter()
+        .map(|selection| NativeTranscriptSelection::from_selection(*selection, options.format))
+        .collect();
+    collect_normalized_jsonl_batch(&selections, options.into())
 }
