@@ -1,6 +1,6 @@
 //! Native normalization with exact source provenance and explicit coverage.
 //!
-//! The supported Claude and Codex profiles reuse native content and tool
+//! The supported native profiles reuse their scanners' content and tool
 //! projection. Source identity, workspace and observation authority
 //! remain caller-owned. Product versions are preserved as identity labels;
 //! [`NORMALIZER_VERSION`] identifies this normalization contract independently.
@@ -11,6 +11,7 @@ mod codex_rollout;
 mod collect;
 mod journal;
 mod page;
+mod pi_archive;
 mod project;
 mod state;
 
@@ -66,6 +67,12 @@ pub enum NativeTranscriptFormat {
     /// A selected native Codex rollout snapshot. Canonical messages are reduced
     /// at actual source EOF, retaining reconciliation and accounting origins.
     CodexRollout,
+    /// An immutable Pi native JSONL session archive (wire versions 1 through 3).
+    /// Preserves archived branches and reconstructs active context at actual EOF.
+    PiAgent,
+    /// An immutable Oh My Pi native JSONL archive, including selected-leaf
+    /// controls and standalone model usage. Provider identity is `omp`.
+    OhMyPi,
 }
 
 /// Read limits apply per selected source. Message limits also bound native
@@ -78,15 +85,16 @@ pub struct NormalizedImportOptions {
     pub max_messages_per_record: usize,
     pub max_sessions: usize,
     /// Maximum tracked Codex exec item identities within one turn, or accepted
-    /// native rollout records retained across the entire selected snapshot.
+    /// native archive records retained across the entire selected snapshot.
     /// Exec completed IDs remain tracked to suppress repeated completions.
     pub max_native_items: usize,
     /// Maximum retained source bytes. Codex exec retains latest unfinished item
-    /// snapshots and releases them at completion; native rollouts retain all
+    /// snapshots and releases them at completion; native archives retain all
     /// accepted record spans until EOF because later rows can revise history.
     pub max_native_bytes: usize,
     /// Maximum supporting source-record links retained during native history
-    /// reconstruction. This bounds provenance fan-out from rollback controls.
+    /// reconstruction. This bounds provenance fan-out from rollback, branch,
+    /// model and context controls.
     #[serde(default = "default_max_provenance_links")]
     pub max_provenance_links: usize,
 }
@@ -324,6 +332,8 @@ fn validate_source(source: &TranscriptSource, format: NativeTranscriptFormat) ->
             "claude_code"
         }
         NativeTranscriptFormat::CodexExec | NativeTranscriptFormat::CodexRollout => "codex",
+        NativeTranscriptFormat::PiAgent => "pi_agent",
+        NativeTranscriptFormat::OhMyPi => "omp",
     };
     if source.identity.provider != provider {
         bail!("the selected native profile requires provider {provider}");
@@ -511,11 +521,11 @@ impl Normalizer {
                 ),
                 ProjectionLimit::Records => (
                     NormalizedGapKind::ItemLimit,
-                    "native rollout retained record budget exceeded",
+                    "native archive retained record budget exceeded",
                 ),
                 ProjectionLimit::Bytes => (
                     NormalizedGapKind::ItemLimit,
-                    "Codex retained snapshot byte budget exceeded",
+                    "native retained snapshot byte budget exceeded",
                 ),
                 ProjectionLimit::Provenance => (
                     NormalizedGapKind::ProvenanceLimit,
@@ -738,8 +748,9 @@ impl Normalizer {
 /// and completed non-plan items. Unfinished snapshots are delivered at a turn
 /// boundary or EOF with their original provenance and incomplete-state marker.
 /// Todo lists are finalized by a terminal turn even without item.completed.
-/// Native Codex rollouts defer canonical messages until the selected snapshot's
-/// EOF and require no terminal-turn marker for an open or header-only archive.
+/// Native Codex, Pi and OMP archives defer canonical messages until the selected
+/// snapshot's EOF. They require no terminal-turn marker for an open or
+/// header-only archive.
 pub fn stream_normalized_jsonl<R: Read>(
     reader: R,
     source: &TranscriptSource,

@@ -28,6 +28,7 @@
 
 pub(super) mod attachments;
 mod compact;
+pub(crate) mod import;
 pub(crate) mod mirror;
 mod session_state;
 
@@ -394,8 +395,12 @@ impl WireTree {
         header_model: Option<&String>,
         header_leaf: Option<&str>,
         use_entry_leaf: bool,
+        mut trace: Option<&mut import::Trace>,
     ) -> Self {
         let n = entries.len();
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.tree(entries);
+        }
         // v1 logs carry no ids: every entry is a tree node, linked in file
         // order (pi's v1→v2 migration). In v2+ files, id-less lines (e.g.
         // omp's standalone `title` records) are metadata, not tree nodes.
@@ -425,12 +430,20 @@ impl WireTree {
                     Some(&parent_idx) if parent_idx != idx => Some(parent_idx),
                     _ => {
                         integrity = TreeIntegrity::MissingParent;
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.integrity.get_or_insert(entry.file_index);
+                        }
                         None
                     }
                 });
             }
-            if integrity == TreeIntegrity::Ok && has_parent_cycle(entries) {
+            if integrity == TreeIntegrity::Ok
+                && let Some(cycle) = parent_cycle(entries)
+            {
                 integrity = TreeIntegrity::Cycle;
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.integrity = Some(entries[cycle].file_index);
+                }
             }
         }
         if integrity != TreeIntegrity::Ok {
@@ -470,6 +483,19 @@ impl WireTree {
         } else {
             (entries.iter().rposition(is_node), "last_entry")
         };
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.leaf = leaf.map(|index| entries[index].file_index);
+            // OMP's last native entry selects the restored leaf, including
+            // explicit-root and invalid-pointer fallback selections. The
+            // selected leaf alone does not identify that decision's source.
+            trace.selection = match active_leaf_source {
+                "entry_root" | "entry_active_leaf_id" | "last_self_selected_entry" => entries
+                    .iter()
+                    .rfind(|entry| entry.id.is_some())
+                    .map(|entry| entry.file_index),
+                _ => None,
+            };
+        }
         let mut cursor = leaf;
         while let Some(idx) = cursor {
             if on_active_branch[idx] {
@@ -558,10 +584,16 @@ impl WireTree {
             };
             let omitted = entry.value.get("replacement").is_none_or(Value::is_null);
             latest_edit.insert(target, omitted);
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.edits.insert(target, entry.file_index);
+            }
         }
         let mut context_edits = HashMap::new();
         for (target, omitted) in latest_edit {
             if !in_active_context[target] {
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.edits.remove(&target);
+                }
                 continue;
             }
             if omitted {
@@ -572,7 +604,7 @@ impl WireTree {
             }
         }
 
-        let model_state = resolve_model_states(entries, header_provider, header_model);
+        let model_state = resolve_model_states(entries, header_provider, header_model, trace);
 
         Self {
             on_active_branch,
@@ -622,8 +654,8 @@ fn omp_active_leaf(
     (leaf, "last_self_selected_entry")
 }
 
-/// Whether following `parent` links from any entry loops.
-fn has_parent_cycle(entries: &[WireEntry]) -> bool {
+/// A witness entry when following `parent` links loops.
+fn parent_cycle(entries: &[WireEntry]) -> Option<usize> {
     // 0 = unvisited, 1 = on the current walk, 2 = known to reach a root.
     let mut state = vec![0_u8; entries.len()];
     for start in 0..entries.len() {
@@ -631,7 +663,7 @@ fn has_parent_cycle(entries: &[WireEntry]) -> bool {
         let mut cursor = Some(start);
         while let Some(idx) = cursor {
             match state[idx] {
-                1 => return true,
+                1 => return Some(idx),
                 2 => break,
                 _ => {}
             }
@@ -643,7 +675,7 @@ fn has_parent_cycle(entries: &[WireEntry]) -> bool {
             state[idx] = 2;
         }
     }
-    false
+    None
 }
 
 /// Effective `(provider, model)` selection after each entry.
@@ -657,8 +689,12 @@ fn resolve_model_states(
     entries: &[WireEntry],
     header_provider: Option<&String>,
     header_model: Option<&String>,
+    mut trace: Option<&mut import::Trace>,
 ) -> Vec<(Option<String>, Option<String>)> {
     let root_state = (header_provider.cloned(), header_model.cloned());
+    let root_sources = trace
+        .as_ref()
+        .map(|trace| trace.root_models(header_provider.is_some(), header_model.is_some()));
     let mut states: Vec<Option<(Option<String>, Option<String>)>> = vec![None; entries.len()];
     for start in 0..entries.len() {
         if states[start].is_some() {
@@ -670,9 +706,13 @@ fn resolve_model_states(
         let mut on_chain = HashSet::new();
         let mut cursor = Some(start);
         let mut base = root_state.clone();
+        let mut sources = root_sources;
         while let Some(idx) = cursor {
             if let Some(state) = &states[idx] {
                 base = state.clone();
+                if let Some(trace) = trace.as_ref() {
+                    sources = Some(trace.models[idx]);
+                }
                 break;
             }
             if !on_chain.insert(idx) {
@@ -686,6 +726,9 @@ fn resolve_model_states(
             if entries[idx].entry_type() == "model_change" {
                 if let Some(provider) = value.get("provider").and_then(Value::as_str) {
                     base.0 = Some(provider.to_string());
+                    if let Some(sources) = sources.as_mut() {
+                        sources.provider = Some(entries[idx].file_index);
+                    }
                 }
                 if let Some(model) = value
                     .get("modelId")
@@ -693,9 +736,15 @@ fn resolve_model_states(
                     .or_else(|| value.get("model").and_then(Value::as_str))
                 {
                     base.1 = Some(model.to_string());
+                    if let Some(sources) = sources.as_mut() {
+                        sources.model = Some(entries[idx].file_index);
+                    }
                 }
             }
             states[idx] = Some(base.clone());
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.models[idx] = sources.unwrap_or_default();
+            }
         }
     }
     states
@@ -745,7 +794,9 @@ pub(super) fn has_pi_usage(usage: Option<&Value>) -> bool {
 /// Pi uses `usage` / `kind`, while OMP uses `model_usage` / `purpose`.
 /// Share admission with tree reconstruction so a malformed OMP billing row
 /// cannot redirect the active branch or introduce a spurious missing parent.
-fn standalone_usage_attribution(value: &Value) -> Option<(&str, &str, &str)> {
+pub(in crate::connectors) fn standalone_usage_attribution(
+    value: &Value,
+) -> Option<(&str, &str, &str)> {
     let kind_field = match value.get("type")?.as_str()? {
         "usage" => "kind",
         "model_usage" => "purpose",
@@ -1139,7 +1190,6 @@ pub(super) fn parse_session_batches<B: IntoIterator<Item = Value>>(
     parse_session_batches_with_options(batches, source_path, external_id, agent_slug, false)
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn parse_session_batches_with_options<B: IntoIterator<Item = Value>>(
     batches: impl IntoIterator<Item = std::io::Result<B>>,
     source_path: PathBuf,
@@ -1147,350 +1197,425 @@ pub(super) fn parse_session_batches_with_options<B: IntoIterator<Item = Value>>(
     agent_slug: &str,
     compact_extra: bool,
 ) -> Result<Option<NormalizedConversation>> {
-    let mut entries: Vec<WireEntry> = Vec::new();
-    let mut projections: Vec<Option<EmittedEntry>> = Vec::new();
-    let mut file_index = 0_usize;
-    let mut session_id: Option<String> = None;
-    let mut session_cwd: Option<PathBuf> = None;
-    let mut session_version: Option<Value> = None;
-    let mut parent_session: Option<String> = None;
-    let mut header_ts: Option<i64> = None;
-    let mut provider: Option<String> = None;
-    let mut model_id: Option<String> = None;
-    let mut header_title: Option<String> = None;
-    let mut title_entry: Option<String> = None;
-    let mut session_name: Option<String> = None;
-    let mut labels: HashMap<String, String> = HashMap::new();
-    let mut header_leaf: Option<String> = None;
-
+    let mut session = Session::new(agent_slug, compact_extra, None);
+    let mut ordinal = 0_usize;
     for (line_idx, batch) in batches.into_iter().enumerate() {
-        for val in
+        for value in
             batch.with_context(|| format!("read {agent_slug} session {}", source_path.display()))?
         {
-            let this_index = file_index;
-            file_index += 1;
+            session.push(import::LocatedRecord {
+                value,
+                line: line_idx + 1,
+                ordinal,
+            });
+            ordinal += 1;
+        }
+    }
+    let output = session.finish(source_path, external_id)?;
+    Ok((!output.conversation.messages.is_empty()).then_some(output.conversation))
+}
 
-            match val.get("type").and_then(Value::as_str).unwrap_or("") {
-                "session" => {
-                    // Session header: metadata only, not part of the tree.
-                    session_id = val.get("id").and_then(Value::as_str).map(String::from);
-                    session_cwd = val.get("cwd").and_then(Value::as_str).map(PathBuf::from);
-                    provider = val
-                        .get("provider")
-                        .and_then(Value::as_str)
-                        .map(String::from);
-                    model_id = val.get("modelId").and_then(Value::as_str).map(String::from);
-                    header_title = val
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .filter(|t| !t.is_empty());
-                    session_version = val.get("version").cloned();
-                    // Fork/clone ancestry. Keep the parent's file name (pi file
-                    // names embed the session UUID) rather than its absolute path.
-                    // pi_agent_rust names the active leaf explicitly.
-                    header_leaf = val
-                        .get("leafId")
-                        .and_then(Value::as_str)
-                        .filter(|leaf| {
-                            matches!(agent_slug, "pi_agent" | "bonsai") || !leaf.is_empty()
-                        })
-                        .map(String::from);
-                    parent_session = val
-                        .get("parentSession")
-                        .or_else(|| val.get("branchedFrom"))
-                        .and_then(Value::as_str)
-                        .filter(|p| !p.is_empty())
-                        .map(|parent| {
-                            Path::new(parent)
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .unwrap_or(parent)
-                                .to_string()
-                        });
-                    if let Some(ts_val) = val.get("timestamp") {
-                        header_ts = super::parse_timestamp(ts_val);
-                    }
-                    continue;
+/// One shared collector/projector for ordinary scans and located imports.
+/// Scanners do not allocate or reconstruct supporting-source provenance.
+struct Session<'a> {
+    agent_slug: &'a str,
+    compact_extra: bool,
+    entries: Vec<WireEntry>,
+    projections: Vec<Option<EmittedEntry>>,
+    session_id: Option<String>,
+    session_cwd: Option<PathBuf>,
+    session_version: Option<Value>,
+    parent_session: Option<String>,
+    header_ts: Option<i64>,
+    provider: Option<String>,
+    model_id: Option<String>,
+    header_title: Option<String>,
+    title_entry: Option<String>,
+    session_name: Option<String>,
+    labels: HashMap<String, String>,
+    header_leaf: Option<String>,
+    trace: Option<import::Trace>,
+}
+
+impl<'a> Session<'a> {
+    fn new(agent_slug: &'a str, compact_extra: bool, trace: Option<import::Trace>) -> Self {
+        Self {
+            agent_slug,
+            compact_extra,
+            entries: Vec::new(),
+            projections: Vec::new(),
+            session_id: None,
+            session_cwd: None,
+            session_version: None,
+            parent_session: None,
+            header_ts: None,
+            provider: None,
+            model_id: None,
+            header_title: None,
+            title_entry: None,
+            session_name: None,
+            labels: HashMap::new(),
+            header_leaf: None,
+            trace,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn push(&mut self, record: import::LocatedRecord) {
+        if let Some(trace) = self.trace.as_mut() {
+            trace.record(&record, self.agent_slug);
+        }
+        let val = record.value;
+        match val.get("type").and_then(Value::as_str).unwrap_or("") {
+            "session" => {
+                // Session header: metadata only, not part of the tree.
+                self.session_id = val.get("id").and_then(Value::as_str).map(String::from);
+                self.session_cwd = val.get("cwd").and_then(Value::as_str).map(PathBuf::from);
+                self.provider = val
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                self.model_id = val.get("modelId").and_then(Value::as_str).map(String::from);
+                self.header_title = val
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .filter(|t| !t.is_empty());
+                self.session_version = val.get("version").cloned();
+                // Fork/clone ancestry. Keep the parent's file name (pi file
+                // names embed the session UUID) rather than its absolute path.
+                // pi_agent_rust names the active leaf explicitly.
+                self.header_leaf = val
+                    .get("leafId")
+                    .and_then(Value::as_str)
+                    .filter(|leaf| {
+                        matches!(self.agent_slug, "pi_agent" | "bonsai") || !leaf.is_empty()
+                    })
+                    .map(String::from);
+                self.parent_session = val
+                    .get("parentSession")
+                    .or_else(|| val.get("branchedFrom"))
+                    .and_then(Value::as_str)
+                    .filter(|p| !p.is_empty())
+                    .map(|parent| {
+                        Path::new(parent)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or(parent)
+                            .to_string()
+                    });
+                if let Some(ts_val) = val.get("timestamp") {
+                    self.header_ts = super::parse_timestamp(ts_val);
                 }
-                "title" => {
-                    // omp writes standalone title lines; prefer the most recent
-                    // non-empty one over the session-header title.
-                    if let Some(title) = val
-                        .get("title")
+                return;
+            }
+            "title" => {
+                // omp writes standalone title lines; prefer the most recent
+                // non-empty one over the session-header title.
+                if let Some(title) = val
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .filter(|t| !t.is_empty())
+                {
+                    self.title_entry = Some(title);
+                }
+            }
+            "session_info" => {
+                // User-defined display name (`/name`, `--name`); the latest
+                // entry wins, as in pi's session selector.
+                self.session_name = val
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string);
+            }
+            "label" => {
+                if let Some(target) = val.get("targetId").and_then(Value::as_str) {
+                    match val
+                        .get("label")
                         .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .filter(|t| !t.is_empty())
+                        .filter(|l| !l.is_empty())
                     {
-                        title_entry = Some(title);
-                    }
-                }
-                "session_info" => {
-                    // User-defined display name (`/name`, `--name`); the latest
-                    // entry wins, as in pi's session selector.
-                    session_name = val
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|n| !n.is_empty())
-                        .map(str::to_string);
-                }
-                "label" => {
-                    if let Some(target) = val.get("targetId").and_then(Value::as_str) {
-                        match val
-                            .get("label")
-                            .and_then(Value::as_str)
-                            .filter(|l| !l.is_empty())
-                        {
-                            Some(label) => {
-                                labels.insert(target.to_string(), label.to_string());
-                            }
-                            None => {
-                                labels.remove(target);
-                            }
+                        Some(label) => {
+                            self.labels.insert(target.to_string(), label.to_string());
+                        }
+                        None => {
+                            self.labels.remove(target);
                         }
                     }
                 }
-                "model_usage" if standalone_usage_attribution(&val).is_none() => {
-                    // Unsupported/malformed billing rows have no transcript or
-                    // branch-state contribution. Do not let their ids, parents
-                    // or activeLeafId override an otherwise intact OMP history.
-                    continue;
-                }
-                _ => {}
             }
-
-            let mut entry = WireEntry {
-                id: val.get("id").and_then(Value::as_str).map(String::from),
-                value: val,
-                line: line_idx + 1,
-                file_index: this_index,
-                parent: None,
-            };
-            // Project one raw record at a time, before retaining the tree.
-            // Large stores keep content and tool arguments exactly once;
-            // media bytes and non-conversation checkpoints can be released
-            // immediately. Parent/model resolution still uses the complete
-            // tree, including forward references and abandoned branches.
-            projections.push(emit_entry(&entry));
-            if compact_extra {
-                compact::entry(&mut entry.value);
+            "model_usage" if standalone_usage_attribution(&val).is_none() => {
+                // Unsupported/malformed billing rows have no transcript or
+                // branch-state contribution. Do not let their ids, parents
+                // or activeLeafId override an otherwise intact OMP history.
+                return;
             }
-            entries.push(entry);
-        }
-    }
-
-    let tree = WireTree::build(
-        &mut entries,
-        provider.as_ref(),
-        model_id.as_ref(),
-        header_leaf.as_deref(),
-        agent_slug == "omp",
-    );
-
-    let (session_cwd, workspace_binding) =
-        session_state::workspace(session_cwd, &entries, agent_slug);
-    let total_entry_count = entries.len();
-    let active_leaf_id = tree.active_leaf.and_then(|leaf| entries[leaf].id.clone());
-
-    let mut messages = Vec::new();
-    let mut started_at = header_ts;
-    let mut ended_at: Option<i64> = None;
-    let mut system_message_count = 0_usize;
-    let mut compaction_count = 0_usize;
-    let mut off_branch_message_count = 0_usize;
-
-    for (idx, (entry, projected)) in entries.into_iter().zip(projections).enumerate() {
-        match entry.entry_type() {
-            "compaction" => compaction_count += 1,
-            "message" if entry.is_system_message() => system_message_count += 1,
             _ => {}
         }
-        let Some(mut emitted) = projected else {
-            continue;
+
+        let mut entry = WireEntry {
+            id: val.get("id").and_then(Value::as_str).map(String::from),
+            value: val,
+            line: record.line,
+            file_index: record.ordinal,
+            parent: None,
         };
-        if emitted.role == "assistant" && emitted.author.is_none() {
-            emitted.author.clone_from(&tree.model_state[idx].1);
+        // Project one raw record at a time, before retaining the tree.
+        // Large stores keep content and tool arguments exactly once;
+        // media bytes and non-conversation checkpoints can be released
+        // immediately. Parent/model resolution still uses the complete
+        // tree, including forward references and abandoned branches.
+        self.projections.push(emit_entry(&entry));
+        if self.compact_extra {
+            compact::entry(&mut entry.value);
         }
+        self.entries.push(entry);
+    }
 
-        if let Some(ts) = emitted.created_at {
-            started_at = Some(started_at.map_or(ts, |curr| curr.min(ts)));
-            ended_at = Some(ended_at.map_or(ts, |curr| curr.max(ts)));
-        }
+    #[allow(clippy::too_many_lines)]
+    fn finish(
+        self,
+        source_path: PathBuf,
+        external_id: Option<String>,
+    ) -> std::result::Result<import::Output, import::Limit> {
+        let Self {
+            agent_slug,
+            compact_extra,
+            mut entries,
+            projections,
+            session_id,
+            session_cwd,
+            session_version,
+            parent_session,
+            header_ts,
+            provider,
+            model_id,
+            header_title,
+            title_entry,
+            session_name,
+            labels,
+            header_leaf,
+            mut trace,
+        } = self;
+        let tree = WireTree::build(
+            &mut entries,
+            provider.as_ref(),
+            model_id.as_ref(),
+            header_leaf.as_deref(),
+            agent_slug == "omp",
+            trace.as_mut(),
+        );
 
-        let on_active_branch = tree.on_active_branch[idx];
-        if !on_active_branch {
-            off_branch_message_count += 1;
-        }
-        // An older compaction retained inside the newest kept range is raw
-        // history only. Shell runs marked `excludeFromContext` and failed or
-        // aborted answers never reach a model request either (pi's
-        // `convertToLlm` / pi-ai message transform drop them).
-        let message = entry.value.get("message");
-        let excluded_from_requests = message
-            .and_then(|m| m.get("excludeFromContext"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || (emitted.role == "assistant"
-                && matches!(
-                    message
-                        .and_then(|m| m.get("stopReason"))
-                        .and_then(Value::as_str),
-                    Some("aborted" | "error" | "deferred")
-                ));
-        let in_active_context = tree.in_active_context[idx]
-            && !matches!(entry.entry_type(), "usage" | "model_usage")
-            && !excluded_from_requests
-            && (entry.entry_type() != "compaction" || tree.context_compaction == Some(idx));
+        let (session_cwd, workspace_binding) =
+            session_state::workspace(session_cwd, &entries, agent_slug);
+        let total_entry_count = entries.len();
+        let active_leaf_id = tree.active_leaf.and_then(|leaf| entries[leaf].id.clone());
 
-        let mut cass = serde_json::Map::new();
-        cass.insert("entry_kind".into(), Value::from(entry.entry_type()));
-        cass.insert("source_role".into(), Value::from(emitted.source_role));
-        if let Some(id) = &entry.id {
-            cass.insert("entry_id".into(), Value::from(id.as_str()));
-        }
-        if let Some(parent_id) = entry.value.get("parentId").and_then(Value::as_str) {
-            cass.insert("parent_id".into(), Value::from(parent_id));
-        }
-        cass.insert("source_line".into(), Value::from(entry.line));
-        cass.insert("on_active_branch".into(), Value::Bool(on_active_branch));
-        cass.insert("in_active_context".into(), Value::Bool(in_active_context));
-        if let Some(edit) = tree.context_edits.get(&idx) {
-            cass.insert("context_edit".into(), Value::from(*edit));
-        }
-        if let Some(label) = entry.id.as_ref().and_then(|id| labels.get(id)) {
-            cass.insert("label".into(), Value::from(label.as_str()));
-        }
-        if emitted.role == "assistant" {
-            if let Some(model) = &emitted.author {
-                cass.insert("model".into(), Value::from(model.as_str()));
+        let mut messages = Vec::new();
+        let mut started_at = header_ts;
+        let mut ended_at: Option<i64> = None;
+        let mut system_message_count = 0_usize;
+        let mut compaction_count = 0_usize;
+        let mut off_branch_message_count = 0_usize;
+
+        for (idx, (entry, projected)) in entries.into_iter().zip(projections).enumerate() {
+            match entry.entry_type() {
+                "compaction" => compaction_count += 1,
+                "message" if entry.is_system_message() => system_message_count += 1,
+                _ => {}
             }
-            let provider = entry
-                .value
-                .pointer("/message/provider")
-                .and_then(Value::as_str)
-                .map(String::from)
-                .or_else(|| tree.model_state[idx].0.clone());
-            if let Some(provider) = provider {
-                cass.insert("provider".into(), Value::from(provider));
+            let Some(mut emitted) = projected else {
+                continue;
+            };
+            if let Some(trace) = trace.as_mut() {
+                trace.message(idx, &entry, &tree, emitted.role == "assistant")?;
             }
-        }
-        cass.extend(emitted.provenance);
-        if compact_extra {
-            cass.insert("compact_extra".into(), Value::Bool(true));
-            cass.insert(
-                "tool_call_count".into(),
-                Value::from(emitted.invocations.len()),
-            );
+            if emitted.role == "assistant" && emitted.author.is_none() {
+                emitted.author.clone_from(&tree.model_state[idx].1);
+            }
+
+            if let Some(ts) = emitted.created_at {
+                started_at = Some(started_at.map_or(ts, |curr| curr.min(ts)));
+                ended_at = Some(ended_at.map_or(ts, |curr| curr.max(ts)));
+            }
+
+            let on_active_branch = tree.on_active_branch[idx];
+            if !on_active_branch {
+                off_branch_message_count += 1;
+            }
+            // An older compaction retained inside the newest kept range is raw
+            // history only. Shell runs marked `excludeFromContext` and failed or
+            // aborted answers never reach a model request either (pi's
+            // `convertToLlm` / pi-ai message transform drop them).
+            let message = entry.value.get("message");
+            let excluded_from_requests = message
+                .and_then(|m| m.get("excludeFromContext"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || (emitted.role == "assistant"
+                    && matches!(
+                        message
+                            .and_then(|m| m.get("stopReason"))
+                            .and_then(Value::as_str),
+                        Some("aborted" | "error" | "deferred")
+                    ));
+            let in_active_context = tree.in_active_context[idx]
+                && !matches!(entry.entry_type(), "usage" | "model_usage")
+                && !excluded_from_requests
+                && (entry.entry_type() != "compaction" || tree.context_compaction == Some(idx));
+
+            let mut cass = serde_json::Map::new();
+            cass.insert("entry_kind".into(), Value::from(entry.entry_type()));
+            cass.insert("source_role".into(), Value::from(emitted.source_role));
+            if let Some(id) = &entry.id {
+                cass.insert("entry_id".into(), Value::from(id.as_str()));
+            }
+            if let Some(parent_id) = entry.value.get("parentId").and_then(Value::as_str) {
+                cass.insert("parent_id".into(), Value::from(parent_id));
+            }
+            cass.insert("source_line".into(), Value::from(entry.line));
+            cass.insert("on_active_branch".into(), Value::Bool(on_active_branch));
+            cass.insert("in_active_context".into(), Value::Bool(in_active_context));
+            if let Some(edit) = tree.context_edits.get(&idx) {
+                cass.insert("context_edit".into(), Value::from(*edit));
+            }
+            if let Some(label) = entry.id.as_ref().and_then(|id| labels.get(id)) {
+                cass.insert("label".into(), Value::from(label.as_str()));
+            }
+            if emitted.role == "assistant" {
+                if let Some(model) = &emitted.author {
+                    cass.insert("model".into(), Value::from(model.as_str()));
+                }
+                let provider = entry
+                    .value
+                    .pointer("/message/provider")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .or_else(|| tree.model_state[idx].0.clone());
+                if let Some(provider) = provider {
+                    cass.insert("provider".into(), Value::from(provider));
+                }
+            }
+            cass.extend(emitted.provenance);
+            if compact_extra {
+                cass.insert("compact_extra".into(), Value::Bool(true));
+                cass.insert(
+                    "tool_call_count".into(),
+                    Value::from(emitted.invocations.len()),
+                );
+            }
+
+            // Move each remaining record into the result instead of cloning the
+            // whole raw tree into a second payload-sized allocation.
+            let is_compaction = entry.entry_type() == "compaction";
+            let mut extra = entry.value;
+            if let Some(obj) = extra.as_object_mut() {
+                if is_compaction {
+                    obj.remove("systemMessage");
+                }
+                obj.insert("cass".to_string(), Value::Object(cass));
+            }
+
+            messages.push(NormalizedMessage {
+                idx: i64::try_from(messages.len()).unwrap_or(i64::MAX),
+                role: emitted.role,
+                author: emitted.author,
+                created_at: emitted.created_at,
+                content: emitted.content,
+                extra,
+                invocations: emitted.invocations,
+                snippets: Vec::new(),
+            });
         }
 
-        // Move each remaining record into the result instead of cloning the
-        // whole raw tree into a second payload-sized allocation.
-        let is_compaction = entry.entry_type() == "compaction";
-        let mut extra = entry.value;
-        if let Some(obj) = extra.as_object_mut() {
-            if is_compaction {
-                obj.remove("systemMessage");
-            }
-            obj.insert("cass".to_string(), Value::Object(cass));
-        }
+        // Title precedence: the user-defined session name, then an explicit omp
+        // `title` entry, then the session-header title, then the first ORIGINAL
+        // user message (never injected context or a shell command), then any
+        // message at all.
+        let is_original_user = |m: &&NormalizedMessage| {
+            m.role == "user"
+                && m.extra.pointer("/cass/source_role").and_then(Value::as_str) == Some("user")
+        };
+        let title = session_name
+            .or(title_entry)
+            .or(header_title)
+            .or_else(|| {
+                messages
+                    .iter()
+                    .find(is_original_user)
+                    .or_else(|| messages.iter().find(|m| m.role == "user"))
+                    .map(|m| first_line_truncated(&m.content))
+            })
+            .or_else(|| {
+                messages
+                    .iter()
+                    .find(|m| !m.content.trim().is_empty())
+                    .map(|m| first_line_truncated(&m.content))
+            });
 
-        messages.push(NormalizedMessage {
-            idx: i64::try_from(messages.len()).unwrap_or(i64::MAX),
-            role: emitted.role,
-            author: emitted.author,
-            created_at: emitted.created_at,
-            content: emitted.content,
-            extra,
-            invocations: emitted.invocations,
-            snippets: Vec::new(),
+        // The conversation-level selection is the ACTIVE branch's, i.e. the
+        // state at pi's current leaf.
+        let (active_provider, active_model) = tree
+            .active_leaf
+            .and_then(|leaf| tree.model_state.get(leaf).cloned())
+            .unwrap_or((provider, model_id));
+
+        let mut metadata = serde_json::json!({
+            "source": agent_slug,
+            "session_id": session_id,
+            "provider": active_provider,
+            "model_id": active_model,
+            "tree": {
+                "integrity": tree.integrity.as_str(),
+                "total_entry_count": total_entry_count,
+                "active_branch_entry_count": tree.active_branch_len,
+                "branch_leaf_count": tree.branch_leaf_count,
+                "off_branch_message_count": off_branch_message_count,
+                "active_leaf_id": active_leaf_id,
+                "active_leaf_source": tree.active_leaf_source,
+                "active_context": "compaction_and_context_edit_aware",
+            },
         });
-    }
+        if let Some(meta) = metadata.as_object_mut() {
+            if let Some(binding) = workspace_binding {
+                meta.insert("workspace_binding".into(), binding);
+            }
+            if let Some(version) = session_version {
+                meta.insert("session_version".into(), version);
+            }
+            if let Some(parent) = parent_session {
+                meta.insert("parent_session".into(), Value::from(parent));
+            }
+            if compaction_count > 0 {
+                meta.insert("compaction_count".into(), Value::from(compaction_count));
+            }
+            if system_message_count > 0 {
+                meta.insert(
+                    "system_message_count".into(),
+                    Value::from(system_message_count),
+                );
+            }
+        }
 
-    if messages.is_empty() {
-        return Ok(None);
-    }
-
-    // Title precedence: the user-defined session name, then an explicit omp
-    // `title` entry, then the session-header title, then the first ORIGINAL
-    // user message (never injected context or a shell command), then any
-    // message at all.
-    let is_original_user = |m: &&NormalizedMessage| {
-        m.role == "user"
-            && m.extra.pointer("/cass/source_role").and_then(Value::as_str) == Some("user")
-    };
-    let title = session_name
-        .or(title_entry)
-        .or(header_title)
-        .or_else(|| {
-            messages
-                .iter()
-                .find(is_original_user)
-                .or_else(|| messages.iter().find(|m| m.role == "user"))
-                .map(|m| first_line_truncated(&m.content))
+        Ok(import::Output {
+            conversation: NormalizedConversation {
+                agent_slug: agent_slug.to_string(),
+                external_id,
+                title,
+                workspace: session_cwd,
+                source_path,
+                started_at,
+                ended_at,
+                metadata,
+                messages,
+            },
+            integrity_source: trace.as_ref().and_then(|trace| trace.integrity),
+            origins: trace.map(import::Trace::finish).unwrap_or_default(),
         })
-        .or_else(|| {
-            messages
-                .iter()
-                .find(|m| !m.content.trim().is_empty())
-                .map(|m| first_line_truncated(&m.content))
-        });
-
-    // The conversation-level selection is the ACTIVE branch's, i.e. the
-    // state at pi's current leaf.
-    let (active_provider, active_model) = tree
-        .active_leaf
-        .and_then(|leaf| tree.model_state.get(leaf).cloned())
-        .unwrap_or((provider, model_id));
-
-    let mut metadata = serde_json::json!({
-        "source": agent_slug,
-        "session_id": session_id,
-        "provider": active_provider,
-        "model_id": active_model,
-        "tree": {
-            "integrity": tree.integrity.as_str(),
-            "total_entry_count": total_entry_count,
-            "active_branch_entry_count": tree.active_branch_len,
-            "branch_leaf_count": tree.branch_leaf_count,
-            "off_branch_message_count": off_branch_message_count,
-            "active_leaf_id": active_leaf_id,
-            "active_leaf_source": tree.active_leaf_source,
-            "active_context": "compaction_and_context_edit_aware",
-        },
-    });
-    if let Some(meta) = metadata.as_object_mut() {
-        if let Some(binding) = workspace_binding {
-            meta.insert("workspace_binding".into(), binding);
-        }
-        if let Some(version) = session_version {
-            meta.insert("session_version".into(), version);
-        }
-        if let Some(parent) = parent_session {
-            meta.insert("parent_session".into(), Value::from(parent));
-        }
-        if compaction_count > 0 {
-            meta.insert("compaction_count".into(), Value::from(compaction_count));
-        }
-        if system_message_count > 0 {
-            meta.insert(
-                "system_message_count".into(),
-                Value::from(system_message_count),
-            );
-        }
     }
-
-    Ok(Some(NormalizedConversation {
-        agent_slug: agent_slug.to_string(),
-        external_id,
-        title,
-        workspace: session_cwd,
-        source_path,
-        started_at,
-        ended_at,
-        metadata,
-        messages,
-    }))
 }
 
 /// `pi_agent_rust` SQLite session files (`<timestamp>_<uuid>.sqlite`) under a

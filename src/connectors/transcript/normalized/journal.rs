@@ -425,7 +425,7 @@ fn finish(
 /// Poll committed lines from one append generation with native session state.
 ///
 /// Supported profiles are Claude project logs, Claude SDK captures and Codex
-/// exec stdout. Native rollout archives require immutable snapshot import.
+/// exec stdout. Retrospective native archives require immutable snapshot import.
 /// Temporary EOF never finalizes SDK sessions or unfinished exec items; native
 /// terminal records still do. Incomplete JSON/UTF-8 tails remain pending until
 /// their newline arrives. Source/native budgets remain cumulative across polls.

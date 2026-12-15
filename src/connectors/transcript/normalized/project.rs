@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use super::{
     NativeTranscriptFormat, NormalizedGapKind, NormalizedImportOptions, codex_exec, codex_rollout,
+    pi_archive,
 };
 use crate::connectors::claude_code::import::{
     ProjectionLimit as ClaudeLimit, Projector as ClaudeProjector,
@@ -97,11 +98,15 @@ pub(super) enum Projector {
     },
     Codex(codex_exec::Projector),
     CodexRollout(codex_rollout::Projector),
+    PiArchive(pi_archive::Projector),
 }
 
 impl Projector {
     pub fn new(options: NormalizedImportOptions) -> Self {
         match options.format {
+            NativeTranscriptFormat::PiAgent | NativeTranscriptFormat::OhMyPi => {
+                Self::PiArchive(pi_archive::Projector::new(options))
+            }
             NativeTranscriptFormat::CodexRollout => {
                 Self::CodexRollout(codex_rollout::Projector::new(options))
             }
@@ -131,12 +136,16 @@ impl Projector {
         source: &TranscriptSource,
         framing: &TranscriptCursor,
     ) -> Result<()> {
-        if let (Self::CodexRollout(inner), NativeTranscriptFormat::CodexRollout) =
-            (self, options.format)
-        {
-            return inner.validate_resume(options, source, framing);
+        match (self, options.format) {
+            (Self::CodexRollout(inner), NativeTranscriptFormat::CodexRollout) => {
+                inner.validate_resume(options, source, framing)
+            }
+            (
+                Self::PiArchive(inner),
+                NativeTranscriptFormat::PiAgent | NativeTranscriptFormat::OhMyPi,
+            ) => inner.validate_resume(options, source, framing),
+            _ => self.validate_live_resume(options),
         }
-        self.validate_live_resume(options)
     }
 
     /// Forward-only profiles can retain native state across an append poll.
@@ -172,6 +181,7 @@ impl Projector {
         let mut projections = match self {
             Self::Codex(inner) => inner.project(record, max_messages),
             Self::CodexRollout(inner) => inner.project(record),
+            Self::PiArchive(inner) => inner.project(record),
             Self::Claude {
                 inner, per_record, ..
             } => {
@@ -217,7 +227,8 @@ impl Projector {
             Self::Claude { .. } => Vec::new(),
             Self::Codex(inner) => inner.finish(max_messages),
             Self::CodexRollout(inner) if reached_eof => inner.finish(max_messages),
-            Self::CodexRollout(_) => Vec::new(),
+            Self::PiArchive(inner) if reached_eof => inner.finish(max_messages),
+            Self::CodexRollout(_) | Self::PiArchive(_) => Vec::new(),
         }
     }
 
@@ -227,7 +238,7 @@ impl Projector {
     ) -> Vec<(Option<String>, &'static str)> {
         match self {
             Self::Codex(inner) => inner.unfinished_capture(),
-            Self::CodexRollout(_) => Vec::new(),
+            Self::CodexRollout(_) | Self::PiArchive(_) => Vec::new(),
             Self::Claude {
                 inner,
                 stream: true,

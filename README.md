@@ -1506,14 +1506,16 @@ fill a gap where directory enumeration was limited.
 `transcript::normalized` connects the bounded import reader to native message
 projectors. Select the wire format with `NativeTranscriptFormat`:
 
-| Profile | Input | Completion requirements |
-| --- | --- | --- |
-| `ClaudeCodeProject` (default) | Claude project JSONL | Complete coverage of the selected snapshot |
-| `ClaudeCodeStream` | Claude SDK stream-json capture | Matching terminal results for initialized sessions |
-| `CodexExec` | Captured `codex exec --json` stdout | Terminal turns and completed non-plan items |
-| `CodexRollout` | Native Codex rollout JSONL | Canonical history reconstructed at actual snapshot EOF |
+| Profile | Source provider | Input | Completion requirements |
+| --- | --- | --- | --- |
+| `ClaudeCodeProject` (default) | `claude_code` | Claude project JSONL | Complete coverage of the selected snapshot |
+| `ClaudeCodeStream` | `claude_code` | Claude SDK stream-json capture | Matching terminal results for initialized sessions |
+| `CodexExec` | `codex` | Captured `codex exec --json` stdout | Terminal turns and completed non-plan items |
+| `CodexRollout` | `codex` | Native Codex rollout JSONL | Canonical history reconstructed at actual snapshot EOF |
+| `PiAgent` | `pi_agent` | Pi native session JSONL | Archive tree reconstructed at actual snapshot EOF |
+| `OhMyPi` | `omp` | Oh My Pi native session JSONL | Archive tree reconstructed at actual snapshot EOF |
 
-For native project logs and rollouts, a complete snapshot does not mean the
+For native project logs and archives, a complete snapshot does not mean the
 agent's live session has ended.
 
 ```rust
@@ -1656,6 +1658,56 @@ reconstruction. Exhausting these bounds yields `Limited` with `ItemLimit` or
 continuation. A read failure before EOF also leaves that private history
 undelivered. Source-wide and per-record message budgets still apply to final
 output. Unknown or malformed native data remains visible through explicit gaps.
+
+#### Native Pi and OMP archives
+
+Select `PiAgent` with source provider `pi_agent`, or `OhMyPi` with provider `omp`,
+for one caller-selected native JSONL session snapshot. These profiles share the
+Pi/OMP scanners' tree and message parser. Session header versions 1 through 3 are
+supported, along with older headers that omit the version.
+
+Canonical messages and control observations wait for actual snapshot EOF.
+Forward parent references, later model changes, saved leaf selection, compaction,
+context edits and labels can affect earlier entries. A page boundary retains the
+private reconstruction in its cursor; it never publishes an interim tree. A
+read failure or hard framing/native-state limit before EOF leaves that history
+undelivered. Header-only archives are valid. Readable archives without a session
+header use a source-local session and report `IncompleteCapture`.
+
+Every archived branch remains available in source order. Each message's
+`extra.cass.on_active_branch` and `extra.cass.in_active_context` describe the
+reconstructed selection and context; model and provider attribution follow that
+entry's own ancestry. An empty Pi saved `leafId`, or an OMP null `activeLeafId`,
+selects an empty active context without removing archived messages. Native tool
+calls/results, summaries, custom messages and bounded media descriptors use the
+same projection as scanning. Standalone `usage`/`model_usage` and empty billed
+assistant replies retain their own reported counters, including zero usage.
+
+Messages keep the exact primary record ID, byte span, physical line and original
+parsed-record ordinal. `ImportedMessage.supporting_records` identifies additional
+header, branch selection, parent, model, compaction, context-edit, label and saved
+workspace records used in reconstruction. Source positions distinguish repeated
+content and recovered records on the same physical line; native entry IDs do not
+replace those replay keys. Conversation conversion preserves the supporting keys.
+
+The same `max_native_items`, `max_native_bytes` and `max_provenance_links` bounds
+used by native Codex rollouts apply across the entire Pi/OMP snapshot, including
+resumed pages. Source-wide and per-record message budgets still govern final
+delivery. Diagnostics are bounded and do not copy rejected payloads. Conflicting
+session headers, future versions and unknown or damaged structural controls
+withhold canonical reconstruction and report explicit gaps. Readable partial
+content remains usable with gaps. Malformed `model_usage` rows that the shared
+parser discards cannot redirect the tree or discard unrelated readable turns.
+
+Damaged parent links report a gap alongside the native parser's linear fallback.
+Invalid saved workspace bindings also remain explicit gaps. Native `cwd` and
+workdir controls are observations: the caller-selected workspace stays
+authoritative, and imported content retains `ObserveOnly` authority.
+
+These profiles read native session JSONL only. SQLite containers, Pi's
+`native_v2` Session Store V2 sidecars, Pi durable-harness commit logs and Bonsai
+v4 transaction archives require their separate format handlers; selecting
+`PiAgent` or `OhMyPi` does not enable those storage formats.
 
 #### Shared provenance and delivery
 
@@ -1948,10 +2000,11 @@ covers the final `PollEnd` callback, including native hard-limit receipts. Choos
 a new generation after rotation or rewriting previously accepted bytes. Immutable
 snapshot imports and their cursors retain their existing revision-bound contract.
 
-`CodexRollout` is rejected before source access by these live APIs. Later native
-rollout records can revise earlier usage, reconcile duplicate messages or change
-rollback history. Import those archives through the immutable normalized snapshot
-or page APIs, where reconstruction waits for the selected snapshot's actual EOF.
+`CodexRollout`, `PiAgent` and `OhMyPi` are rejected before source access by these
+live APIs. Later native archive records can revise earlier usage, reconcile
+duplicate messages or change rollback, branch and context membership. Import
+those archives through the immutable normalized snapshot or page APIs, where
+reconstruction waits for the selected snapshot's actual EOF.
 
 ### Feature flags
 

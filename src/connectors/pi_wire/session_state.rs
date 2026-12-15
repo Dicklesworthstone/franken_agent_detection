@@ -14,6 +14,13 @@ use super::WireEntry;
 const BINDING_PREFIX: &str = "pi.session.workdir.";
 const BINDING_TYPE: &str = "pi.session.workdir.v1";
 
+pub(super) fn is_binding_entry(value: &Value) -> bool {
+    value["type"] == "custom"
+        && value["customType"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with(BINDING_PREFIX))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WorkdirBinding {
@@ -52,14 +59,11 @@ pub(super) fn workspace(
     if agent_slug != "pi_agent" {
         return (header, None);
     }
-    let Some(entry) = entries.iter().rev().find(|entry| {
-        entry.entry_type() == "custom"
-            && entry
-                .value
-                .get("customType")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| kind.starts_with(BINDING_PREFIX))
-    }) else {
+    let Some(entry) = entries
+        .iter()
+        .rev()
+        .find(|entry| is_binding_entry(&entry.value))
+    else {
         return (header, None);
     };
     let kind = entry.value["customType"].as_str().unwrap_or_default();

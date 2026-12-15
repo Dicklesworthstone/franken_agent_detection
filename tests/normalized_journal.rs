@@ -23,13 +23,12 @@ fn source(format: NativeTranscriptFormat) -> JournalSource {
             source_id: "selected-live-log".into(),
             principal_id: "archive-owner".into(),
             generation: "append-generation-1".into(),
-            provider: if matches!(
-                format,
-                NativeTranscriptFormat::CodexExec | NativeTranscriptFormat::CodexRollout
-            ) {
-                "codex"
-            } else {
-                "claude_code"
+            provider: match format {
+                NativeTranscriptFormat::CodexExec | NativeTranscriptFormat::CodexRollout => "codex",
+                NativeTranscriptFormat::PiAgent => "pi_agent",
+                NativeTranscriptFormat::OhMyPi => "omp",
+                NativeTranscriptFormat::ClaudeCodeProject
+                | NativeTranscriptFormat::ClaudeCodeStream => "claude_code",
             }
             .into(),
             provider_version: "producer-contract-fixture-1".into(),
@@ -467,7 +466,10 @@ fn sdk_interleaving_terminal_dedup_and_reinitialization_survive_live_polls() {
         events.messages[0].message.extra["source"],
         "claude_structured_output"
     );
-    assert_eq!(events.messages[0].message.author.as_deref(), Some("model-c"));
+    assert_eq!(
+        events.messages[0].message.author.as_deref(),
+        Some("model-c")
+    );
     assert_eq!(events.messages[0].message.idx, 3);
     assert_eq!(fourth.outcome.messages_emitted, 6);
 }
@@ -1109,7 +1111,7 @@ impl Seek for NeverRead {
 
 #[test]
 fn unsupported_snapshot_profiles_and_unterminated_record_policy_fail_before_source_access() {
-    for case in 0..6 {
+    for case in 0..8 {
         let mut settings = project_options(10);
         let mut selected = source(NativeTranscriptFormat::ClaudeCodeProject);
         match case {
@@ -1121,7 +1123,17 @@ fn unsupported_snapshot_profiles_and_unterminated_record_policy_fail_before_sour
             2 => settings.lines_per_poll = 0,
             3 => settings.import.transcript.limits.max_sources = 0,
             4 => selected.identity.generation.clear(),
-            _ => settings.import.max_messages = u64::MAX,
+            5 => settings.import.max_messages = u64::MAX,
+            6 | 7 => {
+                let format = if case == 6 {
+                    NativeTranscriptFormat::PiAgent
+                } else {
+                    NativeTranscriptFormat::OhMyPi
+                };
+                settings.import.format = format;
+                selected = source(format);
+            }
+            _ => unreachable!(),
         }
         assert!(
             poll_normalized_jsonl_journal(

@@ -18,6 +18,11 @@ pub(super) struct Attachment {
     pub metadata: Value,
 }
 
+/// Match the shared native descriptor contract without opening recorded media.
+pub(in crate::connectors) fn supported(block: &Value) -> bool {
+    image(block).is_some() || media(block).is_some()
+}
+
 fn attachment_mime<'a>(value: &'a Value, kinds: &[&str]) -> Option<&'a str> {
     let mime = value.get("mimeType")?.as_str()?.trim();
     let (kind, subtype) = mime.split_once('/')?;
