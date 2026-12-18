@@ -27,13 +27,34 @@
 //!   `provider` + `modelId`); either spelling updates the tracked model.
 
 use super::jsonl::parse_jsonl_line;
-use super::utils::{dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, read_capped};
+use super::utils::{
+    MAX_SCAN_FILE_BYTES, dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded,
+    read_capped_with_limit,
+};
 use crate::types::{NormalizedConversation, NormalizedMessage};
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use walkdir::WalkDir;
+
+/// Largest pi-family JSONL session (Pi and Oh My Pi) the parser reads into
+/// memory. It defaults to the shared 100 MiB scan cap; an embedder that admits
+/// larger sessions (cass: `CASS_PI_MAX_SOURCE_BYTES`) raises it.
+static SOURCE_BYTE_BUDGET: AtomicU64 = AtomicU64::new(MAX_SCAN_FILE_BYTES);
+
+/// Set the largest pi-family JSONL session (bytes) the parser admits,
+/// process-wide. Values below one byte are treated as one byte.
+pub fn set_pi_family_source_byte_budget(bytes: u64) {
+    SOURCE_BYTE_BUDGET.store(bytes.max(1), Ordering::Relaxed);
+}
+
+/// The current pi-family JSONL session admission budget (bytes).
+#[must_use]
+pub fn pi_family_source_byte_budget() -> u64 {
+    SOURCE_BYTE_BUDGET.load(Ordering::Relaxed)
+}
 
 /// The sessions directory under a pi-family agent home, or the home itself
 /// when no `sessions/` child exists (older layouts scanned the home directly).
@@ -829,14 +850,15 @@ pub fn parse_session_file(
         });
 
     // Session transcripts are append-only logs that grow without bound;
-    // enforce the project's 100MB scan cap (chatgpt policy) instead of
-    // reading an arbitrarily large file into memory.
-    let content = match read_capped(&source_path) {
+    // enforce the admission budget (100 MiB unless the embedder raised it)
+    // instead of reading an arbitrarily large file into memory.
+    let content = match read_capped_with_limit(&source_path, pi_family_source_byte_budget()) {
         Ok(Some(content)) => content,
         Ok(None) => {
             tracing::debug!(
                 path = %source_path.display(),
-                "{agent_slug}: skipping session over the scan size cap"
+                budget = pi_family_source_byte_budget(),
+                "{agent_slug}: skipping session over the source byte budget"
             );
             return None;
         }

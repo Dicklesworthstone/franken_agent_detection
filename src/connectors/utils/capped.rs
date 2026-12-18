@@ -7,17 +7,18 @@ use std::path::Path;
 use super::MAX_SCAN_FILE_BYTES;
 
 pub(super) fn read_capped(path: &Path) -> io::Result<Option<String>> {
+    read_capped_with_limit(path, MAX_SCAN_FILE_BYTES)
+}
+
+pub(super) fn read_capped_with_limit(path: &Path, limit: u64) -> io::Result<Option<String>> {
     let file = File::open(path)?;
     // Inspect the opened object, not a potentially replaced pathname. Metadata
     // is only an optimization: the reader below enforces the limit even when
     // metadata fails, underreports size, or the file grows after this check.
-    if file
-        .metadata()
-        .is_ok_and(|metadata| metadata.len() > MAX_SCAN_FILE_BYTES)
-    {
+    if file.metadata().is_ok_and(|metadata| metadata.len() > limit) {
         return Ok(None);
     }
-    read_limited(file, MAX_SCAN_FILE_BYTES)
+    read_limited(file, limit)
 }
 
 fn read_limited(reader: impl Read, limit: u64) -> io::Result<Option<String>> {

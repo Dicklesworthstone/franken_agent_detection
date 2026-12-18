@@ -179,6 +179,12 @@ pub(crate) fn read_capped(path: &Path) -> std::io::Result<Option<String>> {
     capped::read_capped(path)
 }
 
+/// [`read_capped`] under a caller-supplied byte budget, for connectors whose
+/// embedder may admit larger sources (cass: `CASS_PI_MAX_SOURCE_BYTES`).
+pub(crate) fn read_capped_with_limit(path: &Path, limit: u64) -> std::io::Result<Option<String>> {
+    capped::read_capped_with_limit(path, limit)
+}
+
 /// True when a user message is harness-injected context rather than a
 /// human-authored prompt (`# AGENTS.md instructions …`,
 /// `<environment_context>`, `<session_context>`, `<user_instructions>`).
@@ -722,6 +728,29 @@ mod tests {
         file.set_len(MAX_SCAN_FILE_BYTES + 1).unwrap();
         drop(file);
         assert!(read_capped(&big).unwrap().is_none());
+    }
+
+    #[test]
+    fn read_capped_with_limit_admits_exactly_its_own_budget() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, "0123456789").unwrap();
+        assert!(read_capped_with_limit(&path, 9).unwrap().is_none());
+        assert_eq!(
+            read_capped_with_limit(&path, 10).unwrap().as_deref(),
+            Some("0123456789")
+        );
+
+        // A budget above the shared cap admits a file the default refuses.
+        let big = dir.path().join("big.jsonl");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(MAX_SCAN_FILE_BYTES + 1).unwrap();
+        drop(file);
+        assert!(read_capped(&big).unwrap().is_none());
+        let admitted = read_capped_with_limit(&big, MAX_SCAN_FILE_BYTES + 1)
+            .unwrap()
+            .expect("raised budget admits the sparse file");
+        assert_eq!(admitted.len() as u64, MAX_SCAN_FILE_BYTES + 1);
     }
 
     #[test]
