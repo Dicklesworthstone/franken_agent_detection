@@ -19,7 +19,7 @@
     clippy::missing_const_for_fn
 )]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -36,6 +36,23 @@ use crate::types::{
 };
 
 pub struct HermesConnector;
+
+/// Digest of everything one session's conversation is built from. See
+/// [`HermesConnector::read_store`].
+pub type HermesSessionDigest = [u8; 16];
+
+/// One read of a Hermes store. See [`HermesConnector::read_store`].
+#[derive(Debug)]
+pub struct HermesStoreRead {
+    /// The sessions the host did not already hold, parsed.
+    pub conversations: Vec<NormalizedConversation>,
+    /// Every session's digest, sorted, for the host to pass as `known` on its
+    /// next read. `None` when this store's schema cannot show that a message
+    /// was rewritten in place; every session was then parsed.
+    pub digests: Option<Vec<HermesSessionDigest>>,
+    /// Sessions left unparsed because their digest was in `known`.
+    pub reused: usize,
+}
 
 impl Default for HermesConnector {
     fn default() -> Self {
@@ -134,11 +151,28 @@ impl HermesConnector {
             .collect()
     }
 
+    /// Read one store, parsing only the sessions whose digest is not in `known`.
+    ///
+    /// Unlike [`Connector::scan`], a store that cannot be read is an error, so
+    /// a host never mistakes a failed read for an empty store. The digests are
+    /// taken before any message is read: a write during the read leaves the
+    /// session it touched looking changed next time, never unchanged.
+    ///
+    /// # Errors
+    /// If the database cannot be opened or a session cannot be read.
+    pub fn read_store(
+        database: &Path,
+        known: &HashSet<HermesSessionDigest>,
+    ) -> Result<HermesStoreRead> {
+        Self::read_sessions(database, None, Some(known))
+    }
+
     /// Extract sessions from the Hermes SQLite database.
-    fn extract_from_sqlite(
+    fn read_sessions(
         db_path: &Path,
         since_ts: Option<i64>,
-    ) -> Result<Vec<NormalizedConversation>> {
+        known: Option<&HashSet<HermesSessionDigest>>,
+    ) -> Result<HermesStoreRead> {
         let conn = open_with_flags(
             db_path.to_string_lossy().as_ref(),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -148,38 +182,39 @@ impl HermesConnector {
         conn.execute("PRAGMA busy_timeout = 5000;")
             .with_context(|| "failed to set busy_timeout")?;
 
-        let sessions: Vec<HermesSession> = conn
-            .query_map_collect(
-                "SELECT id, source, model, title, parent_session_id, \
-                        started_at, ended_at, end_reason, \
-                        message_count, tool_call_count, input_tokens, output_tokens \
-                 FROM sessions",
-                params![],
-                |row| {
-                    Ok(HermesSession {
-                        id: row.get_typed(0)?,
-                        source: row.get_typed(1)?,
-                        model: row.get_typed(2)?,
-                        title: row.get_typed(3)?,
-                        parent_session_id: row.get_typed(4)?,
-                        started_at: row.get_typed(5)?,
-                        ended_at: row.get_typed(6)?,
-                        end_reason: row.get_typed(7)?,
-                        message_count: row.get_typed(8)?,
-                        tool_call_count: row.get_typed(9)?,
-                        input_tokens: row.get_typed(10)?,
-                        output_tokens: row.get_typed(11)?,
-                    })
-                },
-            )
-            .with_context(|| "failed to query Hermes sessions")?;
+        // Before the sessions and messages themselves; see `read_store`.
+        let transcripts = known.and_then(|_| {
+            transcript_states(&conn)
+                .inspect_err(|error| {
+                    tracing::debug!(
+                        "hermes sqlite: reading every session in {}: {error:#}",
+                        db_path.display()
+                    );
+                })
+                .ok()
+        });
+        let mut digests = transcripts.is_some().then(Vec::new);
+        let mut reused = 0;
 
         let mut convs = Vec::new();
         let mut seen_ids = HashSet::new();
 
-        for session in sessions {
+        for session in Self::load_sessions(&conn)? {
             if !seen_ids.insert(session.id.clone()) {
                 continue;
+            }
+
+            // A session created since the states were taken has none: parse it,
+            // and leave it out of the digests so the next read does too.
+            if let (Some(transcripts), Some(digests)) = (&transcripts, &mut digests)
+                && let Some(transcript) = transcripts.get(&session.id)
+            {
+                let digest = session_digest(db_path, &session, transcript);
+                digests.push(digest);
+                if known.is_some_and(|known| known.contains(&digest)) {
+                    reused += 1;
+                    continue;
+                }
             }
 
             let started_ms = session.started_at.and_then(real_to_millis);
@@ -237,7 +272,41 @@ impl HermesConnector {
             });
         }
 
-        Ok(convs)
+        if let Some(digests) = &mut digests {
+            digests.sort_unstable();
+        }
+        Ok(HermesStoreRead {
+            conversations: convs,
+            digests,
+            reused,
+        })
+    }
+
+    fn load_sessions(conn: &Connection) -> Result<Vec<HermesSession>> {
+        conn.query_map_collect(
+            "SELECT id, source, model, title, parent_session_id, \
+                    started_at, ended_at, end_reason, \
+                    message_count, tool_call_count, input_tokens, output_tokens \
+             FROM sessions",
+            params![],
+            |row| {
+                Ok(HermesSession {
+                    id: row.get_typed(0)?,
+                    source: row.get_typed(1)?,
+                    model: row.get_typed(2)?,
+                    title: row.get_typed(3)?,
+                    parent_session_id: row.get_typed(4)?,
+                    started_at: row.get_typed(5)?,
+                    ended_at: row.get_typed(6)?,
+                    end_reason: row.get_typed(7)?,
+                    message_count: row.get_typed(8)?,
+                    tool_call_count: row.get_typed(9)?,
+                    input_tokens: row.get_typed(10)?,
+                    output_tokens: row.get_typed(11)?,
+                })
+            },
+        )
+        .with_context(|| "failed to query Hermes sessions")
     }
 
     /// Load and normalize messages for a session.
@@ -405,14 +474,14 @@ impl Connector for HermesConnector {
             if !db.exists() {
                 continue;
             }
-            match Self::extract_from_sqlite(&db, ctx.since_ts) {
-                Ok(db_convs) => {
+            match Self::read_sessions(&db, ctx.since_ts, None) {
+                Ok(read) => {
                     tracing::debug!(
                         "hermes sqlite: found {} sessions in {}",
-                        db_convs.len(),
+                        read.conversations.len(),
                         db.display()
                     );
-                    convs.extend(db_convs);
+                    convs.extend(read.conversations);
                 }
                 Err(e) => {
                     tracing::debug!("hermes sqlite: failed to read {}: {e}", db.display());
@@ -457,9 +526,125 @@ struct HermesMessage {
     timestamp: Option<f64>,
 }
 
+/// What shows that a session's messages changed, without reading them.
+struct TranscriptState {
+    revision: i64,
+    /// Absent for a session with no messages.
+    messages: Option<MessageTotals>,
+}
+
+struct MessageTotals {
+    count: i64,
+    last_id: i64,
+    first_at: Option<f64>,
+    last_at: Option<f64>,
+    timestamps: Option<f64>,
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Read every session's [`TranscriptState`], or fail if this store cannot show
+/// that a message was rewritten in place.
+///
+/// An added or deleted message moves its session's row count or highest id
+/// (`AUTOINCREMENT` never reuses one). A rewrite moves neither: Hermes counts
+/// those in `sessions.transcript_revision`, through a trigger on every message
+/// column read here except the timestamp, whose total is taken instead. Hermes
+/// adds the column before the trigger, so the column alone proves nothing.
+fn transcript_states(conn: &Connection) -> Result<HashMap<String, TranscriptState>> {
+    let triggers: Vec<String> = conn
+        .query_map_collect(
+            "SELECT name FROM sqlite_master \
+             WHERE type = 'trigger' AND name = 'messages_transcript_revision_update'",
+            params![],
+            |row| row.get_typed(0),
+        )
+        .context("failed to query Hermes triggers")?;
+    anyhow::ensure!(
+        !triggers.is_empty(),
+        "this Hermes schema does not count rewritten messages"
+    );
+    let revisions: Vec<(String, i64)> = conn
+        .query_map_collect(
+            "SELECT id, transcript_revision FROM sessions",
+            params![],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+        )
+        .context("failed to query Hermes transcript revisions")?;
+    let mut totals: HashMap<String, MessageTotals> = conn
+        .query_map_collect(
+            "SELECT session_id, COUNT(*), MAX(id), \
+                    MIN(timestamp), MAX(timestamp), SUM(timestamp) \
+             FROM messages GROUP BY session_id",
+            params![],
+            |row| {
+                Ok((
+                    row.get_typed(0)?,
+                    MessageTotals {
+                        count: row.get_typed(1)?,
+                        last_id: row.get_typed(2)?,
+                        first_at: row.get_typed(3)?,
+                        last_at: row.get_typed(4)?,
+                        timestamps: row.get_typed(5)?,
+                    },
+                ))
+            },
+        )
+        .context("failed to query Hermes message totals")?
+        .into_iter()
+        .collect();
+    Ok(revisions
+        .into_iter()
+        .map(|(id, revision)| {
+            let messages = totals.remove(&id);
+            (id, TranscriptState { revision, messages })
+        })
+        .collect())
+}
+
+/// Digest the database path and every session column that reaches the
+/// conversation, with the state of its messages.
+fn session_digest(
+    db_path: &Path,
+    session: &HermesSession,
+    transcript: &TranscriptState,
+) -> HermesSessionDigest {
+    let messages = transcript.messages.as_ref().map(|totals| {
+        serde_json::json!([
+            totals.count,
+            totals.last_id,
+            totals.first_at,
+            totals.last_at,
+            totals.timestamps,
+        ])
+    });
+    let fields = serde_json::json!([
+        session.id,
+        session.source,
+        session.model,
+        session.title,
+        session.parent_session_id,
+        session.started_at,
+        session.ended_at,
+        session.end_reason,
+        session.message_count,
+        session.tool_call_count,
+        session.input_tokens,
+        session.output_tokens,
+        transcript.revision,
+        messages,
+    ]);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(db_path.as_os_str().as_encoded_bytes());
+    // A path cannot hold a NUL, so the two parts cannot run together.
+    hasher.update(&[0]);
+    hasher.update(fields.to_string().as_bytes());
+    let mut digest = HermesSessionDigest::default();
+    hasher.finalize_xof().fill(&mut digest);
+    digest
+}
 
 /// Convert a REAL unix timestamp (seconds, possibly fractional) to milliseconds.
 fn real_to_millis(val: f64) -> Option<i64> {
@@ -586,6 +771,124 @@ mod tests {
         // Hermes derives per-session source paths as <db>/<external_id>.
         assert_eq!(convs[0].source_path, db_path.join("sess-scope"));
     }
+
+    /// A store as Hermes writes it: `a` holds two messages, `b` one, and
+    /// `empty` none.
+    fn revisioned_store(path: &Path) -> Connection {
+        let conn = Connection::open(path.to_string_lossy().as_ref()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, source TEXT, model TEXT, title TEXT,
+                parent_session_id TEXT, started_at REAL, ended_at REAL, end_reason TEXT,
+                message_count INTEGER, tool_call_count INTEGER,
+                input_tokens INTEGER, output_tokens INTEGER,
+                transcript_revision INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT,
+                content TEXT, tool_calls TEXT, tool_name TEXT, tool_call_id TEXT,
+                reasoning TEXT, timestamp REAL
+            );
+            CREATE TRIGGER messages_transcript_revision_update
+            AFTER UPDATE OF role, content, tool_calls, tool_call_id, tool_name, reasoning
+            ON messages
+            BEGIN
+                UPDATE sessions SET transcript_revision = transcript_revision + 1
+                WHERE id = new.session_id;
+            END;
+            INSERT INTO sessions (id, title, started_at) VALUES
+                ('a', 'First', 1700000000.0),
+                ('b', 'Second', 1700000100.0),
+                ('empty', NULL, 1700000200.0);
+            INSERT INTO messages (session_id, role, content, timestamp) VALUES
+                ('a', 'user', 'alpha one', 1700000001.0),
+                ('a', 'assistant', 'alpha two', 1700000002.0),
+                ('b', 'user', 'beta one', 1700000101.0);",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// The ids parsed, the number reused, and the digests for the next read.
+    fn read(
+        path: &Path,
+        known: &HashSet<HermesSessionDigest>,
+    ) -> (Vec<String>, usize, HashSet<HermesSessionDigest>) {
+        let read = HermesConnector::read_store(path, known).unwrap();
+        let mut parsed: Vec<_> = read
+            .conversations
+            .into_iter()
+            .map(|conversation| conversation.external_id.unwrap())
+            .collect();
+        parsed.sort();
+        let digests = read.digests.expect("this schema supports reuse");
+        (parsed, read.reused, digests.into_iter().collect())
+    }
+
+    #[test]
+    fn read_store_parses_only_the_sessions_that_changed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("state.db");
+        let conn = revisioned_store(&path);
+
+        let (parsed, reused, mut known) = read(&path, &HashSet::new());
+        assert_eq!((parsed, reused), (vec!["a".to_owned(), "b".to_owned()], 0));
+        assert_eq!(known.len(), 3);
+        assert_eq!(read(&path, &known), (Vec::new(), 3, known.clone()));
+
+        // Each of these changes session `a`, and the next read must see it.
+        for change in [
+            "INSERT INTO messages (session_id, role, content, timestamp) \
+             VALUES ('a', 'user', 'alpha three', 1700000003.0)",
+            "DELETE FROM messages WHERE content = 'alpha two'",
+            "UPDATE messages SET content = 'redacted' WHERE content = 'alpha one'",
+            "UPDATE messages SET timestamp = 1700000002.5 WHERE content = 'redacted'",
+            "UPDATE sessions SET title = 'Renamed' WHERE id = 'a'",
+            "UPDATE sessions SET ended_at = 1700000050.0 WHERE id = 'a'",
+        ] {
+            conn.execute(change).unwrap();
+            let (parsed, reused, digests) = read(&path, &known);
+            assert_eq!((parsed, reused), (vec!["a".to_owned()], 2), "{change}");
+            known = digests;
+        }
+
+        // A deleted session is simply gone from the next set of digests.
+        conn.execute_batch(
+            "DELETE FROM messages WHERE session_id = 'b'; DELETE FROM sessions WHERE id = 'b';",
+        )
+        .unwrap();
+        let (parsed, reused, digests) = read(&path, &known);
+        assert_eq!((parsed, reused, digests.len()), (Vec::new(), 2, 2));
+        assert!(digests.is_subset(&known));
+    }
+
+    /// The column alone does not show that anything maintains it.
+    #[test]
+    fn read_store_parses_everything_without_the_rewrite_trigger() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("state.db");
+        let conn = revisioned_store(&path);
+        let (_, _, known) = read(&path, &HashSet::new());
+        conn.execute("DROP TRIGGER messages_transcript_revision_update")
+            .unwrap();
+
+        let read = HermesConnector::read_store(&path, &known).unwrap();
+        assert_eq!(read.conversations.len(), 2);
+        assert_eq!(read.reused, 0);
+        assert!(read.digests.is_none());
+    }
+
+    #[test]
+    fn read_store_reports_a_store_it_cannot_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("state.db");
+        std::fs::write(&path, b"not a real sqlite db").unwrap();
+        HermesConnector::read_store(&path, &HashSet::new()).unwrap_err();
+        // The plain scan keeps skipping it.
+        let ctx = ScanContext::local_default(path, None);
+        assert!(HermesConnector.scan(&ctx).unwrap().is_empty());
+    }
+
     #[test]
     fn real_to_millis_converts_epoch_seconds() {
         assert_eq!(real_to_millis(1_700_000_000.0), Some(1_700_000_000_000));

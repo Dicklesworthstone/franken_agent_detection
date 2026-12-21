@@ -56,7 +56,7 @@ pub use connectors::goose::GooseConnector;
 #[cfg(feature = "grok-bot")]
 pub use connectors::grok_bot::GrokBotConnector;
 #[cfg(feature = "hermes")]
-pub use connectors::hermes::HermesConnector;
+pub use connectors::hermes::{HermesConnector, HermesSessionDigest, HermesStoreRead};
 #[cfg(feature = "opencode")]
 pub use connectors::opencode::OpenCodeConnector;
 #[cfg(feature = "shelley")]
