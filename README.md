@@ -2344,7 +2344,9 @@ directory or file aliases.
 Craft Agents reads the active installation under `CRAFT_CONFIG_DIR` or
 `~/.craft-agent`. It follows local workspace registrations in `config.json` and
 reads `sessions/<id>/session.jsonl`. You can also select a single workspace,
-sessions directory, session directory, or transcript. The connector retains
+sessions directory, session directory, or transcript. Detection also reports the
+sessions directories of workspaces outside the configuration directory, so that a
+host can watch them. The connector retains
 authored messages, tool calls and results, plans, session titles, and working
 directories. Attachment-only messages retain their filenames, and portable session
 paths expand in message text and tool arguments. Token totals belong to the

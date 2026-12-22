@@ -168,6 +168,29 @@ fn workspace_path(value: &str) -> PathBuf {
     crate::expand_leading_tilde(value, dirs::home_dir().as_deref())
 }
 
+/// The configuration directory `root` selects, itself or by its config file.
+fn config_dir(root: &Path) -> Option<&Path> {
+    if root.file_name().is_some_and(|n| n == "config.json") {
+        root.parent()
+    } else if config_home(root) && ordinary_dir(root) {
+        Some(root)
+    } else {
+        None
+    }
+}
+
+/// Session stores of the workspaces a configuration names, wherever they are.
+fn registered_stores(config: &Path, excluded: &[PathBuf]) -> Vec<PathBuf> {
+    registration(&config.join("config.json"), excluded)
+        .into_iter()
+        .flat_map(|registered| registered.workspaces)
+        .filter_map(|ws| ws.root_path)
+        .map(|path| workspace_path(&path))
+        .filter(|path| path.is_absolute() && ordinary_dir(path))
+        .map(|path| path.join("sessions"))
+        .collect()
+}
+
 fn candidates(root: &Path, excluded: &[PathBuf]) -> Vec<PathBuf> {
     if path_is_excluded(root, excluded) {
         return vec![];
@@ -175,26 +198,9 @@ fn candidates(root: &Path, excluded: &[PathBuf]) -> Vec<PathBuf> {
     if root.file_name().is_some_and(|n| n == LOG) {
         return vec![root.to_owned()];
     }
-    let config = if root.file_name().is_some_and(|n| n == "config.json") {
-        root.parent()
-    } else if config_home(root) && ordinary_dir(root) {
-        Some(root)
-    } else {
-        None
-    };
     let mut stores = Vec::new();
-    if let Some(dir) = config {
-        if let Some(registered) = registration(&dir.join("config.json"), excluded) {
-            stores.extend(
-                registered
-                    .workspaces
-                    .into_iter()
-                    .filter_map(|ws| ws.root_path)
-                    .map(|path| workspace_path(&path))
-                    .filter(|path| path.is_absolute() && ordinary_dir(path))
-                    .map(|path| path.join("sessions")),
-            );
-        }
+    if let Some(dir) = config_dir(root) {
+        stores.extend(registered_stores(dir, excluded));
         for name in ["workspaces", "workspaces.noindex"] {
             stores.extend(
                 child_dirs(&dir.join(name), excluded)
@@ -243,7 +249,7 @@ pub(crate) fn detect_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
     let Ok(excluded) = excluded_scan_paths_from_env() else {
         return vec![];
     };
-    roots
+    let mut found: Vec<PathBuf> = roots
         .iter()
         .filter(|root| {
             !path_is_excluded(root, &excluded)
@@ -257,7 +263,26 @@ pub(crate) fn detect_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
                     }))
         })
         .cloned()
-        .collect()
+        .collect();
+    // A registered workspace can live anywhere. A host that watches the
+    // detected roots would not notice its sessions otherwise. Name the session
+    // store only: the workspace itself can be a whole project tree.
+    let outside: Vec<_> = found
+        .iter()
+        .filter_map(|root| config_dir(root))
+        .flat_map(|dir| {
+            registered_stores(dir, &excluded)
+                .into_iter()
+                .filter(move |store| !store.starts_with(dir))
+        })
+        .filter(|store| !path_is_excluded(store, &excluded) && ordinary_dir(store))
+        .collect();
+    for store in outside {
+        if !found.contains(&store) {
+            found.push(store);
+        }
+    }
+    found
 }
 
 struct Source {
@@ -482,6 +507,9 @@ fn read_conversation(
             .find(|m| m.role == "user")
             .map(|m| m.content.chars().take(120).collect())
     });
+    // The header alone can predate the last answer: version 0.11.4 records
+    // the time of the prompt there.
+    let last_row = messages.iter().filter_map(|m| m.created_at).max();
     let mut conversation = NormalizedConversation {
         agent_slug: SLUG.into(),
         external_id: Some(format!("{}:{}", header.workspace_root_path, header.id)),
@@ -499,7 +527,12 @@ fn read_conversation(
             }
         }),
         started_at: Some(header.created_at),
-        ended_at: Some(header.last_message_at.unwrap_or(header.last_used_at)),
+        ended_at: Some(
+            header
+                .last_message_at
+                .max(last_row)
+                .unwrap_or(header.last_used_at),
+        ),
         metadata: json!({"origin":root.origin, "session_id":header.id, "parent_session_id":header.parent_session_id,
             "workspace_root_path":header.workspace_root_path, "llm_connection":header.llm_connection,
             "token_usage":header.token_usage}),

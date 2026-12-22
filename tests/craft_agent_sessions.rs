@@ -9,6 +9,11 @@ use std::{fs, path::Path};
 
 const SESSION: &str = include_str!("../fixtures/craft_agent/sessions/demo/session.jsonl");
 
+/// Posted on cass#571: a run of Craft Agents 0.11.4 on macOS, with only the
+/// user name, SDK session ID and source slug replaced by its author.
+const RECORDED: &str =
+    include_str!("../fixtures/craft_agent/sessions/261222-gentle-glass/session.jsonl");
+
 fn write_session(workspace: &Path, id: &str, content: &str) -> std::path::PathBuf {
     let dir = workspace.join("sessions").join(id);
     fs::create_dir_all(&dir).unwrap();
@@ -50,11 +55,17 @@ fn registered_and_noindex_workspaces_scan_once_without_private_rows() {
         include_undetected: true,
         root_overrides: vec![AgentDetectRootOverride {
             slug: "craft_agent".into(),
-            root: config,
+            root: config.clone(),
         }],
     })
     .unwrap();
     assert!(detection.installed_agents[0].detected);
+    let outside_store = outside.join("sessions");
+    assert_eq!(
+        detection.installed_agents[0].root_paths,
+        [&config, &outside_store].map(|path| path.display().to_string()),
+        "a host must learn where the workspaces outside the configuration are"
+    );
     let connector = CraftAgentConnector::new();
     let files = connector.discover_source_files(&ctx).unwrap();
     assert_eq!(files.len(), 2);
@@ -88,6 +99,82 @@ fn registered_and_noindex_workspaces_scan_once_without_private_rows() {
         assert_eq!(conv.metadata["token_usage"]["inputTokens"], 400);
         assert!(!serde_json::to_string(&conv).unwrap().contains("EXCLUDED_"));
     }
+}
+
+#[test]
+fn a_recorded_session_keeps_its_prompt_tool_call_and_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = write_session(tmp.path(), "261222-gentle-glass", RECORDED);
+    let ctx = ScanContext::with_roots(
+        tmp.path().into(),
+        vec![ScanRoot::local(tmp.path().into())],
+        None,
+    );
+    let connector = CraftAgentConnector::new();
+    assert_eq!(connector.discover_source_files(&ctx).unwrap().len(), 1);
+    let mut completed = Vec::new();
+    let mut found = Vec::new();
+    connector
+        .scan_with_source_boundaries(
+            &ctx,
+            &mut SourceScanHooks {
+                should_scan_source: None,
+                on_source_complete: Some(&mut |done| {
+                    completed.push(done.source.source_path.clone());
+                    Ok(())
+                }),
+            },
+            &mut |c| {
+                found.push(c);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(completed, [file]);
+    assert_eq!(found.len(), 1);
+    let conv = &found[0];
+    let home = dirs::home_dir().unwrap();
+    assert_eq!(
+        conv.workspace.as_deref(),
+        Some(
+            home.join(".craft-agent/workspaces.noindex/my-workspace")
+                .as_path()
+        ),
+        "without a working directory the session belongs to its workspace"
+    );
+    assert_eq!(
+        conv.external_id.as_deref(),
+        Some("~/.craft-agent/workspaces.noindex/my-workspace:261222-gentle-glass")
+    );
+    assert!(
+        conv.title
+            .as_deref()
+            .unwrap()
+            .starts_with("Please run a read-only check")
+    );
+    assert_eq!(conv.started_at, Some(1_797_924_707_727));
+    assert_eq!(
+        conv.ended_at,
+        Some(1_797_924_747_385),
+        "the header names the prompt's time, not the answer's"
+    );
+    assert_eq!(conv.metadata["token_usage"]["inputTokens"], 26_604);
+    assert_eq!(conv.metadata["token_usage"]["costUsd"], 0.011_982);
+    let roles: Vec<_> = conv.messages.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(roles, ["user", "tool", "assistant"]);
+    let tool = &conv.messages[1];
+    assert!(tool.content.starts_with("Running Bash...\ntotal 40\n"));
+    assert_eq!(tool.invocations[0].name, "Bash");
+    assert_eq!(
+        tool.invocations[0].arguments.as_ref().unwrap()["command"],
+        "ls -la"
+    );
+    assert!(
+        conv.messages[2]
+            .content
+            .starts_with("I successfully listed the files")
+    );
+    assert_eq!(conv.messages[2].created_at, Some(1_797_924_747_385));
 }
 
 #[test]
