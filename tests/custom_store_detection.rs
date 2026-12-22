@@ -20,6 +20,16 @@ use franken_agent_detection::{
 use serde_json::json;
 use tempfile::TempDir;
 
+#[cfg(any(
+    feature = "cursor",
+    feature = "opencode",
+    feature = "hermes",
+    feature = "crush",
+    feature = "goose"
+))]
+#[path = "support/settled_sqlite.rs"]
+mod settled_sqlite;
+
 const CHILD_CASE: &str = "FAD_CUSTOM_STORE_CASE";
 const OVERRIDES: [&str; 11] = [
     "GEMINI_HOME",
@@ -300,6 +310,7 @@ fn write_sqlite(path: &Path, provider: &str, id: &str) {
         }
         other => panic!("unsupported SQLite fixture {other}"),
     }
+    settled_sqlite::settle(conn, path);
 }
 
 fn assert_conversations(
@@ -744,13 +755,16 @@ fn goose_explicit_database_survives_an_absent_path_root() {
     let path_root = fixture.path("goose-root");
     let legacy = path_root.join("data/sessions/legacy.jsonl");
     write_json(&legacy, &json!({"role": "user", "content": "legacy"}));
-    fixture.run(
+    // Detection names the database and the JSONL directory. Handing on the
+    // database alone selects only that file.
+    fixture.run_with_handoff(
         &[
             ("GOOSE_SQLITE_DB", db.into()),
             ("GOOSE_PATH_ROOT", path_root.into()),
         ],
         &["custom", "legacy"],
         None,
+        &["custom"],
     );
 }
 
@@ -837,7 +851,7 @@ fn cursor_missing_projects_override_preserves_independent_composer_store() {
         ],
     )
     .unwrap();
-    drop(conn);
+    settled_sqlite::settle(conn, &db);
 
     fixture.run(
         &[(
@@ -847,9 +861,12 @@ fn cursor_missing_projects_override_preserves_independent_composer_store() {
         &["composer"],
         None,
     );
-    fixture.run(
+    // XDG_CONFIG_HOME is set here, so detection names the transcript store
+    // instead of all of ~/.cursor. Handing that store on selects it alone.
+    fixture.run_with_handoff(
         &[("CASS_CURSOR_PROJECTS_ROOT", " \t ".into())],
         &["composer", "default"],
         None,
+        &["default"],
     );
 }

@@ -661,6 +661,21 @@ fn write_checkpointed_sqlite_session(database: &Path) {
             )
             .unwrap();
     }
+    checkpoint(&writer);
+}
+
+/// Move every row into the database, as stock `SQLite` does on the last close.
+#[cfg(feature = "pi-sqlite")]
+fn checkpoint(writer: &franken_agent_detection::connectors::sqlite_sync::Connection) {
+    use franken_agent_detection::connectors::sqlite_sync::ConnectionExt;
+    use frankensqlite::compat::RowExt;
+
+    let busy: i64 = writer
+        .query_row_map("PRAGMA wal_checkpoint(TRUNCATE);", &[], |row| {
+            row.get_typed(0)
+        })
+        .unwrap();
+    assert_eq!(busy, 0);
 }
 
 #[cfg(feature = "pi-sqlite")]
@@ -677,8 +692,9 @@ fn a_new_wal_replays_complete_sqlite_history_without_trusting_a_database_receipt
         let wal = database.with_extension("sqlite-wal");
         let shm = database.with_extension("sqlite-shm");
         write_checkpointed_sqlite_session(&database);
-        // The bridge checkpoints on close. A later writer can create a WAL
-        // after the first scan saw only the database.
+        // Everything is in the database now, as after the last program has
+        // closed it. A later writer can create a WAL after the first scan saw
+        // only the database.
         for sidecar in [&wal, &shm] {
             if sidecar.exists() {
                 std::fs::remove_file(sidecar).unwrap();
@@ -736,6 +752,7 @@ fn a_new_wal_replays_complete_sqlite_history_without_trusting_a_database_receipt
         assert_eq!(std::fs::read(&database).unwrap(), database_bytes);
         assert_eq!(std::fs::read(&wal).unwrap(), wal_bytes);
 
+        checkpoint(&writer);
         drop(writer);
         for sidecar in [&wal, &shm] {
             if sidecar.exists() {

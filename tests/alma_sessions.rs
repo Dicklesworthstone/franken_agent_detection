@@ -15,16 +15,18 @@ use franken_agent_detection::{
 };
 use tempfile::tempdir;
 
+#[path = "support/settled_sqlite.rs"]
+mod settled_sqlite;
+
 const FIXTURE: &str = include_str!("../fixtures/alma/session.sql");
 const CHILD_DB: &str = "FAD_ALMA_CRON_FIXTURE";
 
 fn database(dir: &Path, sql: &str) -> PathBuf {
     fs::create_dir_all(dir).unwrap();
     let db = dir.join("chat_threads.db");
-    Connection::open(db.to_str().unwrap())
-        .unwrap()
-        .execute_batch(sql)
-        .unwrap();
+    let connection = Connection::open(db.to_str().unwrap()).unwrap();
+    connection.execute_batch(sql).unwrap();
+    settled_sqlite::settle(connection, &db);
     db
 }
 

@@ -9,12 +9,16 @@ use franken_agent_detection::connectors::sqlite_sync::Connection;
 use franken_agent_detection::{Connector, ScanContext, ScanRoot, T3CodeConnector};
 use tempfile::tempdir;
 
+#[path = "support/settled_sqlite.rs"]
+mod settled_sqlite;
+
 const V1: &str = include_str!("../fixtures/t3code/v1.sql");
 
 fn create_store(path: &Path) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let db = Connection::open(path.to_str().unwrap()).unwrap();
     db.execute_batch(V1).unwrap();
+    settled_sqlite::settle(db, path);
 }
 
 fn context(roots: Vec<ScanRoot>, since: Option<i64>) -> ScanContext {

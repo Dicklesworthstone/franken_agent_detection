@@ -16,6 +16,9 @@ use frankensqlite::compat::RowExt;
 use frankensqlite::params;
 use serde_json::{Value, json};
 
+#[path = "support/settled_sqlite.rs"]
+mod settled_sqlite;
+
 const OLD: u64 = 1_700_000_000_000;
 const SINCE: i64 = 1_700_000_005_000;
 const NEW: u64 = 1_700_000_010_000;
@@ -724,7 +727,7 @@ fn removed_native_and_copied_wal_events_refresh_only_the_selected_database() {
         let db = wrapper.join("opencode.db");
         let writer = create_database(&db, Schema::V2, false);
         populate(&writer, Schema::V2);
-        drop(writer);
+        settled_sqlite::settle(writer, &db);
         let wal = sidecar(&db, "-wal");
         assert!(!wal.exists());
         age_database(&db);

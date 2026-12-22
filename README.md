@@ -2116,7 +2116,10 @@ behavior.
 
 SQLite stores are read with [FrankenSQLite](https://crates.io/crates/fsqlite)
 opened read-only inside one read transaction, so a live WAL is seen as one
-coherent snapshot and nothing is recovered or checkpointed.
+coherent snapshot and nothing is recovered or checkpointed. The database and its
+`-wal` are never written. When a `-wal` was copied without its `-shm`, reading it
+creates that index file beside it, as stock SQLite does. Alma and MiniMax Code
+stores are left untouched instead, and the scan reports them as failed.
 
 Antigravity transcript usage, tool calls, annotation titles, and initial
 system-message parent IDs are available with `connectors`. Enabling

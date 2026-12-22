@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use franken_agent_detection::connectors::sqlite_sync::Connection;
 use franken_agent_detection::{Connector, MakaConnector, ScanContext, ScanRoot, is_maka_container};
 
+#[path = "support/settled_sqlite.rs"]
+mod settled_sqlite;
+
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
@@ -15,10 +18,9 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 
 fn database(path: &Path, sql: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    Connection::open(path.to_str().unwrap())
-        .unwrap()
-        .execute_batch(sql)
-        .unwrap();
+    let connection = Connection::open(path.to_str().unwrap()).unwrap();
+    connection.execute_batch(sql).unwrap();
+    settled_sqlite::settle(connection, path);
 }
 
 const FUTURE_SCHEMA: &str = "CREATE TABLE session_metadata(future BLOB);

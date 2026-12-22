@@ -511,14 +511,25 @@ fn whole_home_mirrors_scope_sqlite_and_agent_transcripts_to_the_copied_home() {
             let ctx = ScanContext::with_roots(PathBuf::new(), vec![root], None);
             let connector = CursorConnector::new();
             let sources = connector.discover_source_files(&ctx).unwrap();
-            assert_eq!(sources.len(), 2, "{source}, retained={retained}");
+            // Copying without a trailing slash always keeps the home's name.
+            // Its contents directly in the wrapper are then another copy's.
+            let expected = if retained || source.ends_with('/') {
+                2
+            } else {
+                0
+            };
+            assert_eq!(sources.len(), expected, "{source}, retained={retained}");
             assert!(
                 sources
                     .iter()
                     .all(|source| source.source_path.starts_with(&home))
             );
             let conversations = connector.scan(&ctx).unwrap();
-            assert_eq!(conversations.len(), 2, "{source}, retained={retained}");
+            assert_eq!(
+                conversations.len(),
+                expected,
+                "{source}, retained={retained}"
+            );
             assert!(
                 conversations
                     .iter()

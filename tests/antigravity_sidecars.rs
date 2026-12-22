@@ -175,6 +175,9 @@ fn removed_annotation_event_refreshes_the_fallback_title_without_a_fresh_mtime()
 
 #[cfg(any(feature = "antigravity-sqlite", feature = "zcode"))]
 mod sqlite {
+    use std::collections::BTreeSet;
+    use std::ffi::OsString;
+
     use super::*;
     use franken_agent_detection::{
         Origin,
@@ -182,6 +185,13 @@ mod sqlite {
     };
 
     const PARENT: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+    fn entries(directory: &Path) -> BTreeSet<OsString> {
+        fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    }
 
     fn copy_stock_wal(base: &Path) -> (PathBuf, PathBuf) {
         let db = base.join("conversation_summaries.db");
@@ -213,7 +223,7 @@ mod sqlite {
                 )
             })
             .collect();
-        let entries = fs::read_dir(temp.path()).unwrap().count();
+        let entries_before = entries(temp.path());
         let conversations = scan(&wal, Some(SINCE));
         assert_eq!(conversations.len(), 1);
         assert_eq!(
@@ -229,11 +239,11 @@ mod sqlite {
             assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
             assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), mtime);
         }
-        assert_eq!(
-            fs::read_dir(temp.path()).unwrap().count(),
-            entries,
-            "no new sidecars"
-        );
+        // A WAL is read through its index. This copy came without one, so the
+        // reader builds it, as stock SQLite does. Nothing else may appear.
+        let mut expected = entries_before;
+        expected.insert("conversation_summaries.db-shm".into());
+        assert_eq!(entries(temp.path()), expected);
         let rewritten = ScanContext::with_roots(
             temp.path().to_path_buf(),
             vec![ScanRoot::local(temp.path().to_path_buf()).with_rewrite("/synthetic", "/mapped")],

@@ -10,6 +10,9 @@ use frankensqlite::params;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[path = "settled_sqlite.rs"]
+mod settled_sqlite;
+
 pub const SESSION: &str = "00000000-1111-4222-8333-444444444444";
 pub const OTHER: &str = "00000000-1111-4222-8333-555555555555";
 pub const STAMPED_MS: i64 = 1_736_763_300_000;
@@ -83,7 +86,7 @@ pub fn write_session(home: &Path, id: &str, title: Option<&str>, messages: &[Val
         .unwrap();
     let root = replace_messages(&db, id, messages);
     put_item(&db, "agentHost:turnModel", &json!({"modelId": "grok-4.7"}));
-    drop(db);
+    settled_sqlite::settle(db, &directory.join("session.sqlite"));
     let mut meta = json!({
         "schemaVersion": 1,
         "sessionId": id,

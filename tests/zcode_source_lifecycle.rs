@@ -16,6 +16,9 @@ use frankensqlite::compat::RowExt;
 use frankensqlite::params;
 use serde_json::json;
 
+#[path = "support/settled_sqlite.rs"]
+mod settled_sqlite;
+
 const OLD: i64 = 1_700_000_000_000;
 const SINCE: i64 = 1_700_000_005_000;
 const NEW: i64 = 1_700_000_010_000;
@@ -203,7 +206,7 @@ fn wal_only_corrections_replay_complete_histories_without_new_provider_timestamp
 fn database_only_changes_replay_old_histories_and_shm_is_not_a_commit_clock() {
     let temp = tempfile::tempdir().unwrap();
     let (database, writer) = database(temp.path());
-    drop(writer);
+    settled_sqlite::settle(writer, &database);
     modified(&database, OLD);
     let shm = sidecar(&database, "-shm");
     fs::write(&shm, []).unwrap();
@@ -270,7 +273,7 @@ fn removed_wal_events_refresh_only_the_owning_store_in_both_context_forms() {
     let temp = tempfile::tempdir().unwrap();
     let (selected, writer) = database(&temp.path().join("selected"));
     let (unrelated, _other_writer) = database(&temp.path().join("unrelated"));
-    drop(writer);
+    settled_sqlite::settle(writer, &selected);
     modified(&selected, OLD);
     let wal = sidecar(&selected, "-wal");
     assert!(!wal.exists());
@@ -527,7 +530,7 @@ fn overlapping_directory_aliases_keep_the_exact_events_provenance() {
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path().join("store");
     let (database, writer) = database(&directory);
-    drop(writer);
+    settled_sqlite::settle(writer, &database);
     modified(&database, OLD);
     let alias = temp.path().join("alias");
     std::os::unix::fs::symlink(&directory, &alias).unwrap();

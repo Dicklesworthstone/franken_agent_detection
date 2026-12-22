@@ -17,6 +17,9 @@ use frankensqlite::params;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+#[path = "support/settled_sqlite.rs"]
+mod settled_sqlite;
+
 const SELECTED: &str = "00000000-1111-4222-8333-444444444444";
 const SIBLING: &str = "00000000-1111-4222-8333-555555555555";
 const OTHER: &str = "00000000-1111-4222-8333-666666666666";
@@ -62,7 +65,7 @@ fn session(home: &Path, id: &str) -> PathBuf {
         params![json!({"sessionId": id, "latestRootBlobIdHex": root_id}).to_string()],
     )
     .unwrap();
-    drop(db);
+    settled_sqlite::settle(db, &dir.join("session.sqlite"));
     fs::write(
         dir.join("meta.json"),
         json!({

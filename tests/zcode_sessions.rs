@@ -17,6 +17,9 @@ use franken_agent_detection::{
 use frankensqlite::params;
 use serde_json::{Value, json};
 
+#[path = "support/settled_sqlite.rs"]
+mod settled_sqlite;
+
 const AT: i64 = 1_767_225_600_000;
 const PRIVATE: &str = "zcode-private-runtime-and-credentials-sentinel";
 const CHILD: &str = "FAD_ZCODE_TEST_CHILD";
@@ -261,7 +264,7 @@ fn zcode_orders_visible_messages_and_parts_and_keeps_all_tool_states_without_pri
     ].into_iter().enumerate() {
         part(&connection, "ses/escaped", "a-answer", &format!("private-{index}"), Some(25), value);
     }
-    drop(connection);
+    settled_sqlite::settle(connection, &path);
     let before = fs::read(&path).unwrap();
     let modified = fs::metadata(&path).unwrap().modified().unwrap();
     let conversations = scan(&path);
@@ -486,7 +489,7 @@ fn zcode_incremental_scan_uses_commit_freshness_and_preserves_millisecond_units(
         )
         .unwrap();
     turn(&connection, "turn-update", "turn", "turn-update-user");
-    drop(connection);
+    settled_sqlite::settle(connection, &path);
     fs::OpenOptions::new()
         .write(true)
         .open(&path)
@@ -526,7 +529,7 @@ fn zcode_shallow_discovery_deduplicates_sources_and_preserves_remote_provenance(
             "UPDATE session SET directory = '', path = '/original/project', time_archived = 1000",
         )
         .unwrap();
-    drop(connection);
+    settled_sqlite::settle(connection, &path);
     for relative in [
         ".zcode/v2/credentials.json",
         ".zcode/v2/provider_config.json",
