@@ -10,7 +10,7 @@ use std::sync::{
 };
 use std::time::{Duration, UNIX_EPOCH};
 
-use franken_agent_detection::{Connector, CopilotConnector, ScanContext, ScanRoot};
+use franken_agent_detection::{Connector, CopilotConnector, ScanContext, ScanRoot, UnreadSources};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -160,6 +160,8 @@ fn native_progress_cannot_replace_a_source_after_its_snapshot() {
             .unwrap_err();
         assert_eq!(delivered, ["b", "c"]);
         assert!(format!("{error:#}").contains("changed during scanning"));
+        let unread = error.downcast_ref::<UnreadSources>().unwrap();
+        assert_eq!((unread.changed.len(), unread.failed), (1, 0));
         assert!(format!("{error:#}").contains(files[0].to_str().unwrap()));
         assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
@@ -181,6 +183,8 @@ fn native_delivery_mutation_remains_retryable_without_hiding_siblings() {
             .unwrap_err();
         assert_eq!(delivered, ["a", "b", "c"]);
         assert!(format!("{error:#}").contains("changed during scanning"));
+        let unread = error.downcast_ref::<UnreadSources>().unwrap();
+        assert_eq!((unread.changed.len(), unread.failed), (1, 0));
         assert!(format!("{error:#}").contains(files[0].to_str().unwrap()));
         assert!(error.to_string().contains("1 source(s)"));
     }

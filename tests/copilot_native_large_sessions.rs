@@ -10,7 +10,8 @@ use std::sync::{
 };
 
 use franken_agent_detection::{
-    Connector, CopilotConnector, ScanContext, ScanRoot, TokenDataSource, extract_tokens_for_agent,
+    Connector, CopilotConnector, ScanContext, ScanRoot, TokenDataSource, UnreadSources,
+    extract_tokens_for_agent,
 };
 use serde_json::{Value, json};
 
@@ -218,5 +219,7 @@ fn changed_append_generation_does_not_reserve_a_healthy_fallbacks_identity() {
     assert_eq!(delivered[0].source_path, fallback);
     assert_eq!(delivered[0].messages[1].content, "fallback answer");
     assert!(format!("{error:#}").contains("changed during scanning"));
+    let unread = error.downcast_ref::<UnreadSources>().unwrap();
+    assert_eq!((unread.changed.len(), unread.failed), (1, 0));
     assert!(format!("{error:#}").contains(file.to_str().unwrap()));
 }

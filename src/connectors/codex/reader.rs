@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use super::super::jsonl::recover_jsonl_suffix;
+use super::super::source_read::changed_source_as;
 use super::super::utils::MAX_SCAN_FILE_BYTES;
 
 const PROGRESS_LINE_STRIDE: usize = 1024;
@@ -74,7 +75,7 @@ impl<'a> RolloutSnapshot<'a> {
             .context("recheck opened Codex rollout")?;
         let named = fs::metadata(self.path).context("recheck Codex rollout path")?;
         if !same_snapshot(&self.before, &after)? || !same_snapshot(&self.before, &named)? {
-            return Err(io::Error::new(
+            return Err(changed_source_as(
                 io::ErrorKind::Interrupted,
                 "Codex rollout changed while reading; retry this source",
             )

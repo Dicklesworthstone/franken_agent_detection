@@ -63,7 +63,7 @@ use super::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks,
 };
-use super::source_read::SourceSnapshot;
+use super::source_read::{SourceFailures, SourceSnapshot};
 use super::sqlite_source::SqliteSource;
 use super::utils::{
     MAX_SCAN_FILE_BYTES, dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded,
@@ -1788,8 +1788,7 @@ impl<H: DurableHost> Connector for H {
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
         let excluded = excluded_scan_paths_from_env()?;
-        let mut first_failure = None;
-        let mut failures = 0_usize;
+        let mut failures = SourceFailures::default();
         for candidate in Self::candidates(ctx)? {
             if !store_modified_since(&candidate, ctx, &excluded) {
                 continue;
@@ -1833,13 +1832,13 @@ impl<H: DurableHost> Connector for H {
                         &source.source_path,
                         &scanned.required_sidecars,
                     ) {
-                        failures += 1;
-                        first_failure.get_or_insert_with(|| {
+                        failures.record(
+                            &candidate.path,
                             error.context(format!(
                                 "{} changed while reading; retry required",
                                 candidate.path.display()
-                            ))
-                        });
+                            )),
+                        );
                         continue;
                     }
                     let emitted = scanned.conversations.len();
@@ -1852,13 +1851,13 @@ impl<H: DurableHost> Connector for H {
                         &source.source_path,
                         &scanned.required_sidecars,
                     ) {
-                        failures += 1;
-                        first_failure.get_or_insert_with(|| {
+                        failures.record(
+                            &candidate.path,
                             error.context(format!(
                                 "{} changed during delivery; retry required",
                                 candidate.path.display()
-                            ))
-                        });
+                            )),
+                        );
                     } else if Self::SOURCE_BOUNDARIES && scanned.notes.is_empty() && emitted > 0 {
                         hooks.complete(&SourceCompletion {
                             source,
@@ -1886,18 +1885,12 @@ impl<H: DurableHost> Connector for H {
                         ),
                     }
                     if diagnostic.code == "unreadable" {
-                        failures += 1;
-                        first_failure.get_or_insert(err);
+                        failures.record(&candidate.path, err);
                     }
                 }
             }
         }
-        first_failure.map_or(Ok(()), |error: anyhow::Error| {
-            Err(error.context(format!(
-                "{}: {failures} source(s) could not be read completely",
-                Self::SLUG
-            )))
-        })
+        failures.finish(Self::SLUG)
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {

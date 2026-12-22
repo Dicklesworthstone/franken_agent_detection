@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 
 use super::paths::Session;
-use crate::connectors::source_read::SourceSnapshot;
+use crate::connectors::source_read::{SourceSnapshot, changed_source};
 
 /// The database transaction protects SQLite query consistency; these guards
 /// also bind that transaction to discovery, sidecar metadata and delivery.
@@ -54,11 +54,10 @@ impl Snapshot {
                         .with_context(|| format!("observe Grok source {}", path.display()));
                 }
                 Ok(_) => {
-                    return Err(io::Error::other(format!(
+                    return Err(changed_source(format!(
                         "Grok source {} appeared during scanning; retry required",
                         path.display(),
-                    ))
-                    .into());
+                    )));
                 }
             }
         }

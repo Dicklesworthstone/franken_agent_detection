@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use franken_agent_detection::{Connector, FactoryConnector, KimiConnector, ScanContext, ScanRoot};
+use franken_agent_detection::{
+    Connector, FactoryConnector, KimiConnector, ScanContext, ScanRoot, UnreadSources,
+};
 use serde_json::json;
 
 struct Fixture {
@@ -277,6 +279,11 @@ fn replacement_preserving_size_and_mtime_is_not_certified_as_the_original_source
             assert!(
                 format!("{error:#}").contains("retry required"),
                 "{provider}"
+            );
+            let unread = error.downcast_ref::<UnreadSources>().unwrap();
+            assert_eq!(
+                (&unread.changed[..], unread.failed),
+                (&fixture.files[..1], 0)
             );
         }
     }

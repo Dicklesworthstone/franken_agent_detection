@@ -8,6 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use zip::ZipArchive;
 
+use super::super::source_read::changed_source;
 use super::export_reader::{self, ExportInput};
 use super::{ChatGptConnector, NormalizedConversation, SourceSnapshot};
 
@@ -71,7 +72,8 @@ pub(super) fn scan(
     // Validate every shard before the first callback. Reopening members lets
     // large shards stream both passes without extracting them to disk.
     let validated = (|| -> Result<_> {
-        let (mut archive, members) = open(path)?.context("ChatGPT ZIP contents changed")?;
+        let (mut archive, members) =
+            open(path)?.ok_or_else(|| changed_source("ChatGPT ZIP contents changed"))?;
         let limit = export_reader::configured_limit()?;
         let mut ids = HashSet::new();
         for name in &members {

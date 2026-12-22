@@ -48,7 +48,9 @@ use frankensqlite::compat::{OpenFlags, RowExt};
 use frankensqlite::params;
 
 use super::jsonl::JsonlLines;
-use super::source_read::{BudgetReader, SourceFailures, SourceSnapshot, json_read_error};
+use super::source_read::{
+    BudgetReader, SourceFailures, SourceSnapshot, changed_source, json_read_error,
+};
 use super::sqlite_source::database_for_wal;
 #[cfg(feature = "cursor")]
 use super::sqlite_source::{SqliteSource, sidecar_path};
@@ -1367,10 +1369,9 @@ impl AgentSourceSnapshot {
                 })?,
                 None => match std::fs::metadata(path) {
                     Ok(_) => {
-                        return Err(io::Error::other(
+                        return Err(changed_source(
                             "Cursor workspace metadata appeared during scanning; retry required",
-                        )
-                        .into());
+                        ));
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),

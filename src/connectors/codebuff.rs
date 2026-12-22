@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use walkdir::WalkDir;
 
-use super::source_read::GroupSnapshot;
+use super::source_read::{GroupSnapshot, SourceFailures};
 use super::utils::{
     env_var_nonempty, excluded_scan_paths_from_env, path_is_excluded, read_capped,
     unwrap_skill_invocations,
@@ -535,8 +535,7 @@ impl Connector for CodebuffConnector {
         // show only the top message, so it carries both; the original error
         // stays in the chain, so an I/O cause is still an I/O cause. The
         // count says "failed", not "unparseable": a read can fail too.
-        let mut first_failure: Option<(PathBuf, anyhow::Error)> = None;
-        let mut failures = 0_usize;
+        let mut failures = SourceFailures::default();
         for selected in Self::sources(ctx)? {
             let source = &selected.transcript;
             // Keep the selected transcript and admitted state consistent even
@@ -567,28 +566,20 @@ impl Connector for CodebuffConnector {
                     selected.root.apply_workspace_rewrite(&mut conversation);
                     emit(conversation)?;
                     if let Err(error) = snapshot.check() {
-                        failures += 1;
-                        first_failure.get_or_insert_with(|| (source.source_path.clone(), error));
+                        failures.record(&source.source_path, error);
                     }
                 }
                 Ok((None, _)) => {}
-                Err(error) => {
-                    failures += 1;
-                    first_failure.get_or_insert_with(|| (source.source_path.clone(), error));
-                }
+                Err(error) => failures.record(&source.source_path, error),
             }
         }
-        match first_failure {
-            None => Ok(()),
-            Some((path, error)) => {
-                let others = match failures - 1 {
-                    0 => String::new(),
-                    more => format!(" (and {more} more transcripts failed)"),
-                };
-                let summary = format!("{}: {error:#}{others}", path.display());
-                Err(error.context(summary))
-            }
-        }
+        failures.finish_with(|count, first| {
+            let others = match count - 1 {
+                0 => String::new(),
+                more => format!(" (and {more} more transcripts failed)"),
+            };
+            format!("{}: {:#}{others}", first.path.display(), first.error)
+        })
     }
 }
 

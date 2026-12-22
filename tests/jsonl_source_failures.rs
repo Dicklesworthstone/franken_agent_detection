@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use franken_agent_detection::{
-    ClawdbotConnector, Connector, ScanContext, ScanRoot, SourceScanHooks, VibeConnector,
+    ClawdbotConnector, Connector, ScanContext, ScanRoot, SourceScanHooks, UnreadSources,
+    VibeConnector,
 };
 
 const TRANSCRIPT: &[u8] = concat!(
@@ -248,6 +249,11 @@ fn changes_during_delivery_withhold_receipts_and_require_retry() {
             format!("{error:#}").contains("retry required"),
             "{provider}"
         );
+        let unread = error.downcast_ref::<UnreadSources>().unwrap();
+        assert_eq!(
+            (&unread.changed[..], unread.failed),
+            (&fixture.files[..1], 0)
+        );
     }
 }
 
@@ -288,6 +294,11 @@ fn identical_size_and_mtime_do_not_hide_source_replacement_in_admission_hooks() 
         assert!(
             format!("{error:#}").contains("retry required"),
             "{provider}"
+        );
+        let unread = error.downcast_ref::<UnreadSources>().unwrap();
+        assert_eq!(
+            (&unread.changed[..], unread.failed),
+            (&fixture.files[..1], 0)
         );
     }
 }

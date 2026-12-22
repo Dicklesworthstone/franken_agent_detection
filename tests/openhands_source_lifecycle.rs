@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use franken_agent_detection::{
     Connector, DiscoveredSourceFile, OpenHandsConnector, Origin, Platform, ScanContext, ScanRoot,
-    SourceCompletion, SourceScanHooks,
+    SourceCompletion, SourceScanHooks, UnreadSources,
 };
 use serde_json::json;
 
@@ -457,6 +457,8 @@ fn event_membership_changes_require_retry_and_late_events_are_read_on_the_next_s
     let connector = OpenHandsConnector::new();
     let error = connector.scan(&ctx).unwrap_err();
     assert!(format!("{error:#}").contains("retry required"));
+    let unread = error.downcast_ref::<UnreadSources>().unwrap();
+    assert_eq!((unread.changed.len(), unread.failed), (1, 0));
     assert_eq!(connector.scan(&fixture.all()).unwrap()[0].messages.len(), 3);
 }
 

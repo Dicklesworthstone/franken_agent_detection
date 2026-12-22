@@ -78,6 +78,14 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **Scan errors tell a session that is being written from a broken one.**
+  A scan that finds a source changed under it delivers the others and returns an
+  error, as before. That error now carries `UnreadSources`: `changed` lists the
+  sources written, replaced or removed during the scan, and `failed` counts the
+  rest. A host can leave the changed ones for its next scan instead of reporting
+  the whole connector as failed. The reported cause is a real failure if there
+  is one.
+
 - **Hermes: read only the sessions of a store that changed.**
   `HermesConnector::read_store` delivers the sessions whose digest the host does
   not already hold and returns the digests for its next read, so a host need not

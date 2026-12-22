@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use franken_agent_detection::{
-    Connector, OpenHandsConnector, Origin, Platform, ScanContext, ScanRoot,
+    Connector, OpenHandsConnector, Origin, Platform, ScanContext, ScanRoot, UnreadSources,
 };
 use serde_json::json;
 
@@ -88,6 +88,8 @@ fn mixed_scopes_monitor_owned_head_changes_and_keep_exact_event_provenance() {
     assert!(delivered.is_empty(), "changed branch must not be emitted");
     assert!(format!("{error:#}").contains(state.to_str().unwrap()));
     assert!(format!("{error:#}").contains("retry required"));
+    let unread = error.downcast_ref::<UnreadSources>().unwrap();
+    assert_eq!((unread.changed.len(), unread.failed), (1, 0));
 
     let retried = connector.scan(&ctx).unwrap();
     assert_eq!(retried.len(), 1);

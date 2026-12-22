@@ -7,13 +7,13 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 
 use super::{ClineConnector, ClineSource, parse_source_group};
 use crate::connectors::scan::ScanContext;
-use crate::connectors::source_read::GroupSnapshot;
+use crate::connectors::source_read::{GroupSnapshot, SourceFailures, changed_source};
 use crate::types::NormalizedConversation;
 
 struct NativeRoute {
@@ -42,12 +42,14 @@ impl NativeRoute {
     }
 
     fn check(&self) -> Result<()> {
-        ensure!(
-            ClineConnector::task_source(&self.directory, self.extension).as_ref()
-                == Some(&self.primary),
-            "Cline preferred transcript changed during scanning; retry required: {}",
-            self.directory.display()
-        );
+        if ClineConnector::task_source(&self.directory, self.extension).as_ref()
+            != Some(&self.primary)
+        {
+            return Err(changed_source(format!(
+                "Cline preferred transcript changed during scanning; retry required: {}",
+                self.directory.display()
+            )));
+        }
         Ok(())
     }
 }
@@ -93,10 +95,10 @@ impl CapturedInputs {
         for path in &self.absent_metadata {
             match fs::metadata(path) {
                 Ok(metadata) if metadata.is_file() => {
-                    anyhow::bail!(
+                    return Err(changed_source(format!(
                         "Cline metadata appeared during scanning; retry required: {}",
                         path.display()
-                    );
+                    )));
                 }
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     return Err(error)
@@ -151,39 +153,11 @@ pub(super) fn candidate_groups(ctx: &ScanContext) -> Result<Vec<Vec<ClineSource>
     Ok(groups)
 }
 
-#[derive(Default)]
-struct Failures {
-    first: Option<anyhow::Error>,
-    count: usize,
-}
-
-impl Failures {
-    fn record(&mut self, path: &Path, error: anyhow::Error) {
-        self.count += 1;
-        tracing::debug!(path = %path.display(), %error, "cline: failed to read selected session");
-        if self.first.is_none() {
-            self.first = Some(error.context(format!(
-                "failed to read Cline session: {}",
-                path.display()
-            )));
-        }
-    }
-
-    fn finish(self) -> Result<()> {
-        self.first.map_or(Ok(()), |error| {
-            Err(error.context(format!(
-                "cline: failed to read {} selected source(s)",
-                self.count
-            )))
-        })
-    }
-}
-
 pub(super) fn scan(
     ctx: &ScanContext,
     on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
 ) -> Result<()> {
-    let mut failures = Failures::default();
+    let mut failures = SourceFailures::default();
     for mut candidates in candidate_groups(ctx)? {
         let path = candidates[0].primary.source_path.clone();
         let captured = match CapturedInputs::capture(&candidates) {
@@ -243,5 +217,5 @@ pub(super) fn scan(
             }
         }
     }
-    failures.finish()
+    failures.finish_with(|count, _| format!("cline: failed to read {count} selected source(s)"))
 }

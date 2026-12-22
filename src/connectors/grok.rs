@@ -53,6 +53,7 @@ use serde_json::{Map, Value};
 use super::flatten_content;
 use super::jsonl::JsonlLines;
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
+use super::source_read::SourceFailures;
 use super::utils::{
     env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded, read_capped,
     unwrap_skill_invocations,
@@ -1072,20 +1073,13 @@ fn scan_grok_with_parser(
     on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     parse: &mut impl FnMut(&SelectedSession) -> Result<Option<NormalizedConversation>>,
 ) -> Result<()> {
-    let mut failures = 0usize;
-    let mut first_error = None;
+    let mut failures = SourceFailures::default();
     for session in selected_sessions(ctx)? {
         ctx.tick();
         let conversation = match parse(&session) {
             Ok(conversation) => conversation,
             Err(error) => {
-                tracing::warn!(
-                    path = %session.directory.display(),
-                    error = %format_args!("{error:#}"),
-                    "grok: skipping unreadable session"
-                );
-                failures += 1;
-                first_error.get_or_insert(error);
+                failures.record(&session.directory, error);
                 continue;
             }
         };
@@ -1097,12 +1091,8 @@ fn scan_grok_with_parser(
         }
     }
     #[cfg(feature = "grok-sqlite")]
-    agent_host::scan(ctx, &mut failures, &mut first_error, on_conversation)?;
-    if let Some(error) = first_error {
-        let message = format!("grok: {failures} selected session(s) could not be read");
-        return Err(error.context(message));
-    }
-    Ok(())
+    agent_host::scan(ctx, &mut failures, on_conversation)?;
+    failures.finish_with(|count, _| format!("grok: {count} selected session(s) could not be read"))
 }
 
 fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {

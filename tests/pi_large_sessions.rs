@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use franken_agent_detection::token_extraction::TokenDataSource;
 use franken_agent_detection::{
     Connector, NormalizedConversation, OmpConnector, PiAgentConnector, ScanContext, ScanRoot,
-    SourceCompletion, SourceScanHooks, extract_tokens_for_agent,
+    SourceCompletion, SourceScanHooks, UnreadSources, extract_tokens_for_agent,
 };
 use serde_json::{Value, json};
 
@@ -389,6 +389,8 @@ fn a_large_source_replaced_by_the_consumer_never_receives_a_completion_receipt()
         )
         .unwrap_err();
     assert!(format!("{error:#}").contains("retry required"));
+    let unread = error.downcast_ref::<UnreadSources>().unwrap();
+    assert_eq!((unread.changed.len(), unread.failed), (1, 0));
     assert_eq!(delivered, [path.clone(), healthy.clone()]);
     if connector.supports_source_boundaries() {
         assert_eq!(completed, [healthy]);

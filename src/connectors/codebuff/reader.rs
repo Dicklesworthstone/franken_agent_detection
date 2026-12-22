@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 use crate::connectors::scan::ScanProgressTick;
-use crate::connectors::source_read::{BudgetReader, SourceRevision};
+use crate::connectors::source_read::{BudgetReader, SourceRevision, changed_source};
 use crate::connectors::utils::MAX_SCAN_FILE_BYTES;
 
 pub(super) fn visit(
@@ -33,10 +33,11 @@ pub(super) fn visit(
     )
     .with_context(|| format!("read Codebuff / Freebuff transcript {}", path.display()))?;
     let after = file.metadata()?;
-    ensure!(
-        before.len() == after.len() && revision == SourceRevision::from_metadata(&after)?,
-        "Codebuff / Freebuff transcript changed while reading; retry required"
-    );
+    if before.len() != after.len() || revision != SourceRevision::from_metadata(&after)? {
+        return Err(changed_source(
+            "Codebuff / Freebuff transcript changed while reading; retry required",
+        ));
+    }
     Ok(())
 }
 

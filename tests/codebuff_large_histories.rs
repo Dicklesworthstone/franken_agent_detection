@@ -1,6 +1,6 @@
 //! Complete native chat arrays remain readable and coherent at large sizes.
 #![cfg(feature = "codebuff")]
-use franken_agent_detection::{CodebuffConnector, Connector, ScanContext, ScanRoot};
+use franken_agent_detection::{CodebuffConnector, Connector, ScanContext, ScanRoot, UnreadSources};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -177,6 +177,8 @@ fn final_callback_checks_replacement_of_transcript_and_admitted_state() {
             .unwrap_err();
         assert_eq!(delivered, [changed, healthy]);
         assert!(format!("{error:#}").contains("changed during scanning"));
+        let unread = error.downcast_ref::<UnreadSources>().unwrap();
+        assert_eq!((unread.changed.len(), unread.failed), (1, 0));
     }
 }
 

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use super::super::source_read::{BudgetReader, GroupSnapshot, SourceFailures};
+use super::super::source_read::{BudgetReader, GroupSnapshot, SourceFailures, changed_source};
 use super::super::utils::{MAX_SCAN_FILE_BYTES, flatten_content, unwrap_skill_invocations};
 use super::SourceGroupHooks;
 use super::{
@@ -85,10 +85,9 @@ impl Snapshot {
         {
             match fs::metadata(path) {
                 Ok(_) => {
-                    return Err(io::Error::other(
+                    return Err(changed_source(
                         "Kiro V3 metadata appeared during scanning; retry required",
-                    )
-                    .into());
+                    ));
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),

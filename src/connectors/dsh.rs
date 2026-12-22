@@ -10,7 +10,7 @@ pub(crate) use discovery::detect_paths;
 use discovery::{Candidate, Source, sources};
 use records::Session;
 
-use super::source_read::{SourceFailures, SourceSnapshot};
+use super::source_read::{SourceFailures, SourceSnapshot, changed_source};
 use super::{
     Connector, DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks, file_modified_since, franken_detection_for_connector,
@@ -38,10 +38,9 @@ fn admit(candidate: &Candidate) -> Result<()> {
 fn check_source(snapshot: &SourceSnapshot, source: &Source) -> Result<()> {
     snapshot.check(&source.candidate.path)?;
     if !source.candidate.still_current() {
-        return Err(std::io::Error::other(
+        return Err(changed_source(
             "DeepSeek session generation changed during scanning; retry required",
-        )
-        .into());
+        ));
     }
     Ok(())
 }

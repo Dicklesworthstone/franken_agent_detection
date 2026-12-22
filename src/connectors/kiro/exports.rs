@@ -6,10 +6,11 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
+use super::super::source_read::changed_source;
 use super::super::utils::{read_capped_bytes, source_file_modified_since};
 use super::legacy::Saved;
 use super::{
@@ -146,7 +147,9 @@ impl Source {
         if self.root.mirrored_source_path.is_some()
             && self.root.mirrored_file().as_ref() != Some(path)
         {
-            bail!("Kiro export mirror changed during scanning; retry required");
+            return Err(changed_source(
+                "Kiro export mirror changed during scanning; retry required",
+            ));
         }
         snapshot.check()
     }

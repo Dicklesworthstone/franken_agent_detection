@@ -8,7 +8,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext};
-use super::super::source_read::SourceSnapshot;
+use super::super::source_read::{SourceSnapshot, changed_source};
 use super::super::utils::{env_var_nonempty, path_is_excluded, source_file_modified_since};
 use super::{SessionRoot, local_sources};
 
@@ -71,10 +71,11 @@ impl SelectedFile {
     ) -> Result<()> {
         body.check(&self.primary.source_path)?;
         if let Some(path) = &self.sidecar_path {
-            anyhow::ensure!(
-                regular_file(path) == sidecar.is_some(),
-                "Claude subagent metadata changed during scanning"
-            );
+            if regular_file(path) != sidecar.is_some() {
+                return Err(changed_source(
+                    "Claude subagent metadata changed during scanning",
+                ));
+            }
             if let Some(snapshot) = sidecar {
                 snapshot.check(path)?;
             }

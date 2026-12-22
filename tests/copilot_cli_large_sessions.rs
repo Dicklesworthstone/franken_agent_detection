@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use franken_agent_detection::{
     Connector, CopilotCliConnector, DiscoveredSourceRole, NormalizedConversation, Origin, Platform,
-    ScanContext, ScanRoot, SourceCompletion, SourceScanHooks, extract_tokens_for_agent,
+    ScanContext, ScanRoot, SourceCompletion, SourceScanHooks, UnreadSources,
+    extract_tokens_for_agent,
 };
 use serde_json::{Value, json};
 
@@ -598,6 +599,8 @@ fn callback_mutation_of_large_predecessor_fences_its_receipt_and_keeps_healthy_s
         )
         .unwrap_err();
     assert!(format!("{error:#}").contains("retry required"));
+    let unread = error.downcast_ref::<UnreadSources>().unwrap();
+    assert_eq!((unread.changed.len(), unread.failed), (1, 0));
     assert_eq!(delivered, [head, healthy.clone()]);
     assert_eq!(receipts, [healthy]);
 }

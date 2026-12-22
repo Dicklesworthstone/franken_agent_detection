@@ -47,7 +47,7 @@ mod trajectory;
 mod v0;
 
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
-use super::source_read::GroupSnapshot;
+use super::source_read::{GroupSnapshot, SourceFailures, changed_source};
 use super::utils::{
     dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded,
     read_capped, unwrap_skill_invocations,
@@ -773,10 +773,7 @@ impl ConversationSnapshot {
     }
 
     fn changed() -> anyhow::Error {
-        std::io::Error::other(
-            "OpenHands conversation changed during reconstruction; retry required",
-        )
-        .into()
+        changed_source("OpenHands conversation changed during reconstruction; retry required")
     }
 }
 
@@ -1167,15 +1164,7 @@ fn scan_openhands_with_callback(
     on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
 ) -> Result<()> {
     let excluded_paths = excluded_scan_paths_from_env()?;
-    let mut first_read_error: Option<anyhow::Error> = None;
-    let mut read_failure_count = 0_usize;
-    let mut record_failure = |path: &Path, error: anyhow::Error| {
-        read_failure_count = read_failure_count.saturating_add(1);
-        tracing::warn!(conversation = %path.display(), error = %error, "openhands: skipping unreadable selected conversation");
-        if first_read_error.is_none() {
-            first_read_error = Some(error);
-        }
-    };
+    let mut failures = SourceFailures::default();
     for selected in OpenHandsConnector::conversation_sources(ctx, &excluded_paths) {
         let parsed = selected
             .selected_event_files(ctx.since_ts, &excluded_paths)
@@ -1207,13 +1196,13 @@ fn scan_openhands_with_callback(
                     )
                 })?;
                 if let Err(error) = snapshot.check(&selected, &excluded_paths) {
-                    record_failure(&selected.directory, error);
+                    failures.record(&selected.directory, error);
                     continue;
                 }
                 hooks.complete(&snapshot.files.group, 1)?;
             }
             Ok(None) => {}
-            Err(error) => record_failure(&selected.directory, error),
+            Err(error) => failures.record(&selected.directory, error),
         }
     }
     for selected in trajectory::selections(ctx, &excluded_paths) {
@@ -1223,24 +1212,18 @@ fn scan_openhands_with_callback(
                 on_conversation(conversation)
                     .with_context(|| format!("emit OpenHands trajectory {}", path.display()))?;
                 if let Err(error) = selected.check(&snapshot) {
-                    record_failure(path, error);
+                    failures.record(path, error);
                 } else {
                     hooks.complete(&snapshot.group, 1)?;
                 }
             }
             Ok(None) => {}
-            Err(error) => record_failure(path, error),
+            Err(error) => failures.record(path, error),
         }
     }
 
-    first_read_error.map_or_else(
-        || Ok(()),
-        |error| {
-            Err(error.context(format!(
-                "failed to read {read_failure_count} OpenHands conversation source(s)"
-            )))
-        },
-    )
+    failures
+        .finish_with(|count, _| format!("failed to read {count} OpenHands conversation source(s)"))
 }
 
 fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {

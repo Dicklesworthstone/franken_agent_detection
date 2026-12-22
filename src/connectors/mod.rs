@@ -97,6 +97,7 @@ pub use scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanProgressTick, ScanRoot,
     SourceCompletion, SourceGroup, SourceGroupHooks, SourceScanHooks,
 };
+pub use source_read::UnreadSources;
 pub use token_extraction::{
     ExtractedTokenUsage, ModelInfo, TokenDataSource, estimate_tokens_from_content,
     extract_antigravity_tokens, extract_claude_code_tokens, extract_codex_tokens,

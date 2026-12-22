@@ -8,12 +8,12 @@ use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::Deserializer;
 use serde::de::{SeqAccess, Visitor};
 use serde_json::Value;
 
-use super::super::source_read::{BudgetReader, json_read_error};
+use super::super::source_read::{BudgetReader, changed_source, json_read_error};
 use super::super::utils::MAX_SCAN_FILE_BYTES;
 use super::v0::Timeline;
 use super::{
@@ -33,7 +33,9 @@ impl Selection {
         if self.root.mirrored_source_path.is_some()
             && self.root.mirrored_file().as_ref() != Some(path)
         {
-            bail!("OpenHands trajectory mirror changed during scanning; retry required");
+            return Err(changed_source(
+                "OpenHands trajectory mirror changed during scanning; retry required",
+            ));
         }
         snapshot.check()
     }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use franken_agent_detection::{
-    Connector, OpenHandsConnector, Origin, Platform, ScanContext, ScanRoot,
+    Connector, OpenHandsConnector, Origin, Platform, ScanContext, ScanRoot, UnreadSources,
 };
 use serde_json::{Value, json};
 
@@ -332,6 +332,8 @@ fn mutation_of_events_head_or_membership_discards_the_changed_source_before_emis
             format!("{error:#}").contains("retry required"),
             "{mutation}: {error:#}"
         );
+        let unread = error.downcast_ref::<UnreadSources>().unwrap();
+        assert_eq!((unread.changed.len(), unread.failed), (1, 0));
         assert_eq!(delivered, ["b-healthy"], "{mutation}");
     }
 }
@@ -360,6 +362,8 @@ fn callback_mutation_requests_retry_and_consumer_cancellation_takes_precedence()
             assert_eq!(delivered, ["a-changing"]);
         } else {
             assert!(format!("{error:#}").contains("retry required"));
+            let unread = error.downcast_ref::<UnreadSources>().unwrap();
+            assert_eq!((unread.changed.len(), unread.failed), (1, 0));
             assert_eq!(delivered, ["a-changing", "b-healthy"]);
         }
     }
@@ -519,6 +523,8 @@ fn copied_event_directory_membership_changes_require_a_complete_retry() {
     let connector = OpenHandsConnector::new();
     let error = connector.scan(&changing).unwrap_err();
     assert!(format!("{error:#}").contains("retry required"));
+    let unread = error.downcast_ref::<UnreadSources>().unwrap();
+    assert_eq!((unread.changed.len(), unread.failed), (1, 0));
     let retry = connector.scan(&ctx).unwrap();
     assert_eq!(retry.len(), 1);
     assert_eq!(retry[0].messages.len(), 2);

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
-use franken_agent_detection::{Connector, McodeConnector, ScanContext, ScanRoot};
+use franken_agent_detection::{Connector, McodeConnector, ScanContext, ScanRoot, UnreadSources};
 
 fn write_session(base: &Path, id: &str, transcript: &str) -> PathBuf {
     let dir = base.join(format!("v2/sessions/2026/12/04/08-52-31-674-session_{id}"));
@@ -209,6 +209,8 @@ fn delivered_transcript_and_manifest_changes_retry_without_losing_healthy_siblin
                     );
                 } else {
                     assert!(format!("{error:#}").contains("retry required"));
+                    let unread = error.downcast_ref::<UnreadSources>().unwrap();
+                    assert_eq!((unread.changed.len(), unread.failed), (1, 0));
                 }
             }
         }
@@ -242,6 +244,8 @@ fn same_size_and_mtime_replacements_after_delivery_keep_the_original_snapshot() 
             .unwrap_err();
         assert_eq!(emitted, 1);
         assert!(format!("{error:#}").contains("retry required"));
+        let unread = error.downcast_ref::<UnreadSources>().unwrap();
+        assert_eq!((unread.changed.len(), unread.failed), (1, 0));
         assert!(format!("{error:#}").contains(target.to_str().unwrap()));
     }
 }

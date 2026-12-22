@@ -98,8 +98,8 @@ pub use connectors::zcode::ZCodeConnector;
 #[cfg(feature = "connectors")]
 pub use connectors::{
     Connector, DiscoveredSourceFile, DiscoveredSourceRole, PathTrie, ScanContext, ScanProgressTick,
-    ScanRoot, SourceCompletion, SourceGroup, SourceGroupHooks, SourceScanHooks, WorkspaceCache,
-    aider::AiderConnector, amp::AmpConnector, antigravity::AntigravityConnector,
+    ScanRoot, SourceCompletion, SourceGroup, SourceGroupHooks, SourceScanHooks, UnreadSources,
+    WorkspaceCache, aider::AiderConnector, amp::AmpConnector, antigravity::AntigravityConnector,
     claude_code::ClaudeCodeConnector, clawdbot::ClawdbotConnector, cline::ClineConnector,
     codex::CodexConnector, continue_dev::ContinueConnector, copilot::CopilotConnector,
     copilot_cli::CopilotCliConnector, devin::DevinConnector, estimate_tokens_from_content,

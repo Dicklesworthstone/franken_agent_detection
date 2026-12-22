@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use franken_agent_detection::{
     Connector, DiscoveredSourceFile, DshConnector, ScanContext, ScanRoot, SourceCompletion,
-    SourceScanHooks,
+    SourceScanHooks, UnreadSources,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -150,6 +150,8 @@ fn replacing_a_selected_log_with_a_directory_is_a_retryable_source_failure() {
         io::ErrorKind::Other
     );
     assert!(format!("{error:#}").contains("retry required"));
+    let unread = error.downcast_ref::<UnreadSources>().unwrap();
+    assert_eq!((unread.changed.len(), unread.failed), (1, 0));
     assert_eq!(emitted, [fixture.paths[1].clone()]);
     assert_eq!(completed, emitted);
 }

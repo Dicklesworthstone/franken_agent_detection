@@ -36,6 +36,7 @@ use super::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks,
 };
+use super::source_read::{SourceFailures, changed_source};
 use super::utils::{
     dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, is_injected_context_message,
     path_is_excluded,
@@ -215,34 +216,6 @@ impl RolloutFormat {
 enum FileScanMetadata {
     Process(Option<fs::Metadata>),
     Skip,
-}
-
-/// Keep healthy sources moving while retaining a bounded, actionable failure
-/// report. Consumer callback errors never enter this source-only accumulator.
-#[derive(Default)]
-struct SourceReadFailures {
-    first: Option<anyhow::Error>,
-    count: usize,
-}
-
-impl SourceReadFailures {
-    fn record(&mut self, path: &Path, error: anyhow::Error) {
-        tracing::warn!(path = %path.display(), error = %error, "codex skipping unreadable source");
-        self.count += 1;
-        if self.first.is_none() {
-            self.first = Some(error.context(format!("read Codex source {}", path.display())));
-        }
-    }
-
-    fn finish(self) -> Result<()> {
-        match self.first {
-            Some(error) => Err(error.context(format!(
-                "Codex scan could not read {} source(s)",
-                self.count
-            ))),
-            None => Ok(()),
-        }
-    }
 }
 
 /// An exact JSONL exclusion applies to the plain and compressed representation
@@ -696,7 +669,7 @@ fn scan_codex_with_hooks(
     }
 
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
-    let mut read_failures = SourceReadFailures::default();
+    let mut read_failures = SourceFailures::default();
 
     for selection in roots {
         let root = &selection.root;
@@ -820,7 +793,7 @@ fn scan_codex_with_hooks(
                     if first && format == RolloutFormat::ExecCapture {
                         read_failures.record(
                             &file,
-                            anyhow::anyhow!("Codex exec header changed before scan"),
+                            changed_source("Codex exec header changed before scan"),
                         );
                         continue 'sources;
                     }
@@ -992,7 +965,7 @@ fn scan_codex_with_hooks(
         }
     }
 
-    read_failures.finish()
+    read_failures.finish_with(|count, _| format!("Codex scan could not read {count} source(s)"))
 }
 
 impl Connector for CodexConnector {

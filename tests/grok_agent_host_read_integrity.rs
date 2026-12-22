@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use franken_agent_detection::connectors::sqlite_sync::{Connection, ConnectionExt};
-use franken_agent_detection::{Connector, GrokConnector, ScanContext, ScanRoot, SourceScanHooks};
+use franken_agent_detection::{
+    Connector, GrokConnector, ScanContext, ScanRoot, SourceScanHooks, UnreadSources,
+};
 use frankensqlite::compat::RowExt;
 use serde_json::json;
 
@@ -56,6 +58,8 @@ fn same_size_database_replacement_after_selection_retries_and_streams_healthy_si
     assert!(changed.load(Ordering::SeqCst));
     assert_eq!(delivered, [fixture::OTHER]);
     assert!(format!("{error:#}").contains("retry required"));
+    let unread = error.downcast_ref::<UnreadSources>().unwrap();
+    assert_eq!((unread.changed.len(), unread.failed), (1, 0));
 }
 
 #[test]

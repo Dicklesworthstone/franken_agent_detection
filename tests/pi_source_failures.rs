@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use franken_agent_detection::{
     Connector, OmpConnector, PiAgentConnector, ScanContext, ScanRoot, SourceCompletion,
-    SourceScanHooks,
+    SourceScanHooks, UnreadSources,
 };
 use tempfile::TempDir;
 
@@ -263,6 +263,11 @@ fn changed_sources_require_retry_and_never_receive_a_completion_receipt() {
                 )
                 .unwrap_err();
             assert!(format!("{error:#}").contains("retry required"));
+            let unread = error.downcast_ref::<UnreadSources>().unwrap();
+            assert_eq!(
+                (&unread.changed[..], unread.failed),
+                (&fixture.files[..1], 0)
+            );
             let expected = if change_during_callback {
                 fixture.files.clone()
             } else {
@@ -350,6 +355,8 @@ fn atomic_mirror_replacements_with_old_mtime_never_complete_stale_history() {
                 )
                 .unwrap_err();
             assert!(format!("{error:#}").contains("retry required"));
+            let unread = error.downcast_ref::<UnreadSources>().unwrap();
+            assert_eq!((unread.changed.len(), unread.failed), (1, 0));
             if connector.supports_source_boundaries() {
                 assert_eq!(completed, fixture.files[1..]);
             } else {

@@ -8,7 +8,7 @@ use std::io::{self, BufRead, BufReader};
 use std::iter::FusedIterator;
 use std::path::{Path, PathBuf};
 
-use super::super::source_read::{BudgetReader, SourceRevision};
+use super::super::source_read::{BudgetReader, SourceRevision, changed_source_as};
 use super::super::{ScanProgressTick, utils::MAX_SCAN_FILE_BYTES};
 
 pub(super) struct Records<R> {
@@ -120,7 +120,8 @@ impl SessionLines {
                 || metadata.len() != self.length
                 || SourceRevision::from_metadata(&metadata)? != self.revision
             {
-                return Err(io::Error::other(
+                return Err(changed_source_as(
+                    io::ErrorKind::Other,
                     "Craft session source changed during scanning; retry required",
                 ));
             }

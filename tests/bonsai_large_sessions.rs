@@ -235,7 +235,7 @@ mod compact_projection {
 
     use franken_agent_detection::{
         BonsaiConnector, Connector, NormalizedConversation, ScanContext, ScanRoot, SourceScanHooks,
-        TokenDataSource, extract_tokens_for_agent,
+        TokenDataSource, UnreadSources, extract_tokens_for_agent,
     };
     use serde_json::{Value, json};
 
@@ -556,6 +556,8 @@ mod compact_projection {
             )
             .unwrap_err();
         assert!(format!("{error:#}").contains("retry required"));
+        let unread = error.downcast_ref::<UnreadSources>().unwrap();
+        assert_eq!((unread.changed.len(), unread.failed), (1, 0));
         assert_eq!(streamed.len(), 2);
         assert_eq!(
             serde_json::to_value(&streamed[0]).unwrap(),

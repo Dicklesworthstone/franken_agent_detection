@@ -13,7 +13,7 @@ use anyhow::{Result, ensure};
 use chrono::NaiveDateTime;
 
 use super::super::scan::ScanProgressTick;
-use super::super::source_read::{BudgetReader, SourceRevision};
+use super::super::source_read::{BudgetReader, SourceRevision, changed_source};
 use super::super::utils::MAX_SCAN_FILE_BYTES;
 
 #[derive(Clone, Copy)]
@@ -77,12 +77,14 @@ impl HistoryReader {
 
     pub(super) fn check(&self) -> Result<()> {
         for metadata in [self.file.metadata()?, fs::metadata(&self.path)?] {
-            ensure!(
-                metadata.is_file()
-                    && metadata.len() == self.length
-                    && SourceRevision::from_metadata(&metadata)? == self.revision,
-                "Aider history changed during scanning; retry required"
-            );
+            if !metadata.is_file()
+                || metadata.len() != self.length
+                || SourceRevision::from_metadata(&metadata)? != self.revision
+            {
+                return Err(changed_source(
+                    "Aider history changed during scanning; retry required",
+                ));
+            }
         }
         Ok(())
     }

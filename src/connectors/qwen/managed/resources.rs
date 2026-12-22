@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::connectors::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanRoot};
-use crate::connectors::source_read::{BudgetReader, SourceSnapshot};
+use crate::connectors::source_read::{BudgetReader, SourceSnapshot, changed_source};
 use crate::connectors::utils::{MAX_SCAN_FILE_BYTES, path_is_excluded};
 
 const MAX_RESOURCE_BYTES: u64 = 64 * 1024 * 1024;
@@ -592,11 +592,10 @@ fn invalid(message: impl Into<String>) -> anyhow::Error {
 }
 
 fn changed(path: &Path) -> anyhow::Error {
-    io::Error::other(format!(
+    changed_source(format!(
         "Qwen managed resource {} changed during scanning; retry required",
         path.display()
     ))
-    .into()
 }
 
 #[cfg(test)]

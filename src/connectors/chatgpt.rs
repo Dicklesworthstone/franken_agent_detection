@@ -74,7 +74,7 @@ use super::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks,
 };
-use super::source_read::SourceSnapshot;
+use super::source_read::{SourceFailures, SourceSnapshot};
 use super::utils::{
     excluded_scan_paths_from_env, path_is_excluded, read_capped_bytes, unwrap_skill_invocations,
 };
@@ -1487,11 +1487,8 @@ impl Connector for ChatGptConnector {
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
-        let mut first_failure = None;
-        let mut defer = |path: &Path, error: anyhow::Error| {
-            tracing::warn!(path = %path.display(), %error, "ChatGPT source needs retry");
-            first_failure.get_or_insert(error);
-        };
+        let mut failures = SourceFailures::default();
+        let mut defer = |path: &Path, error: anyhow::Error| failures.record(path, error);
         self.visit_sources(ctx, &excluded_paths, &mut |root, path, format| {
             let discovered = DiscoveredSourceFile::new(
                 "chatgpt",
@@ -1580,7 +1577,15 @@ impl Connector for ChatGptConnector {
             }
             Ok(())
         })?;
-        first_failure.map_or(Ok(()), Err)
+        // Hosts often show only the top message, so it names the source and the
+        // reason, such as an export over the size limit.
+        failures.finish_with(|count, first| {
+            format!(
+                "chatgpt: {count} source(s) could not be read completely, first {}: {}",
+                first.path.display(),
+                first.error
+            )
+        })
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {

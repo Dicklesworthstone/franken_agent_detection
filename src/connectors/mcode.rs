@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::json;
 
-use super::source_read::{SourceFailures, SourceSnapshot};
+use super::source_read::{SourceFailures, SourceSnapshot, changed_source};
 use super::sqlite_source::sidecar_path;
 use super::utils::{env_var_nonempty, excluded_scan_paths_from_env, path_is_excluded};
 use super::{
@@ -100,7 +100,7 @@ impl Source {
             .context("MiniMax transcript has no session directory")?;
         let session = mcode_paths::read_session(dir)?
             .filter(|s| s.session_id == self.session.session_id)
-            .context("MiniMax session identity changed before scanning")?;
+            .ok_or_else(|| changed_source("MiniMax session identity changed before scanning"))?;
         let messages = transcript::read_messages(path)?;
         snapshots.check(self)?;
         if messages.is_empty() {
@@ -224,7 +224,10 @@ impl CatalogFiles {
                     Err(e) if e.kind() == ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
                     Ok(_) => {
-                        anyhow::bail!("MiniMax catalog changed at {}; retry scan", path.display())
+                        return Err(changed_source(format!(
+                            "MiniMax catalog changed at {}; retry scan",
+                            path.display()
+                        )));
                     }
                 }
             }
@@ -268,7 +271,9 @@ impl Catalog {
         {
             use super::sqlite_source::SqliteSource;
             let source = SqliteSource::new("mcode", root.clone(), db.to_owned(), excluded)
-                .context("MiniMax runtime catalog changed during selection")?;
+                .ok_or_else(|| {
+                    changed_source("MiniMax runtime catalog changed during selection")
+                })?;
             let sessions_dir = db
                 .parent()
                 .and_then(Path::parent)

@@ -77,6 +77,7 @@ use walkdir::WalkDir;
 
 use super::jsonl::JsonlLines;
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
+use super::source_read::SourceFailures;
 use super::token_extraction::{antigravity_tool_call_id, antigravity_tool_name};
 use super::utils::{
     MAX_SCAN_FILE_BYTES, env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded,
@@ -1972,9 +1973,7 @@ fn scan_antigravity_with_callback(
     let excluded_paths = excluded_scan_paths_from_env()?;
     let roots = AntigravityConnector::source_roots(ctx);
     let mut path_keys = AntigravityPathKeys::default();
-    // Keep one original cause and a count, not a corpus-sized error list.
-    let mut first_read_error: Option<anyhow::Error> = None;
-    let mut read_failure_count = 0_usize;
+    let mut failures = SourceFailures::default();
 
     for selected in
         AntigravityConnector::conversation_sources(&roots, &excluded_paths, &mut path_keys)
@@ -2010,30 +2009,13 @@ fn scan_antigravity_with_callback(
             }
             Ok(None) => {}
             Err(error) => {
-                read_failure_count = read_failure_count.saturating_add(1);
-                tracing::warn!(
-                    transcript = %selected.transcript.display(),
-                    error = %error,
-                    "antigravity: skipping unreadable selected transcript"
-                );
-                if first_read_error.is_none() {
-                    first_read_error = Some(anyhow::Error::new(error).context(format!(
-                        "read antigravity transcript {}",
-                        selected.transcript.display()
-                    )));
-                }
+                failures.record(&selected.transcript, error.into());
             }
         }
     }
 
-    first_read_error.map_or_else(
-        || Ok(()),
-        |error| {
-            Err(error.context(format!(
-                "failed to read {read_failure_count} Antigravity transcript source(s)"
-            )))
-        },
-    )
+    failures
+        .finish_with(|count, _| format!("failed to read {count} Antigravity transcript source(s)"))
 }
 
 fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {

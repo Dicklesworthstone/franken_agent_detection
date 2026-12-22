@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use frankensqlite::compat::{OpenFlags, RowExt};
 
-use super::source_read::{SourceFailures, SourceSnapshot};
+use super::source_read::{SourceFailures, SourceSnapshot, changed_source};
 use super::sqlite_source::{SqliteSource, sidecar_path};
 use super::sqlite_sync::{Connection, ConnectionExt, open_with_flags};
 use super::utils::{excluded_scan_paths_from_env, path_is_excluded};
@@ -154,10 +154,9 @@ fn read_store<T>(
     let verify = || -> Result<()> {
         if let Some(snapshot) = &snapshot {
             snapshot.check(&source.source_path)?;
-            ensure!(
-                is_quiescent(&path)?,
-                "Alma store became active; retry required"
-            );
+            if !is_quiescent(&path)? {
+                return Err(changed_source("Alma store became active; retry required"));
+            }
         }
         Ok(())
     };

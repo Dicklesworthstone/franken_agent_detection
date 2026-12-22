@@ -12,7 +12,7 @@ use super::{
     ScanContext, ScanRoot, SessionInfo, normalize_v1_message, parse_session_file, path_is_excluded,
     read_capped, sort_parts_for_message, valid_storage_id,
 };
-use crate::connectors::source_read::SourceSnapshot;
+use crate::connectors::source_read::{SourceSnapshot, changed_source};
 
 pub(super) mod events;
 
@@ -107,7 +107,7 @@ impl<'a> Snapshot<'a> {
         }
         for (directory, files) in &self.directories {
             if &json_files(directory, self.excluded)? != files {
-                return Err(io::Error::other(
+                return Err(changed_source(
                     "OpenCode session inputs changed; retry required",
                 ))
                 .with_context(|| format!("check directory {}", directory.display()));

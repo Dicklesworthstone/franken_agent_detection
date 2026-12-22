@@ -37,7 +37,7 @@ pub(super) const fn compact_session_extras(source_bytes: u64) -> bool {
 }
 
 use super::jsonl::{JsonlLines, parse_jsonl_line};
-use super::source_read::{BudgetReader, SourceSnapshot};
+use super::source_read::{BudgetReader, SourceFailures, SourceSnapshot, changed_source};
 use super::utils::{
     dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, unwrap_skill_invocations,
 };
@@ -1794,39 +1794,11 @@ impl HomeSource {
                 .iter()
                 .any(|part| part.fs_metadata_changed())
         {
-            anyhow::bail!(std::io::Error::other(
-                "session source changed during scan; retry required"
+            return Err(changed_source(
+                "session source changed during scan; retry required",
             ));
         }
         Ok(())
-    }
-}
-
-/// Preserve one actionable error chain while healthy sibling sources keep
-/// streaming. Callback errors are returned directly and never enter this list.
-#[derive(Default)]
-struct SourceReadFailures {
-    first: Option<anyhow::Error>,
-    count: usize,
-}
-
-impl SourceReadFailures {
-    fn record(&mut self, path: &Path, error: anyhow::Error) {
-        tracing::warn!(path = %path.display(), %error, "pi-family source could not be read");
-        self.count += 1;
-        if self.first.is_none() {
-            self.first = Some(error.context(format!("read source {}", path.display())));
-        }
-    }
-
-    fn finish(self, agent_slug: &str) -> Result<()> {
-        match self.first {
-            Some(error) => Err(error.context(format!(
-                "{agent_slug} scan could not read {} source(s)",
-                self.count
-            ))),
-            None => Ok(()),
-        }
     }
 }
 
@@ -2063,7 +2035,7 @@ pub fn scan_roots_with_boundaries(
     // the raw (first-seen) form.
     let mut seen_homes: HashSet<PathBuf> = HashSet::new();
     let mut seen_session_paths: HashSet<PathBuf> = HashSet::new();
-    let mut read_failures = SourceReadFailures::default();
+    let mut read_failures = SourceFailures::default();
 
     for (root, profile) in roots {
         let home = &root.path;

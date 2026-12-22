@@ -9,7 +9,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use franken_agent_detection::{
     ClineConnector, Connector, DiscoveredSourceRole, NormalizedConversation, Origin, Platform,
-    ScanContext, ScanRoot, SourceScanHooks,
+    ScanContext, ScanRoot, SourceScanHooks, UnreadSources,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -325,6 +325,8 @@ fn a_new_optional_sidecar_during_admission_requires_a_retry() {
         .unwrap_err();
     assert_eq!(delivered, 0);
     assert!(format!("{error:#}").contains("changed before reading"));
+    let unread = error.downcast_ref::<UnreadSources>().unwrap();
+    assert_eq!((unread.changed.len(), unread.failed), (1, 0));
     let retried = scan_routes(&context(temp.path(), &transcript, None));
     assert_eq!(retried.len(), 1);
     assert_eq!(

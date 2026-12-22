@@ -10,7 +10,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use franken_agent_detection::{
     Connector, DiscoveredSourceRole, OpenClawConnector, Origin, Platform, ScanContext, ScanRoot,
-    SourceScanHooks,
+    SourceScanHooks, UnreadSources,
 };
 use serde_json::json;
 
@@ -454,6 +454,8 @@ fn replacement_with_preserved_size_and_mtime_cannot_complete_an_archive() {
     assert_eq!(emitted, 1);
     assert!(!completed);
     assert!(format!("{error:#}").contains("retry required"));
+    let unread = error.downcast_ref::<UnreadSources>().unwrap();
+    assert_eq!((unread.changed.len(), unread.failed), (1, 0));
 }
 
 #[cfg(feature = "openclaw-zstd")]

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use franken_agent_detection::{
-    Connector, CraftAgentConnector, ScanContext, ScanRoot, SourceScanHooks,
+    Connector, CraftAgentConnector, ScanContext, ScanRoot, SourceScanHooks, UnreadSources,
 };
 use serde_json::json;
 
@@ -256,6 +256,8 @@ fn append_and_truncation_during_long_reads_require_retry_without_partial_deliver
         assert_eq!(emitted, [healthy]);
         assert_eq!(completed, emitted);
         assert!(format!("{error:#}").contains("retry required"));
+        let unread = error.downcast_ref::<UnreadSources>().unwrap();
+        assert_eq!((unread.changed.len(), unread.failed), (1, 0));
         assert!(ticks.load(Ordering::SeqCst) >= 3);
     }
 }
@@ -290,6 +292,8 @@ fn replacement_with_equal_length_and_mtime_during_reading_does_not_complete() {
         )
         .unwrap_err();
     assert!(format!("{error:#}").contains("retry required"));
+    let unread = error.downcast_ref::<UnreadSources>().unwrap();
+    assert_eq!((unread.changed.len(), unread.failed), (1, 0));
     assert!(ticks.load(Ordering::SeqCst) >= 2);
 }
 

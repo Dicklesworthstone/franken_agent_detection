@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, ErrorKind};
 
-use super::super::source_read::BudgetReader;
+use super::super::source_read::{BudgetReader, changed_source};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -171,7 +171,11 @@ impl Journal {
             match fs::symlink_metadata(path) {
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
-                Ok(_) => anyhow::bail!("journal predecessor appeared during scan; retry required"),
+                Ok(_) => {
+                    return Err(changed_source(
+                        "journal predecessor appeared during scan; retry required",
+                    ));
+                }
             }
         }
         Ok(())

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use franken_agent_detection::{
     Connector, NormalizedConversation, OpenHandsConnector, ScanContext, ScanRoot, SourceGroup,
-    SourceGroupHooks,
+    SourceGroupHooks, UnreadSources,
 };
 use serde_json::json;
 
@@ -131,6 +131,8 @@ fn membership_changes_during_skip_or_delivery_require_retry_without_completion()
             .unwrap_err();
         assert_eq!(delivered, !skip);
         assert!(format!("{error:#}").contains("retry required"));
+        let unread = error.downcast_ref::<UnreadSources>().unwrap();
+        assert_eq!((unread.changed.len(), unread.failed), (1, 0));
     }
 }
 

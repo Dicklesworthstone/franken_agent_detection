@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use franken_agent_detection::{
     AiderConnector, AmpConnector, Connector, DiscoveredSourceFile, ScanContext, ScanRoot,
-    SourceCompletion, SourceScanHooks,
+    SourceCompletion, SourceScanHooks, UnreadSources,
 };
 use serde_json::json;
 
@@ -236,6 +236,11 @@ fn sources_changed_during_delivery_require_retry_without_receipts() {
         assert_eq!(delivered, fixture.files);
         assert_eq!(completed, fixture.files[1..]);
         assert!(format!("{error:#}").contains("retry required"));
+        let unread = error.downcast_ref::<UnreadSources>().unwrap();
+        assert_eq!(
+            (&unread.changed[..], unread.failed),
+            (&fixture.files[..1], 0)
+        );
     }
 }
 
@@ -280,6 +285,11 @@ fn same_size_replacement_with_preserved_mtime_is_not_a_stable_source() {
         assert_eq!(delivered, fixture.files[1..]);
         assert_eq!(completed, delivered);
         assert!(format!("{error:#}").contains("retry required"));
+        let unread = error.downcast_ref::<UnreadSources>().unwrap();
+        assert_eq!(
+            (&unread.changed[..], unread.failed),
+            (&fixture.files[..1], 0)
+        );
     }
 }
 
@@ -412,6 +422,8 @@ fn same_size_replacement_during_delivery_never_receives_completion() {
         assert_eq!(delivered, fixture.files, "{provider}");
         assert_eq!(completed, fixture.files[1..], "{provider}");
         assert!(format!("{error:#}").contains("retry required"));
+        let unread = error.downcast_ref::<UnreadSources>().unwrap();
+        assert_eq!((unread.changed.len(), unread.failed), (1, 0));
     }
 }
 

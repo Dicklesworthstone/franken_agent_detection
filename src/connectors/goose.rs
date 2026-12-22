@@ -36,6 +36,7 @@ use serde::Deserialize;
 use walkdir::WalkDir;
 
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
+use super::source_read::SourceFailures;
 use super::utils::{
     MAX_SCAN_FILE_BYTES, dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env,
     path_is_excluded, source_file_modified_since, unwrap_skill_invocations,
@@ -983,8 +984,7 @@ impl Connector for GooseConnector {
             exports,
         } = Self::selected_sources(ctx)?;
         let mut owned_sessions = HashSet::new();
-        let mut first_read_error: Option<anyhow::Error> = None;
-        let mut read_failure_count = 0usize;
+        let mut failures = SourceFailures::default();
 
         for source in databases {
             let emit_conversations = source.modified_since(ctx);
@@ -1013,18 +1013,7 @@ impl Connector for GooseConnector {
                     .map(|id| Self::session_identity(&source.database, id)),
             );
             if let Err(error) = result {
-                read_failure_count += 1;
-                tracing::debug!(
-                    path = %source.database.source_path.display(),
-                    %error,
-                    "goose sqlite: failed to read selected store"
-                );
-                if first_read_error.is_none() {
-                    first_read_error = Some(error.context(format!(
-                        "failed to read Goose SQLite store: {}",
-                        source.database.source_path.display()
-                    )));
-                }
+                failures.record(&source.database.source_path, error);
             }
         }
 
@@ -1037,15 +1026,7 @@ impl Connector for GooseConnector {
                     on_conversation(conversation)?;
                 }
                 Ok(None) => {}
-                Err(error) => {
-                    read_failure_count += 1;
-                    first_read_error.get_or_insert_with(|| {
-                        error.context(format!(
-                            "failed to read Goose JSON export: {}",
-                            source.source_path.display()
-                        ))
-                    });
-                }
+                Err(error) => failures.record(&source.source_path, error),
             }
         }
 
@@ -1079,28 +1060,11 @@ impl Connector for GooseConnector {
                         on_conversation(conversation)?;
                     }
                 }
-                Err(error) => {
-                    read_failure_count += 1;
-                    tracing::debug!(
-                        path = %source.source_path.display(),
-                        %error,
-                        "goose jsonl: failed to read selected history"
-                    );
-                    if first_read_error.is_none() {
-                        first_read_error = Some(error.context(format!(
-                            "failed to read Goose JSONL history: {}",
-                            source.source_path.display()
-                        )));
-                    }
-                }
+                Err(error) => failures.record(&source.source_path, error),
             }
         }
 
-        first_read_error.map_or(Ok(()), |error| {
-            Err(error.context(format!(
-                "goose: failed to read {read_failure_count} selected source(s)"
-            )))
-        })
+        failures.finish_with(|count, _| format!("goose: failed to read {count} selected source(s)"))
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {

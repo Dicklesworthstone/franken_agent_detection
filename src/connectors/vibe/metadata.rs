@@ -15,7 +15,7 @@ use super::{VibeConnector, mirror::SessionRoot};
 use crate::connectors::file_modified_since;
 use crate::connectors::parse_timestamp;
 use crate::connectors::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext};
-use crate::connectors::source_read::{BudgetReader, SourceSnapshot};
+use crate::connectors::source_read::{BudgetReader, SourceSnapshot, changed_source};
 use crate::connectors::utils::path_is_excluded;
 use crate::types::NormalizedConversation;
 
@@ -46,11 +46,12 @@ impl SelectedFile {
                     .check(path)
                     .with_context(|| format!("Vibe metadata {}", path.display()))?;
             }
-            anyhow::ensure!(
-                regular_file(path) == sidecar.is_some(),
-                "Vibe metadata {} changed during scanning; retry required",
-                path.display()
-            );
+            if regular_file(path) != sidecar.is_some() {
+                return Err(changed_source(format!(
+                    "Vibe metadata {} changed during scanning; retry required",
+                    path.display()
+                )));
+            }
         }
         Ok(())
     }

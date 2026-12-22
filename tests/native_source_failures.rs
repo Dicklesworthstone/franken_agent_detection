@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use franken_agent_detection::{
     Connector, DiscoveredSourceFile, GeminiConnector, KiroConnector, QwenConnector, ScanContext,
-    ScanRoot, SourceCompletion, SourceScanHooks,
+    ScanRoot, SourceCompletion, SourceScanHooks, UnreadSources,
 };
 use serde_json::json;
 
@@ -291,6 +291,11 @@ fn sources_changed_during_delivery_require_retry_without_receipts() {
             assert!(completed.is_empty());
         }
         assert!(format!("{error:#}").contains("retry required"));
+        let unread = error.downcast_ref::<UnreadSources>().unwrap();
+        assert_eq!(
+            (&unread.changed[..], unread.failed),
+            (&fixture.files[..1], 0)
+        );
         assert!(error.to_string().contains("1 source(s)"));
     }
 }
@@ -327,6 +332,11 @@ fn preserved_mtime_and_size_do_not_hide_replaced_sources() {
             .unwrap_err();
         assert_eq!(delivered, fixture.files[1..], "{format}");
         assert!(format!("{error:#}").contains("retry required"));
+        let unread = error.downcast_ref::<UnreadSources>().unwrap();
+        assert_eq!(
+            (&unread.changed[..], unread.failed),
+            (&fixture.files[..1], 0)
+        );
     }
 }
 

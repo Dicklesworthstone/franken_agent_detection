@@ -11,7 +11,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use franken_agent_detection::{
     Connector, DiscoveredSourceRole, Origin, PiDurableConnector, ScanContext, ScanRoot,
-    SourceScanHooks,
+    SourceScanHooks, UnreadSources,
 };
 use serde_json::{Value, json};
 
@@ -365,6 +365,8 @@ fn admission_changes_and_document_read_errors_report_after_healthy_stores() {
         .unwrap_err();
     assert_eq!(delivered, [healthy_main.clone()]);
     assert!(format!("{error:#}").contains("changed before reading"));
+    let unread = error.downcast_ref::<UnreadSources>().unwrap();
+    assert_eq!((unread.changed.len(), unread.failed), (1, 0));
 
     store(broken_main.parent().unwrap());
     fs::write(&broken_doc, b"\xffinvalid UTF-8").unwrap();
@@ -624,6 +626,8 @@ fn primary_replacement_during_progress_retries_without_blocking_healthy_stores()
         .unwrap_err();
     assert_eq!(delivered, [healthy.clone()]);
     assert!(format!("{error:#}").contains("changed before reading"));
+    let unread = error.downcast_ref::<UnreadSources>().unwrap();
+    assert_eq!((unread.changed.len(), unread.failed), (1, 0));
     assert!(error.downcast_ref::<std::io::Error>().is_some());
     assert!(!completed.contains(&selected));
     if connector.supports_source_boundaries() {
@@ -668,6 +672,8 @@ fn primary_replacement_in_admission_hook_retries_but_explicit_skips_stay_skipped
     assert_eq!(delivered, [healthy.clone()]);
     assert_eq!(completed, [healthy]);
     assert!(format!("{error:#}").contains("changed before reading"));
+    let unread = error.downcast_ref::<UnreadSources>().unwrap();
+    assert_eq!((unread.changed.len(), unread.failed), (1, 0));
     assert!(error.downcast_ref::<std::io::Error>().is_some());
 
     let ctx = context(&selected, None).with_progress_tick(Arc::new(|| {
@@ -735,6 +741,8 @@ fn replaced_primary_and_documents_cannot_complete_after_delivery() {
             .unwrap_err();
         assert_eq!(delivered, [selected.clone(), healthy.clone()]);
         assert!(format!("{error:#}").contains("changed during delivery"));
+        let unread = error.downcast_ref::<UnreadSources>().unwrap();
+        assert_eq!((unread.changed.len(), unread.failed), (1, 0));
         assert!(error.downcast_ref::<std::io::Error>().is_some());
         assert!(!completed.contains(&selected));
         if connector.supports_source_boundaries() {

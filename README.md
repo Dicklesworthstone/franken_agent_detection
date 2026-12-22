@@ -302,6 +302,7 @@ Beyond `scan`:
 | `discover_source_files` | Pre-parse list of the files a scan will read (role, origin, size/mtime), so hosts can mirror sources before parsing |
 | `scan_with_callback` / `supports_streaming_scan` | Emit conversations incrementally instead of materializing the corpus (supported by all 34 connectors) |
 | `scan_with_source_boundaries` / `supports_source_boundaries` | Resumable ingestion: a pre-parse skip predicate and a per-source completion event (with required sidecars such as SQLite WALs), available when complete reconstruction sources can be certified |
+| `UnreadSources` (`error.downcast_ref::<UnreadSources>()`) | What a failed scan left out after delivering every other source: `changed` lists sources written, replaced or removed while the scan read them, which the next scan reads; `failed` counts all others |
 | `scan_with_source_groups` / `supports_source_groups` | Resume from the current transcript and all selected dependencies, including optional files that appeared since the previous scan |
 | `ScanRoot::remote` + `Origin` + `with_mirrored_source_path` | Scan synced copies of remote machines across all 30 store-based connectors (`ScanRoot::mirrored_store`), keeping host provenance |
 | `ScanRoot::with_rewrite` / `with_agent_rewrite` / `with_mapping` (`apply_workspace_rewrite`) | Rewrite remote workspace prefixes (`from -> to`, optionally scoped to canonical agent slugs/aliases) and record `metadata.cass.workspace_original` across all 34 connectors |
@@ -657,9 +658,9 @@ finite histories made of smaller records. An oversized line returns a terminal
 Codex streaming scans continue through healthy sibling rollouts after a source
 cannot be opened, fails its read budget, contains an incomplete tail, or changes
 while being read. Failed sources emit neither partial conversations nor
-completion receipts. After delivering healthy sources, the scan returns the
-first source error with a failure count and its original error chain so the
-host can retry. Conversation and completion callback errors stop immediately.
+completion receipts. After delivering healthy sources, the scan returns one
+source error with a failure count and its original error chain so the host can
+retry. Conversation and completion callback errors stop immediately.
 The collecting `scan` API still returns an error if any selected source failed.
 
 Codex paginated histories also import native `event_msg/item_completed` records:

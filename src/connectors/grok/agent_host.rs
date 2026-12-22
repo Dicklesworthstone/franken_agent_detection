@@ -332,15 +332,12 @@ fn parse(
 
 pub(super) fn scan(
     ctx: &ScanContext,
-    failures: &mut usize,
-    first_error: &mut Option<anyhow::Error>,
+    failures: &mut SourceFailures,
     on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
 ) -> Result<()> {
     let selection = selected(ctx)?;
     for (path, error) in selection.failures {
-        tracing::warn!(path = %path.display(), %error, "grok: agent-host selection needs retry");
-        *failures += 1;
-        first_error.get_or_insert_with(|| error.context(format!("Grok source {}", path.display())));
+        failures.record(&path, error);
     }
     // Pin all selected generations before invoking the host. A callback for
     // an earlier session can replace a later database without changing its
@@ -370,11 +367,7 @@ pub(super) fn scan(
             Err(error) => Some(error),
         };
         if let Some(error) = error {
-            tracing::warn!(path = %session.dir.display(), %error, "grok: agent-host source needs retry");
-            *failures += 1;
-            first_error.get_or_insert_with(|| {
-                error.context(format!("Grok session {}", session.dir.display()))
-            });
+            failures.record(&session.dir, error);
         }
     }
     Ok(())

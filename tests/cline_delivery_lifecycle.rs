@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
-use franken_agent_detection::{ClineConnector, Connector, ScanContext, ScanRoot, SourceGroupHooks};
+use franken_agent_detection::{
+    ClineConnector, Connector, ScanContext, ScanRoot, SourceGroupHooks, UnreadSources,
+};
 use serde_json::{Value, json};
 
 const EXTENSION: &str = ".config/Code/User/globalStorage/saoudrizwan.claude-dev";
@@ -101,6 +103,8 @@ fn final_callback_checks_native_identity_of_every_migration_input() {
             .unwrap_err();
         assert_eq!(delivered, 1);
         assert!(format!("{error:#}").contains("changed during delivery"));
+        let unread = error.downcast_ref::<UnreadSources>().unwrap();
+        assert_eq!((unread.changed.len(), unread.failed), (1, 0));
         let after = fs::metadata(target).unwrap();
         assert_eq!(before.len(), after.len());
         assert_eq!(before.modified().unwrap(), after.modified().unwrap());
@@ -132,6 +136,8 @@ fn migration_decisions_are_fenced_by_snapshots_taken_before_admission() {
         .unwrap_err();
     assert_eq!(delivered, 0);
     assert!(format!("{error:#}").contains("changed before reading"));
+    let unread = error.downcast_ref::<UnreadSources>().unwrap();
+    assert_eq!((unread.changed.len(), unread.failed), (1, 0));
     // A fresh scan observes the new unpaired ownership decision.
     assert_eq!(
         ClineConnector::new().scan(&context(home.path())).unwrap().len(),
@@ -157,6 +163,8 @@ fn a_mutating_sink_requires_retry_after_delivering_healthy_siblings() {
     assert_eq!(delivered, [first, second]);
     assert!(format!("{error:#}").contains("1 selected source"));
     assert!(format!("{error:#}").contains("changed during delivery"));
+    let unread = error.downcast_ref::<UnreadSources>().unwrap();
+    assert_eq!((unread.changed.len(), unread.failed), (1, 0));
 }
 
 #[test]
@@ -233,6 +241,8 @@ fn native_timestamp_precision_is_checked_even_within_one_display_millisecond() {
         })
         .unwrap_err();
     assert!(format!("{error:#}").contains("changed during delivery"));
+    let unread = error.downcast_ref::<UnreadSources>().unwrap();
+    assert_eq!((unread.changed.len(), unread.failed), (1, 0));
     assert_eq!(
         before.duration_since(UNIX_EPOCH).unwrap().as_millis(),
         after.duration_since(UNIX_EPOCH).unwrap().as_millis()
