@@ -24,7 +24,7 @@
 mod content;
 mod mirror;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -46,6 +46,24 @@ use crate::types::{
 };
 
 pub struct HermesConnector;
+
+/// Digest of everything one session's conversation is built from. See
+/// [`HermesConnector::read_store`].
+pub type HermesSessionDigest = [u8; 16];
+
+/// What one read of a Hermes store covered. See [`HermesConnector::read_store`].
+#[derive(Debug, Default)]
+pub struct HermesStoreRead {
+    /// The digest of every session read or reused, sorted, for the host to pass
+    /// as `known` on its next read. `None` when this store cannot show that a
+    /// message was rewritten in place; every session was then parsed.
+    pub digests: Option<Vec<HermesSessionDigest>>,
+    /// Sessions left unparsed because their digest was in `known`.
+    pub reused: usize,
+    /// Set when a session could not be read. Its digest is left out, so the
+    /// next read tries it again; the other sessions were delivered.
+    pub failure: Option<anyhow::Error>,
+}
 
 impl Default for HermesConnector {
     fn default() -> Self {
@@ -228,8 +246,13 @@ impl HermesConnector {
                 } else {
                     "NULL"
                 };
-                schema.workspace_columns =
-                    [optional("cwd"), acp_config, optional("git_repo_root")].join(", ");
+                schema.session_columns = [
+                    optional("cwd"),
+                    acp_config,
+                    optional("git_repo_root"),
+                    optional("transcript_revision"),
+                ]
+                .join(", ");
             } else {
                 schema.has_id = has("id");
                 schema.has_reasoning_content = has("reasoning_content");
@@ -252,28 +275,42 @@ impl HermesConnector {
         Ok(Some(schema))
     }
 
+    /// Read one local store, delivering only the sessions whose digest is not in
+    /// `known`, as [`Connector::scan`] would deliver them.
+    ///
+    /// All of it comes from one snapshot of the database, so a digest always
+    /// describes the conversation delivered with it. Unlike a scan, a store with
+    /// an unsupported schema is an error: a host must not mistake it for an
+    /// empty one.
+    ///
+    /// # Errors
+    /// If the database cannot be read, or with the callback's own error. A
+    /// session that cannot be read is reported in [`HermesStoreRead::failure`].
+    pub fn read_store(
+        database: &Path,
+        known: &HashSet<HermesSessionDigest>,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<HermesStoreRead> {
+        Self::read_sessions(
+            database,
+            profile_of(database),
+            Some(known),
+            &|| {},
+            on_conversation,
+        )
+    }
+
     /// Deliver complete sessions from one coherent database snapshot. Only the
     /// current transcript is retained while unrelated sessions are still pending.
     /// Provider activity timestamps are not commit clocks: an active session can
     /// keep its original start time while receiving new messages indefinitely.
-    fn stream_from_sqlite(
-        source: &SqliteSource,
-        ctx: &ScanContext,
+    fn read_sessions(
+        db_path: &Path,
+        profile: Option<&str>,
+        known: Option<&HashSet<HermesSessionDigest>>,
+        tick: &dyn Fn(),
         emit: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
-    ) -> Result<()> {
-        let db_path = &source.database.source_path;
-        let profile = db_path
-            .parent()
-            .filter(|parent| {
-                db_path.file_name().is_some_and(|file| file == "state.db")
-                    && parent
-                        .parent()
-                        .and_then(Path::file_name)
-                        .is_some_and(|name| name == "profiles")
-            })
-            .and_then(Path::file_name)
-            .and_then(|name| name.to_str())
-            .or_else(|| mirror::profile_name(&source.root, db_path));
+    ) -> Result<HermesStoreRead> {
         let conn = open_with_flags(
             db_path.to_string_lossy().as_ref(),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -285,8 +322,18 @@ impl HermesConnector {
 
         conn.read_transaction(|conn| {
             let Some(schema) = Self::schema(conn)? else {
-                return Ok(());
+                anyhow::ensure!(known.is_none(), "unsupported Hermes schema");
+                return Ok(HermesStoreRead::default());
             };
+            let totals = known.and_then(|_| {
+                message_totals(conn, &schema).unwrap_or_else(|error| {
+                    tracing::debug!(
+                        "hermes sqlite: reading every session in {}: {error:#}",
+                        db_path.display()
+                    );
+                    None
+                })
+            });
             let sessions: Vec<Result<HermesSession>> = conn
                 .query_map_collect(
                     &format!(
@@ -294,7 +341,7 @@ impl HermesConnector {
                         started_at, ended_at, end_reason, \
                         message_count, tool_call_count, input_tokens, output_tokens, {} \
                      FROM sessions ORDER BY id",
-                        schema.workspace_columns
+                        schema.session_columns
                     ),
                     params![],
                     |row| {
@@ -309,10 +356,22 @@ impl HermesConnector {
 
             let mut failures = SourceFailures::default();
             let mut seen_ids = HashSet::new();
+            let mut digests = totals.is_some().then(Vec::new);
+            let mut reused = 0;
             for row in sessions {
-                ctx.tick();
+                tick();
+                let mut digest = None;
                 let projected = row.and_then(|session| {
                     if !seen_ids.insert(session.id.clone()) {
+                        return Ok(None);
+                    }
+                    digest = totals
+                        .as_ref()
+                        .and_then(|totals| session_digest(db_path, profile, &session, totals));
+                    if digest
+                        .is_some_and(|digest| known.is_some_and(|known| known.contains(&digest)))
+                    {
+                        reused += 1;
                         return Ok(None);
                     }
                     let id = session.id.clone();
@@ -324,10 +383,23 @@ impl HermesConnector {
                     // decoding the next transcript, even after an earlier failure.
                     Ok(Some(conversation)) => emit(conversation)?,
                     Ok(None) => {}
-                    Err(error) => failures.record(db_path, error),
+                    Err(error) => {
+                        failures.record(db_path, error);
+                        continue;
+                    }
+                }
+                if let Some(digests) = &mut digests {
+                    digests.extend(digest);
                 }
             }
-            failures.finish("hermes sessions")
+            if let Some(digests) = &mut digests {
+                digests.sort_unstable();
+            }
+            Ok(HermesStoreRead {
+                digests,
+                reused,
+                failure: failures.finish("hermes sessions").err(),
+            })
         })
     }
 
@@ -359,6 +431,7 @@ impl HermesConnector {
                         .filter(|root| !root.trim().is_empty())
                 })
                 .map(PathBuf::from),
+            transcript_revision: row.get_typed(15).ok(),
         })
     }
 
@@ -600,13 +673,22 @@ impl Connector for HermesConnector {
         for source in sources {
             ctx.tick();
             let mut callback_failed = false;
-            let result = Self::stream_from_sqlite(&source, ctx, &mut |mut conversation| {
-                source.root.apply_workspace_rewrite(&mut conversation);
-                let delivered = on_conversation(conversation);
-                callback_failed = delivered.is_err();
-                delivered
-            });
-            if let Err(error) = result {
+            let db_path = &source.database.source_path;
+            let profile =
+                profile_of(db_path).or_else(|| mirror::profile_name(&source.root, db_path));
+            let result = Self::read_sessions(
+                db_path,
+                profile,
+                None,
+                &|| ctx.tick(),
+                &mut |mut conversation| {
+                    source.root.apply_workspace_rewrite(&mut conversation);
+                    let delivered = on_conversation(conversation);
+                    callback_failed = delivered.is_err();
+                    delivered
+                },
+            );
+            if let Err(error) = result.and_then(|read| read.failure.map_or(Ok(()), Err)) {
                 if callback_failed {
                     return Err(error);
                 }
@@ -663,11 +745,13 @@ struct HermesSession {
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
     workspace: Option<PathBuf>,
+    transcript_revision: Option<i64>,
 }
 
 #[derive(Default)]
 struct HermesSchema {
-    workspace_columns: String,
+    /// The optional session columns, `NULL` where this store lacks one.
+    session_columns: String,
     has_id: bool,
     has_reasoning_content: bool,
     visibility: String,
@@ -687,6 +771,125 @@ struct HermesMessage {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// The profile whose own store this is, or `None` for a home's default store.
+fn profile_of(db_path: &Path) -> Option<&str> {
+    let directory = db_path.parent()?;
+    let is_profile =
+        db_path.file_name()? == "state.db" && directory.parent()?.file_name()? == "profiles";
+    is_profile
+        .then(|| directory.file_name()?.to_str())
+        .flatten()
+}
+
+/// What shows that a session's messages changed, without reading them: totals of
+/// the messages a conversation is built from, by session. `None` if this store
+/// cannot show that a message was rewritten in place.
+///
+/// Adding, deleting, hiding or restoring a message moves these totals, and so
+/// does a changed timestamp. A rewrite moves none of them. Hermes counts those in
+/// `sessions.transcript_revision` through a trigger, which must cover every
+/// column read here. It adds the column before the trigger, so the column alone
+/// proves nothing.
+fn message_totals(
+    conn: &Connection,
+    schema: &HermesSchema,
+) -> Result<Option<HashMap<String, serde_json::Value>>> {
+    let triggers: Vec<String> = conn
+        .query_map_collect(
+            "SELECT sql FROM sqlite_master \
+             WHERE type = 'trigger' AND name = 'messages_transcript_revision_update'",
+            &[],
+            |row| row.get_typed(0),
+        )
+        .context("failed to query Hermes triggers")?;
+    let covered: HashSet<&str> = triggers
+        .first()
+        .and_then(|sql| sql.split("BEGIN").next())
+        .unwrap_or_default()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .collect();
+    let rewrites_counted = [
+        "role",
+        "content",
+        "tool_calls",
+        "tool_call_id",
+        "tool_name",
+        "reasoning",
+    ]
+    .into_iter()
+    .chain(schema.has_reasoning_content.then_some("reasoning_content"))
+    .all(|column| covered.contains(column));
+    if !rewrites_counted || !schema.has_id {
+        return Ok(None);
+    }
+    let totals: Vec<(String, serde_json::Value)> = conn
+        .query_map_collect(
+            &format!(
+                "SELECT session_id, COUNT(*), MAX(id), SUM(id), \
+                        MIN(CAST(timestamp AS REAL)), MAX(CAST(timestamp AS REAL)), \
+                        SUM(CAST(timestamp AS REAL)) \
+                 FROM messages WHERE session_id IS NOT NULL{} GROUP BY session_id",
+                schema.visibility
+            ),
+            &[],
+            |row| {
+                Ok((
+                    row.get_typed(0)?,
+                    serde_json::json!([
+                        row.get_typed::<i64>(1)?,
+                        row.get_typed::<i64>(2)?,
+                        row.get_typed::<i64>(3)?,
+                        row.get_typed::<Option<f64>>(4)?,
+                        row.get_typed::<Option<f64>>(5)?,
+                        row.get_typed::<Option<f64>>(6)?,
+                    ]),
+                ))
+            },
+        )
+        .context("failed to total Hermes messages")?;
+    Ok(Some(totals.into_iter().collect()))
+}
+
+/// Digest the database path, its profile and every session column that reaches
+/// the conversation, with the state of the session's messages. `None` for a
+/// session whose rewrites are not counted.
+fn session_digest(
+    db_path: &Path,
+    profile: Option<&str>,
+    session: &HermesSession,
+    totals: &HashMap<String, serde_json::Value>,
+) -> Option<HermesSessionDigest> {
+    let fields = serde_json::json!([
+        profile,
+        session.id,
+        session.source,
+        session.model,
+        session.title,
+        session.parent_session_id,
+        session.started_at,
+        session.ended_at,
+        session.end_reason,
+        session.message_count,
+        session.tool_call_count,
+        session.input_tokens,
+        session.output_tokens,
+        session.transcript_revision?,
+        totals.get(&session.id),
+    ]);
+    let mut hasher = blake3::Hasher::new();
+    // A path cannot hold a NUL, so the parts cannot run together.
+    hasher.update(db_path.as_os_str().as_encoded_bytes());
+    hasher.update(&[0]);
+    if let Some(workspace) = &session.workspace {
+        hasher.update(workspace.as_os_str().as_encoded_bytes());
+    }
+    hasher.update(&[0]);
+    hasher.update(fields.to_string().as_bytes());
+    let mut digest = HermesSessionDigest::default();
+    hasher.finalize_xof().fill(&mut digest);
+    Some(digest)
+}
 
 /// Convert a REAL unix timestamp (seconds, possibly fractional) to milliseconds.
 fn real_to_millis(val: f64) -> Option<i64> {
@@ -830,6 +1033,7 @@ mod tests {
         // Hermes derives per-session source paths as <db>/<external_id>.
         assert_eq!(convs[0].source_path, db_path.join("sess-scope"));
     }
+
     #[test]
     fn real_to_millis_converts_epoch_seconds() {
         assert_eq!(real_to_millis(1_700_000_000.0), Some(1_700_000_000_000));

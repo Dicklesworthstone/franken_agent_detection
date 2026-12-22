@@ -115,7 +115,7 @@ zcode = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
 # Goose: SQLite database access for Goose sessions.db
 goose = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
 # Hermes: SQLite database access for Hermes Agent state.db
-hermes = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
+hermes = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync", "dep:blake3"]
 # Crush: SQLite database access for Charm's Crush agent
 crush = ["connectors", "dep:frankensqlite", "dep:asupersync"]
 # Devin CLI: read-only access to the shared ~/.local/share/devin/cli/sessions.db

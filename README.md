@@ -525,6 +525,8 @@ consulting incomplete resume receipts. OpenClaw also uses this fallback when
 `openclaw-sqlite` is enabled: native session ownership spans SQLite and migrated
 JSONL histories, and a WAL may first appear after a database-only scan.
 OpenClaw builds without that feature retain JSONL completion hooks.
+A host that caches per session can call `HermesConnector::read_store`, which
+delivers only the sessions of a local store that changed since its last read.
 Pi and OMP likewise use the streaming fallback when `pi-sqlite` is enabled,
 because a SQLite WAL may appear after an initial database-only scan. Their
 JSONL-only builds retain source-boundary hooks. Pi durable also uses the

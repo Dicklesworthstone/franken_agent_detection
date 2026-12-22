@@ -78,6 +78,15 @@ window is since `v0.4.1` (2026-11-21).
 
 ### Added
 
+- **Hermes: read only the sessions of a store that changed.**
+  `HermesConnector::read_store` delivers the sessions whose digest the host does
+  not already hold and returns the digests for its next read, so a host need not
+  parse a whole profile again after every message. A digest covers the session
+  row, its workspace and profile, and the count, IDs, timestamps and visibility
+  of its messages, with Hermes' own `transcript_revision` for messages rewritten
+  in place. A store whose schema does not count those rewrites is read in full.
+  A session that cannot be read is reported without losing the others.
+
 - **Transcript import: normalize Codex exec stdout with exact provenance.**
   Add the explicit `CodexExec` profile for completed native messages and tool
   results, preserving completion-record byte spans, caller-qualified replay
