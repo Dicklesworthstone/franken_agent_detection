@@ -51,6 +51,8 @@ pub use connectors::codebuff::CodebuffConnector;
 pub use connectors::crush::CrushConnector;
 #[cfg(feature = "cursor")]
 pub use connectors::cursor::CursorConnector;
+#[cfg(feature = "dsh")]
+pub use connectors::dsh::DshConnector;
 #[cfg(feature = "goose")]
 pub use connectors::goose::GooseConnector;
 #[cfg(feature = "grok-bot")]
@@ -153,6 +155,7 @@ const KNOWN_CONNECTORS: &[&str] = &[
     "crush",
     "cursor",
     "devin",
+    "dsh",
     "factory",
     "gemini",
     "github-copilot",
@@ -195,6 +198,7 @@ fn canonical_connector_slug(slug: &str) -> Option<&'static str> {
         "crush" | "charm-crush" => Some("crush"),
         "cursor" => Some("cursor"),
         "devin" | "devin-cli" => Some("devin"),
+        "dsh" | "deepseek-harness" => Some("dsh"),
         "factory" | "factory-droid" => Some("factory"),
         "gemini" | "gemini-cli" => Some("gemini"),
         "github-copilot" | "copilot" => Some("github-copilot"),
@@ -268,6 +272,18 @@ fn cwd_join(parts: &[&str]) -> Option<PathBuf> {
         path.push(part);
     }
     Some(path)
+}
+
+/// DeepSeek Harness home: `DSH_HOME`, or `~/.dsh`.
+fn dsh_home() -> Option<PathBuf> {
+    let home = std::env::var("DSH_HOME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map_or_else(
+            || home_join(&[".dsh"]),
+            |value| Some(expand_leading_tilde(&value, dirs::home_dir().as_deref())),
+        )?;
+    std::path::absolute(home).ok()
 }
 
 /// Qwen's runtime store follows its own environment precedence, including
@@ -1163,6 +1179,7 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
             maybe_push(&mut out, &[".local", "share", "muse"]);
             maybe_push(&mut out, &[".config", "muse"]);
         }
+        "dsh" => out.extend(dsh_home()),
         "zcode" => {
             maybe_push(&mut out, &[".zcode", "cli", "db", "db.sqlite"]);
         }
@@ -1390,7 +1407,24 @@ fn zcode_detection_entry(roots: Option<&[PathBuf]>) -> InstalledAgentDetectionEn
     }
 }
 
+/// A folder counts as a DeepSeek Harness home when it holds a session this
+/// crate can read or the harness's own session cache, not by its name.
+fn dsh_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
+    #[cfg(feature = "dsh")]
+    let found = connectors::dsh::detect_paths(roots);
+    #[cfg(not(feature = "dsh"))]
+    let found: Vec<_> = roots
+        .iter()
+        .filter(|root| root.join("storages/session_projcache.json").is_file())
+        .cloned()
+        .collect();
+    detect_roots("dsh", &found, "DeepSeek Harness")
+}
+
 fn entry_from_detect(slug: &'static str) -> InstalledAgentDetectionEntry {
+    if slug == "dsh" {
+        return dsh_detection_entry(&default_probe_roots(slug));
+    }
     if slug == "zcode" {
         return zcode_detection_entry(None);
     }
@@ -1407,6 +1441,9 @@ fn entry_from_detect(slug: &'static str) -> InstalledAgentDetectionEntry {
 }
 
 fn entry_from_override(slug: &'static str, roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
+    if slug == "dsh" {
+        return dsh_detection_entry(roots);
+    }
     if slug == "zcode" {
         return zcode_detection_entry(Some(roots));
     }
@@ -1485,6 +1522,8 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
                 "codebuff" => vec![tilde(&[".config", "manicode", "projects"])],
                 // Mixed-content store: never copy it as a raw remote source.
                 "zcode" => Vec::new(),
+                // Only the sessions: the home also holds credentials and profiles.
+                "dsh" => vec![tilde(&[".dsh", "sessions"])],
                 "aider" => vec![tilde(&[".aider.chat.history.md"]), tilde(&[".aider"])],
                 "amp" => vec![
                     tilde(&[".local", "share", "amp"]),
@@ -2548,6 +2587,7 @@ mod tests {
                 ("grok_bot", cfg!(feature = "grok-bot")),
                 ("hermes", cfg!(feature = "hermes")),
                 ("opencode", cfg!(feature = "opencode")),
+                ("dsh", cfg!(feature = "dsh")),
                 ("zcode", cfg!(feature = "zcode")),
                 ("shelley", cfg!(feature = "shelley")),
             ]);

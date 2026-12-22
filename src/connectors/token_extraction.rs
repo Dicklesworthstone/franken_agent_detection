@@ -997,6 +997,48 @@ fn extract_opencode_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
     usage
 }
 
+/// DeepSeek Harness records the counters of one model call on the assistant
+/// message it produced. A forked session repeats its parent's messages; those
+/// are counted in the parent.
+fn extract_dsh_tokens(extra: &Value) -> ExtractedTokenUsage {
+    if extra.pointer("/cass/inherited").and_then(Value::as_bool) == Some(true) {
+        return ExtractedTokenUsage {
+            data_source: TokenDataSource::Suppressed,
+            ..Default::default()
+        };
+    }
+    let count = |key: &str| extra["usage"][key].as_i64().filter(|n| *n >= 0);
+    let string = |key: &str| {
+        extra[key]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let calls = extra
+        .pointer("/cass/tool_call_count")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    let mut usage = ExtractedTokenUsage {
+        model_name: string("model"),
+        provider: string("provider"),
+        input_tokens: count("inputTokens"),
+        output_tokens: count("outputTokens"),
+        cache_read_tokens: count("cacheReadTokens"),
+        cache_creation_tokens: count("cacheWriteTokens"),
+        thinking_tokens: count("reasoningTokens"),
+        tool_call_count: calls,
+        has_tool_calls: calls > 0,
+        ..Default::default()
+    };
+    usage.data_source = if usage.has_token_data() {
+        TokenDataSource::Api
+    } else {
+        TokenDataSource::Estimated
+    };
+    usage
+}
+
 /// Extract token usage from a message, dispatching by agent type.
 #[must_use]
 #[allow(clippy::too_many_lines)]
@@ -1011,6 +1053,7 @@ pub fn extract_tokens_for_agent(
         "codex" => extract_codex_tokens(extra),
         "opencode" => extract_opencode_tokens(extra, role),
         "zcode" => extract_zcode_tokens(extra, role),
+        "dsh" => extract_dsh_tokens(extra),
         "gemini" => extract_gemini_tokens(extra, role),
         "qwen" => extract_qwen_tokens(extra, role),
         "cline" => extract_cline_tokens(extra, role),
@@ -1315,6 +1358,26 @@ mod tests {
         assert_eq!(partial.input_tokens, None);
         assert_eq!(partial.output_tokens, None);
         assert_eq!(partial.cache_read_tokens, Some(5));
+    }
+
+    #[test]
+    fn dsh_usage_is_counted_once_and_not_for_inherited_messages() {
+        let mut extra = serde_json::json!({
+            "provider": "deepseek-official", "model": "deepseek-v4-flash",
+            "usage": {"cacheReadTokens": 100, "cacheWriteTokens": 12, "reasoningTokens": 3},
+            "cass": {"tool_call_count": 1}
+        });
+        let usage = extract_tokens_for_agent("dsh", &extra, "tool call", "assistant");
+        assert_eq!(usage.total_tokens(), Some(112));
+        assert_eq!(usage.thinking_tokens, Some(3));
+        assert_eq!(usage.provider.as_deref(), Some("deepseek-official"));
+        assert_eq!(usage.model_name.as_deref(), Some("deepseek-v4-flash"));
+        assert_eq!(usage.tool_call_count, 1);
+        assert_eq!(usage.data_source, TokenDataSource::Api);
+        extra["cass"]["inherited"] = true.into();
+        let copied = extract_tokens_for_agent("dsh", &extra, "inherited response", "assistant");
+        assert_eq!(copied.data_source, TokenDataSource::Suppressed);
+        assert_eq!(copied.total_tokens(), None);
     }
 
     #[test]

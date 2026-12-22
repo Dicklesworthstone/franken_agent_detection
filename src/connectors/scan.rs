@@ -119,6 +119,24 @@ impl ScanRoot {
         mirror::resolve(&self.path, self.mirrored_source_path.as_deref()?, store)
     }
 
+    /// Classify an owned remote subtree without treating identity as a path.
+    #[cfg(feature = "dsh")]
+    pub(crate) fn mirrored_source_suffix(&self, store: &[&str]) -> Option<Vec<&str>> {
+        if !self.origin.is_remote() {
+            return None;
+        }
+        mirror::source_suffix(self.mirrored_source_path.as_deref()?, store)
+    }
+
+    /// Resolve an exact mirrored file after checking its provider-owned parent.
+    #[cfg(feature = "dsh")]
+    pub(crate) fn mirrored_file_in_store(&self, store: &[&str]) -> Option<PathBuf> {
+        if !self.origin.is_remote() {
+            return None;
+        }
+        mirror::resolve_owned_file(&self.path, self.mirrored_source_path.as_deref()?, store)
+    }
+
     /// Get or build the cached rewrite trie.
     fn get_trie(&self) -> &Arc<PathTrie> {
         self.rewrite_trie

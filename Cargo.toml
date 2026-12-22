@@ -113,6 +113,8 @@ openclaw-sqlite = ["connectors", "dep:frankensqlite", "dep:asupersync", "dep:zst
 # `local_thread_store_compression` feature gives a finished session. Without
 # it those sessions are not discovered.
 codex-zstd = ["connectors", "dep:zstd"]
+# DeepSeek Harness appends independently compressed frames to each session log.
+dsh = ["connectors", "dep:zstd"]
 # Copilot legacy generation: pre-March-2025 VS Code chat sessions stored in
 # workspace/global `state.vscdb` (`ItemTable` key `interactive.sessions`).
 # The newer flat-JSON and append-log `chatSessions` generations need no SQLite
@@ -130,6 +132,7 @@ pi-durable = ["connectors", "dep:frankensqlite", "dep:asupersync"]
 all-connectors = [
     "connectors",
     "codex-zstd",
+    "dsh",
     "chatgpt",
     "codebuff",
     "cursor",

@@ -85,6 +85,7 @@ Custom history stores use the same environment settings as their connectors:
 | Kiro CLI v2 | `KIRO_HOME` | Replaces `~/.kiro`, including `sessions/cli`; a missing configured home does not select another profile |
 | OpenCode | `OPENCODE_STORAGE_ROOT`, `OPENCODE_SQLITE_DB` | Keeps legacy storage and SQLite independent, with default database candidates still available |
 | ZCode CLI / Desktop | `ZCODE_SESSION_DB_PATH`, `ZCODE_SESSION_DB`, `ZCODE_STORAGE_DIR` | Uses the first explicit database override, then `storage.sessionDbPath` in `cli/config.json`, then `cli/db/db.sqlite` under the storage directory; requires the `zcode` feature and a supported ZCode schema |
+| DeepSeek Harness | `DSH_HOME` | Replaces `~/.dsh`; detection needs a readable session or the harness's session cache |
 | Hermes | `HERMES_SQLITE_DB`, `HERMES_HOME` | Prefers an existing explicit database, then `$HERMES_HOME/state.db`, then the default store |
 | Crush | `CRUSH_SQLITE_DB` | Prefers an existing explicit global database, with the default as fallback |
 | Goose | `GOOSE_SQLITE_DB`, `GOOSE_PATH_ROOT` | Resolves the database and JSONL sessions directory independently, including their default fallbacks |
@@ -381,6 +382,7 @@ traversal immediately, including when a source error was already deferred.
 | `cursor`, `opencode`, `goose`, `hermes`, `crush`, `devin`, `shelley` | SQLite-backed stores for those agents |
 | `zcode` | Schema-aware ZCode CLI / Desktop SQLite transcripts |
 | `openclaw-sqlite` | OpenClaw 2 per-agent SQLite transcripts (zstd events included) |
+| `dsh` | DeepSeek Harness session logs, format 0 to 4, plain or in concatenated zstd frames |
 | `codex-zstd` | Codex rollouts compressed to `rollout-*.jsonl.zst` (Codex's `local_thread_store_compression`) |
 | `copilot-vscdb` | Legacy VS Code Copilot chat sessions in `state.vscdb` |
 | `pi-sqlite` | `pi_agent_rust` SQLite sessions for the Pi family |
@@ -426,6 +428,7 @@ coherent snapshot and nothing is recovered or checkpointed.
 | `prime_agent` | Prime Agent | session JSONL |
 | `shelley` | Shelley | `shelley.db` |
 | `windsurf` | Windsurf | detection only |
+| `dsh` | DeepSeek Harness | `~/.dsh/sessions/<project>/<session>/session*.jsonl[.zstd]`, newest generation only |
 | `zcode` | ZCode CLI / Desktop | `~/.zcode/cli/db/db.sqlite` and explicit database overrides |
 
 Pi-family transcripts keep every branch of a session (abandoned branches stay

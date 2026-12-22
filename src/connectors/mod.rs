@@ -22,6 +22,8 @@ pub mod crush;
 #[cfg(feature = "cursor")]
 pub mod cursor;
 pub mod devin;
+#[cfg(feature = "dsh")]
+pub mod dsh;
 pub mod factory;
 pub mod gemini;
 #[cfg(feature = "goose")]
@@ -340,6 +342,8 @@ pub fn get_connector_factories() -> Vec<(&'static str, fn() -> Box<dyn Connector
     v.push(("hermes", || Box::new(hermes::HermesConnector::new())));
     #[cfg(feature = "shelley")]
     v.push(("shelley", || Box::new(shelley::ShelleyConnector::new())));
+    #[cfg(feature = "dsh")]
+    v.push(("dsh", || Box::new(dsh::DshConnector::new())));
     #[cfg(feature = "zcode")]
     v.push(("zcode", || Box::new(zcode::ZCodeConnector::new())));
     v

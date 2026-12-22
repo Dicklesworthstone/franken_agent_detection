@@ -3,13 +3,62 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(feature = "dsh")]
+fn source_components(source: &str) -> Option<Vec<&str>> {
+    if source.chars().any(char::is_control) {
+        return None;
+    }
+    let parts: Vec<_> = source
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() || parts.iter().any(|part| matches!(*part, "." | "..")) {
+        return None;
+    }
+    Some(parts)
+}
+
+/// Classify a source subtree without ever using its identity as a local path.
+#[cfg(feature = "dsh")]
+pub(super) fn source_suffix<'a>(source: &'a str, store: &[&str]) -> Option<Vec<&'a str>> {
+    if store.is_empty() {
+        return None;
+    }
+    let parts = source_components(source)?;
+    let position = parts
+        .windows(store.len())
+        .position(|window| window == store)?;
+    Some(parts[position + store.len()..].to_vec())
+}
+
+/// Resolve one copied file only when its remote parent belongs to the store
+/// and the file occupies the named leaf of the transport.
+#[cfg(feature = "dsh")]
+pub(super) fn resolve_owned_file(
+    container: &Path,
+    source: &str,
+    store: &[&str],
+) -> Option<PathBuf> {
+    if store.is_empty()
+        || source.ends_with(['/', '\\'])
+        || !directory_without_links(container, container)
+    {
+        return None;
+    }
+    let parts = source_components(source)?;
+    let (basename, parents) = parts.split_last()?;
+    if basename.contains(':') || !parents.windows(store.len()).any(|window| window == store) {
+        return None;
+    }
+    let path = container.join(basename);
+    fs::symlink_metadata(&path).ok()?.is_file().then_some(path)
+}
+
 /// Map source identity to local paths; never join the remote path itself.
 pub(super) fn resolve(container: &Path, source: &str, store: &[&str]) -> Option<PathBuf> {
     if store.is_empty()
         || store.iter().any(|part| {
-            part.is_empty()
-                || matches!(*part, "." | ".." | "~")
-                || part.contains(['/', '\\', ':'])
+            part.is_empty() || matches!(*part, "." | ".." | "~") || part.contains(['/', '\\', ':'])
         })
         || source.chars().any(char::is_control)
     {
@@ -37,10 +86,13 @@ pub(super) fn resolve(container: &Path, source: &str, store: &[&str]) -> Option<
             // discovery/ingestion. Only strict-layout connectors need this.
             let strict_layout = matches!(
                 store,
-                [".factory", "sessions"] | [".prime", "agent", "sessions"]
+                [".factory" | ".dsh", "sessions"] | [".prime", "agent", "sessions"]
             );
-            (strict_layout && components.windows(store.len()).any(|window| window == store))
-                .then_some(store.len())
+            (strict_layout
+                && components
+                    .windows(store.len())
+                    .any(|window| window == store))
+            .then_some(store.len())
         })?;
     let leaf = container.join(components.last()?);
     let mut candidate = if leaf.is_dir() {
@@ -102,7 +154,10 @@ mod tests {
     #[test]
     fn qualified_subtrees_remain_narrow_for_strict_layout_providers() {
         for (source, store) in [
-            ("~/.factory/sessions/project-a", &[".factory", "sessions"][..]),
+            (
+                "~/.factory/sessions/project-a",
+                &[".factory", "sessions"][..],
+            ),
             (
                 "~/.prime/agent/sessions/project-a",
                 &[".prime", "agent", "sessions"][..],
