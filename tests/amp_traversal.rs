@@ -116,7 +116,7 @@ fn discovery_rejects_an_unreadable_subtree() {
 
     let fixture = Fixture::new();
     let permissions = fs::metadata(&fixture.removed).unwrap().permissions();
-    fs::set_permissions(&fixture.removed, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&fixture.removed, fs::Permissions::from_mode(0o0)).unwrap();
     // Root and hosts with privilege overrides may still read mode-000 paths.
     // Only assert PermissionDenied when the filesystem actually enforces it.
     let denied = fs::read_dir(&fixture.removed).is_err();
@@ -166,7 +166,7 @@ fn amp_traversal_exclusion_child() {
     let permissions = {
         use std::os::unix::fs::PermissionsExt;
         let permissions = fs::metadata(&removed).unwrap().permissions();
-        fs::set_permissions(&removed, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&removed, fs::Permissions::from_mode(0o0)).unwrap();
         permissions
     };
     let sources = connector.discover_source_files(&context(&root));

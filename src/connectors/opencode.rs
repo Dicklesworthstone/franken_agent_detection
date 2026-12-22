@@ -3840,7 +3840,7 @@ mod tests {
     }
 
     #[test]
-    fn edge_invalid_utf8_session_skipped() {
+    fn edge_invalid_utf8_session_is_reported_after_healthy_ones() {
         let dir = TempDir::new().unwrap();
         let storage = create_opencode_storage(&dir);
         let session_dir = storage.join("session").join("proj-001");
@@ -3850,11 +3850,28 @@ mod tests {
             b"\xff\xfe{\"id\":\"bad\"}",
         )
         .unwrap();
+        write_session(&storage, "proj-001", &json!({"id":"healthy"}));
+        write_message(&storage, "healthy", &json!({"id":"message", "role":"user"}));
+        write_part(
+            &storage,
+            "message",
+            &json!({"id":"part", "type":"text", "text":"healthy"}),
+        );
 
         let connector = OpenCodeConnector::new();
         let ctx = ScanContext::local_default(storage.clone(), None);
-        let convs = connector.scan(&ctx).unwrap();
-        assert_eq!(convs.len(), 0);
+        let mut delivered = Vec::new();
+        let error = connector
+            .scan_with_callback(&ctx, &mut |conversation| {
+                delivered.push(conversation.external_id);
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(delivered, [Some("healthy".to_string())]);
+        assert!(
+            format!("{error:#}").contains("sess-bad-utf8.json"),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -6218,7 +6235,9 @@ mod tests {
     #[test]
     fn sqlite_callbacks_deliver_healthy_stores_before_returning_part_read_error() {
         let broken_dir = TempDir::new().unwrap();
-        let broken_db = broken_dir.path().join("opencode.db");
+        // OpenCode keeps its database next to the `storage` it migrated from.
+        let broken_db = broken_dir.path().join("opencode/opencode.db");
+        fs::create_dir_all(broken_db.parent().unwrap()).unwrap();
         add_opencode_v2_tables(&broken_db, true);
         let conn = open_test_connection(&broken_db);
         add_opencode_v2_parts(&conn);

@@ -8,7 +8,8 @@ use std::path::Path;
 
 use franken_agent_detection::connectors::sqlite_sync::{Connection, ConnectionExt};
 use franken_agent_detection::{
-    Connector, HermesConnector, ScanContext, ScanRoot, extract_tokens_for_agent,
+    Connector, DiscoveredSourceRole, HermesConnector, ScanContext, ScanRoot,
+    extract_tokens_for_agent,
 };
 use frankensqlite::params;
 use serde_json::{Value, json};
@@ -95,7 +96,9 @@ fn native_tool_calls_multimodal_messages_and_reasoning_keep_journal_order() {
     let modified = fs::metadata(&path).unwrap().modified().unwrap();
     let connector = HermesConnector::new();
     let ctx = context(&path);
-    let sources = connector.discover_source_files(&ctx).unwrap();
+    let mut sources = connector.discover_source_files(&ctx).unwrap();
+    // The engine may leave its WAL files beside a closed database.
+    sources.retain(|source| source.role == DiscoveredSourceRole::SqliteDatabase);
     assert_eq!(sources.len(), 1);
     assert_eq!(sources[0].source_path, path);
     let conversations = connector.scan(&ctx).unwrap();

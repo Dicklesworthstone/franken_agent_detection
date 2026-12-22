@@ -1205,10 +1205,11 @@ mod tests {
         );
         let convs = connector.scan(&ctx).unwrap();
         assert_eq!(convs.len(), 1);
-        let sources = connector.discover_source_files(&ctx).unwrap();
+        let mut sources = connector.discover_source_files(&ctx).unwrap();
+        // The engine may leave its WAL files beside a closed database.
+        sources.retain(|source| source.role == DiscoveredSourceRole::SqliteDatabase);
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].source_path, db_path);
-        assert_eq!(sources[0].role, DiscoveredSourceRole::SqliteDatabase);
         assert_eq!(sources[0].scan_root, db_path);
 
         // Default detection with a store under data_dir scopes the scan to it.

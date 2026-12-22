@@ -311,7 +311,7 @@ fn an_unreadable_file_retains_unavailable_coverage_without_hiding_siblings() {
     let unreadable = directory.path().join("a.jsonl");
     fs::write(&unreadable, b"{}\n").unwrap();
     fs::write(directory.path().join("b.jsonl"), b"{\"healthy\":true}\n").unwrap();
-    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o0)).unwrap();
     // This fixture needs normal filesystem permission enforcement. Privileged
     // test runners can read mode-000 files, so exercise removal there instead.
     let privileged = fs::File::open(&unreadable).is_ok();

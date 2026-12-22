@@ -1940,7 +1940,9 @@ mod tests {
             let ctx =
                 ScanContext::with_roots(tmp.path().join("state"), vec![root.clone(), root], None);
             let connector = CursorConnector::new();
-            let discovered = connector.discover_source_files(&ctx).unwrap();
+            let mut discovered = connector.discover_source_files(&ctx).unwrap();
+            // The engine may leave its WAL files beside a closed database.
+            discovered.retain(|file| file.role == DiscoveredSourceRole::SqliteDatabase);
             assert_eq!(discovered.len(), 1, "{source}");
             assert_eq!(discovered[0].source_path, db_path);
             assert_eq!(discovered[0].origin, origin);

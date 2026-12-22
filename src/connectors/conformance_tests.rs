@@ -13,7 +13,8 @@
 #[allow(clippy::too_many_lines)]
 mod conformance {
     use crate::connectors::{
-        PathTrie, ScanContext, ScanRoot, get_connector_factories, parse_timestamp,
+        DiscoveredSourceRole, PathTrie, ScanContext, ScanRoot, get_connector_factories,
+        parse_timestamp,
     };
     use crate::types::{NormalizedConversation, NormalizedMessage, PathMapping};
     use crate::{AgentDetectOptions, AgentDetectRootOverride, detect_installed_agents};
@@ -253,8 +254,11 @@ mod conformance {
             for (slug, _) in factories {
                 assert!(!slug.is_empty(), "connector slug should not be empty");
                 assert!(
-                    slug.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
-                    "connector slug '{}' should be lowercase with underscores only",
+                    slug.starts_with(|c: char| c.is_ascii_lowercase())
+                        && slug
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                    "connector slug '{}' should be a lowercase identifier",
                     slug
                 );
             }
@@ -422,9 +426,14 @@ mod conformance {
             let sources = connector
                 .discover_source_files(&context)
                 .expect("discover Devin SQLite source");
-            assert_eq!(sources.len(), 1);
             assert_eq!(sources[0].provider_slug, "devin");
             assert_eq!(sources[0].source_path, database);
+            // The engine may leave its WAL files beside a closed database.
+            assert!(
+                sources[1..]
+                    .iter()
+                    .all(|source| source.role == DiscoveredSourceRole::MetadataSidecar)
+            );
             assert_eq!(
                 fs::read(&database).expect("read fixture after scan and discovery"),
                 original_bytes,
@@ -1282,6 +1291,22 @@ mod conformance {
                     .expect("populate Shelley db");
                     db_path
                 }
+                "zcode" => {
+                    let db_path = base.join("db.sqlite");
+                    let conn = crate::connectors::sqlite_sync::Connection::open(
+                        db_path.to_string_lossy().as_ref(),
+                    )
+                    .expect("open ZCode db");
+                    conn.execute_batch(include_str!("../../fixtures/zcode/schema.sql"))
+                        .expect("create ZCode schema");
+                    conn.execute_batch(
+                        "INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES ('s1', 'project', 's1', '/work', 'ZCode test', '0.17.1', 1700000000000, 1700000000000);
+                         INSERT INTO message VALUES ('m1', 's1', 1700000000000, 1700000000000, '{\"role\":\"user\",\"semantics\":{\"origin\":\"real_user\"}}', 0);
+                         INSERT INTO part VALUES ('p1', 'm1', 's1', 1700000000000, 1700000000000, '{\"type\":\"text\",\"text\":\"Hello ZCode\"}', 0);",
+                    )
+                    .expect("populate ZCode db");
+                    db_path
+                }
                 other => panic!("no schema conformance fixture defined for connector {other}"), // ubs:ignore[rust.ownership.panic-macro] — Fail fast if a new connector factory is added without a schema conformance fixture.
             };
             Some(ScanContext::with_roots(
@@ -1431,6 +1456,7 @@ mod conformance {
                     "openhands",
                     "qwen",
                     "shelley",
+                    "zcode",
                 ];
                 let expected_boundaries = !cross_source_connectors.contains(&slug)
                     && !(slug == "openclaw" && cfg!(feature = "openclaw-sqlite"))
@@ -1612,7 +1638,17 @@ mod conformance {
                             usage.tool_call_count > 0,
                             "{slug}: has_tool_calls must match tool_call_count > 0"
                         );
-                        if !msg.content.trim().is_empty() {
+                        // ZCode bills a turn on its assistant message, so its
+                        // user rows are deliberately never estimated.
+                        let unbilled = slug == "zcode" && msg.role == "user";
+                        assert_eq!(
+                            usage.data_source == crate::connectors::TokenDataSource::Suppressed,
+                            unbilled,
+                            "{slug}: only unbilled rows may suppress their token counts"
+                        );
+                        if unbilled {
+                            assert!(!usage.has_token_data(), "{slug}: suppressed row has counts");
+                        } else if !msg.content.trim().is_empty() {
                             match msg.role.as_str() {
                                 "user" => assert!(
                                     usage.input_tokens.is_some(),

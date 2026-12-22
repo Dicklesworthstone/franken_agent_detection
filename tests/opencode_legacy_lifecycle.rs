@@ -312,7 +312,7 @@ fn unreadable_message_directories_are_reported_by_discovery_and_scanning() {
     store.session("ses_b_good");
     let directory = bad[1].parent().unwrap();
     let old_permissions = fs::metadata(directory).unwrap().permissions();
-    fs::set_permissions(directory, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o0)).unwrap();
     if fs::read_dir(directory).is_ok() {
         // Elevated test users can bypass ordinary Unix read permissions.
         fs::set_permissions(directory, old_permissions).unwrap();

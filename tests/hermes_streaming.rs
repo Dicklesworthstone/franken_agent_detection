@@ -332,10 +332,11 @@ fn remote_profiles_skip_linked_stores_and_database_sidecars() {
     let outside = temp.path().join("outside/state.db");
     drop(database(&outside, &["foreign"]));
     drop(database(&home.join("profiles/ok/state.db"), &["visible"]));
-    drop(database(
-        &home.join("profiles/linked-wal/state.db"),
-        &["foreign"],
-    ));
+    // Copied, because the engine may leave a real WAL where the link goes.
+    let complete = temp.path().join("complete/state.db");
+    drop(database(&complete, &["foreign"]));
+    fs::create_dir_all(home.join("profiles/linked-wal")).unwrap();
+    fs::copy(&complete, home.join("profiles/linked-wal/state.db")).unwrap();
     symlink(&outside, home.join("state.db")).unwrap();
     symlink(outside.parent().unwrap(), home.join("profiles/linked")).unwrap();
     symlink(&outside, home.join("profiles/linked-wal/state.db-wal")).unwrap();

@@ -937,17 +937,12 @@ mod tests {
             "{message}"
         );
         assert!(
-            message.contains("invalid Codebuff / Freebuff transcript JSON"),
+            message.contains("incomplete Codebuff / Freebuff message"),
             "{message}"
         );
         assert!(
             message.ends_with("(and 1 more transcripts failed)"),
             "{message}"
-        );
-        assert!(
-            error
-                .chain()
-                .any(|cause| cause.downcast_ref::<serde_json::Error>().is_some())
         );
         // The collecting scan still refuses to report a partial store as whole.
         assert!(connector.scan(&context(dir.path())).is_err());
