@@ -977,8 +977,10 @@ fn normalize_gemini_message_content(
     if role == "user"
         && let Some(display) = raw.get("displayContent")
     {
+        // An attachment without a usable type has no label. The turn must not
+        // vanish then: the text sent to the model is all that is left of it.
         let visible = gemini_part_text(display);
-        if !visible.trim().is_empty() || media::has_media(display) {
+        if !visible.trim().is_empty() {
             return (visible, Vec::new());
         }
     }

@@ -11,7 +11,7 @@ fn carries_data(part: &Value) -> bool {
         || part["type"] == "image_url"
 }
 
-pub(super) fn has_media(value: &Value) -> bool {
+fn has_media(value: &Value) -> bool {
     gemini_parts(Some(value)).iter().any(carries_data)
 }
 
