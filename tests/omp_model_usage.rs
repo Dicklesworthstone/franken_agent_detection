@@ -346,7 +346,11 @@ fn late_usage_and_leaf_selection_survive_streaming_and_serialization() {
             },
         )
         .unwrap();
-    assert_eq!(completed, 1);
+    // With SQLite sessions compiled in, no source can be certified complete.
+    assert_eq!(
+        completed,
+        usize::from(connector.supports_source_boundaries())
+    );
     let expected_json = serde_json::to_value(vec![expected]).unwrap();
     assert_eq!(serde_json::to_value(streamed).unwrap(), expected_json);
     assert_eq!(serde_json::to_value(bounded).unwrap(), expected_json);

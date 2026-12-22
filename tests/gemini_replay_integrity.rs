@@ -834,20 +834,20 @@ fn thought_and_tool_normalization_preserve_compaction_memory_contract() {
             assert_eq!(message.role, "assistant");
             assert_eq!(message.extra["model"], "gemini-2.5-pro");
             assert!(!message.content.contains("BINARY_MARKER"));
-            if size >= COMPACT_THRESHOLD {
-                let expected = if message.invocations.is_empty() {
-                    json!({"model": "gemini-2.5-pro"})
-                } else {
-                    json!({"model": "gemini-2.5-pro", "cass": {"tool_call_count": 1}})
-                };
-                assert_eq!(message.extra, expected);
-                assert!(serde_json::to_vec(&message.extra).unwrap().len() < 1024);
+            if size >= COMPACT_THRESHOLD && message.invocations.is_empty() {
+                assert_eq!(message.extra, json!({"model": "gemini-2.5-pro"}));
             }
         }
+        // The tool result carries embedded bytes, so its raw record is never
+        // kept, however small the session is.
+        assert_eq!(
+            conversation.messages[1].extra,
+            json!({"id": "tools", "type": "gemini", "model": "gemini-2.5-pro",
+                "cass": {"tool_call_count": 1}})
+        );
         if size < COMPACT_THRESHOLD {
             assert_eq!(ids(&conversation), ["thoughts", "tools", "plain"]);
             assert_eq!(conversation.messages[0].extra, records[1]);
-            assert_eq!(conversation.messages[1].extra, records[2]);
             assert_eq!(conversation.messages[2].extra, records[3]);
         }
     }

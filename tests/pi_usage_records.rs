@@ -180,7 +180,11 @@ fn usage_records_survive_streaming_completion_and_serialization() {
                 },
             )
             .unwrap();
-        assert_eq!(completed, 1);
+        // With SQLite sessions compiled in, no source can be certified complete.
+        assert_eq!(
+            completed,
+            usize::from(connector.supports_source_boundaries())
+        );
         assert_eq!(serde_json::to_value(&bounded).unwrap(), expected);
         let restored: Vec<NormalizedConversation> = serde_json::from_value(expected).unwrap();
         assert_eq!(restored[0].messages[2].content, "");

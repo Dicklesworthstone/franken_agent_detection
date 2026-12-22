@@ -654,11 +654,19 @@ fn unset_and_blank_custom_variables_preserve_default_probe_roots() {
             &["home/.goose/sessions"],
             &["home/.goose/sessions", "home/.goose"],
         ),
+        // Every case here sets XDG_CONFIG_HOME, which moves the CLI's chats out
+        // of ~/.cursor. Only the IDE's transcripts are still read there.
+        (
+            "cursor",
+            &["CASS_CURSOR_PROJECTS_ROOT"],
+            &["home/.cursor/projects"],
+            &["home/.cursor/projects"],
+        ),
         (
             "cursor",
             &["CASS_CURSOR_PROJECTS_ROOT"],
             &["home/.cursor"],
-            &["home/.cursor"],
+            &[],
         ),
         (
             "omp",

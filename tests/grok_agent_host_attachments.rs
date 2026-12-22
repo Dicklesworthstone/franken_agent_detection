@@ -78,7 +78,7 @@ fn mixed_parts_keep_original_order_content_indexes_and_tool_links() {
             {"type":"text", "text":"Before attachment"},
             {"type":"image", "image":"PRIVATE_IMAGE", "mimeType":"image/jpeg"},
             {"type":"text", "text":"<system_reminder>PRIVATE_HARNESS</system_reminder>"},
-            {"type":"text", "text":"<timestamp>2025-01-13T09:15:00Z</timestamp>\n<user_query>Inspect this image</user_query>"},
+            {"type":"text", "text":"<timestamp>Monday, Jan 13, 2025, 9:15 AM (UTC+0)</timestamp>\n<user_query>Inspect this image</user_query>"},
             {"type":"file", "data":"PRIVATE_FILE", "mimeType":"text/plain", "filename":"notes.txt"},
             {"type":"text", "text":"After attachment"}
         ]}),

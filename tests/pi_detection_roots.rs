@@ -248,18 +248,28 @@ fn pi_detection_child() {
     expected_sorted.sort();
     assert_eq!(discovered, expected_sorted);
 
-    let omp = detect("omp", None);
-    assert_eq!(
-        omp.root_paths,
-        ["home/.omp/agent/sessions", "home/.omp/agent"]
-            .map(|relative| root.join(relative).display().to_string()),
-    );
-    let durable = detect("pi_durable", None);
-    let agent = std::env::var("PI_CODING_AGENT_DIR")
+    let agent_override = std::env::var("PI_CODING_AGENT_DIR")
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .map_or_else(|| root.join("home/.pi/agent"), PathBuf::from);
+        .map(PathBuf::from);
+    // OMP reads the same override, but keeps its default home beside it.
+    // Detection reports no directory that does not exist.
+    let omp = detect("omp", None);
+    let omp_homes = agent_override
+        .iter()
+        .filter(|home| home.is_dir())
+        .cloned()
+        .chain([root.join("home/.omp/agent")]);
+    assert_eq!(
+        omp.root_paths,
+        omp_homes
+            .flat_map(|home| [home.join("sessions"), home])
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>(),
+    );
+    let durable = detect("pi_durable", None);
+    let agent = agent_override.unwrap_or_else(|| root.join("home/.pi/agent"));
     let durable_root = agent.join("experimental/durable-sessions");
     assert_eq!(durable.detected, durable_root.exists());
     assert_eq!(
