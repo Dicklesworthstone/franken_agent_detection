@@ -47,6 +47,8 @@ pub use types::{
 pub use connectors::chatgpt::ChatGptConnector;
 #[cfg(feature = "codebuff")]
 pub use connectors::codebuff::CodebuffConnector;
+#[cfg(feature = "connectors")]
+pub use connectors::craft_agent::CraftAgentConnector;
 #[cfg(feature = "crush")]
 pub use connectors::crush::CrushConnector;
 #[cfg(feature = "cursor")]
@@ -152,6 +154,7 @@ const KNOWN_CONNECTORS: &[&str] = &[
     "codex",
     "continue",
     "copilot_cli",
+    "craft_agent",
     "crush",
     "cursor",
     "devin",
@@ -195,6 +198,7 @@ fn canonical_connector_slug(slug: &str) -> Option<&'static str> {
         "codex" | "codex-cli" => Some("codex"),
         "continue" | "continue-dev" => Some("continue"),
         "copilot_cli" | "copilot-cli" | "gh-copilot" => Some("copilot_cli"),
+        "craft_agent" | "craft-agent" | "craft-agents" => Some("craft_agent"),
         "crush" | "charm-crush" => Some("crush"),
         "cursor" => Some("cursor"),
         "devin" | "devin-cli" => Some("devin"),
@@ -272,6 +276,17 @@ fn cwd_join(parts: &[&str]) -> Option<PathBuf> {
         path.push(part);
     }
     Some(path)
+}
+
+/// Craft Agents configuration: `CRAFT_CONFIG_DIR`, or `~/.craft-agent`.
+fn craft_config_dir() -> Option<PathBuf> {
+    std::env::var("CRAFT_CONFIG_DIR")
+        .ok()
+        .and_then(|s| {
+            let value = s.trim();
+            (!value.is_empty()).then(|| PathBuf::from(value))
+        })
+        .or_else(|| home_join(&[".craft-agent"]))
 }
 
 /// DeepSeek Harness home: `DSH_HOME`, or `~/.dsh`.
@@ -1179,6 +1194,7 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
             maybe_push(&mut out, &[".local", "share", "muse"]);
             maybe_push(&mut out, &[".config", "muse"]);
         }
+        "craft_agent" => out.extend(craft_config_dir()),
         "dsh" => out.extend(dsh_home()),
         "zcode" => {
             maybe_push(&mut out, &[".zcode", "cli", "db", "db.sqlite"]);
@@ -1421,7 +1437,27 @@ fn dsh_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
     detect_roots("dsh", &found, "DeepSeek Harness")
 }
 
+fn craft_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
+    #[cfg(feature = "connectors")]
+    let found = connectors::craft_agent::detect_paths(roots);
+    // The dependency-light detector recognizes the native installation marker.
+    // Full builds can additionally verify workspace registration and JSONL headers.
+    #[cfg(not(feature = "connectors"))]
+    let found: Vec<_> = roots
+        .iter()
+        .filter(|p| {
+            (Some(p.as_path()) == craft_config_dir().as_deref() || p.ends_with(".craft-agent"))
+                && p.join("config.json").is_file()
+        })
+        .cloned()
+        .collect();
+    detect_roots("craft_agent", &found, "Craft Agents")
+}
+
 fn entry_from_detect(slug: &'static str) -> InstalledAgentDetectionEntry {
+    if slug == "craft_agent" {
+        return craft_detection_entry(&default_probe_roots(slug));
+    }
     if slug == "dsh" {
         return dsh_detection_entry(&default_probe_roots(slug));
     }
@@ -1441,6 +1477,9 @@ fn entry_from_detect(slug: &'static str) -> InstalledAgentDetectionEntry {
 }
 
 fn entry_from_override(slug: &'static str, roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
+    if slug == "craft_agent" {
+        return craft_detection_entry(roots);
+    }
     if slug == "dsh" {
         return dsh_detection_entry(roots);
     }
@@ -1520,8 +1559,9 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
         .map(|&slug| {
             let paths: Vec<String> = match slug {
                 "codebuff" => vec![tilde(&[".config", "manicode", "projects"])],
-                // Mixed-content store: never copy it as a raw remote source.
-                "zcode" => Vec::new(),
+                // Never copied as a raw remote source: Craft Agents keeps encrypted
+                // credentials beside its sessions, ZCode mixed content in its store.
+                "craft_agent" | "zcode" => Vec::new(),
                 // Only the sessions: the home also holds credentials and profiles.
                 "dsh" => vec![tilde(&[".dsh", "sessions"])],
                 "aider" => vec![tilde(&[".aider.chat.history.md"]), tilde(&[".aider"])],
@@ -2557,7 +2597,8 @@ mod tests {
             // Shelley's arm is intentionally empty: no safe remote
             // export/sync of a live SQLite database exists yet (cass gh#415).
             assert!(
-                !paths.is_empty() || matches!(slug, "shelley" | "pi_durable" | "zcode"),
+                !paths.is_empty()
+                    || matches!(slug, "craft_agent" | "shelley" | "pi_durable" | "zcode"),
                 "connector {slug} has empty tilde paths"
             );
         }

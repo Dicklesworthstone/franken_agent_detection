@@ -86,6 +86,7 @@ Custom history stores use the same environment settings as their connectors:
 | OpenCode | `OPENCODE_STORAGE_ROOT`, `OPENCODE_SQLITE_DB` | Keeps legacy storage and SQLite independent, with default database candidates still available |
 | ZCode CLI / Desktop | `ZCODE_SESSION_DB_PATH`, `ZCODE_SESSION_DB`, `ZCODE_STORAGE_DIR` | Uses the first explicit database override, then `storage.sessionDbPath` in `cli/config.json`, then `cli/db/db.sqlite` under the storage directory; requires the `zcode` feature and a supported ZCode schema |
 | DeepSeek Harness | `DSH_HOME` | Replaces `~/.dsh`; detection needs a readable session or the harness's session cache |
+| Craft Agents | `CRAFT_CONFIG_DIR` | Replaces `~/.craft-agent`; detection needs its `config.json` or a readable session |
 | Hermes | `HERMES_SQLITE_DB`, `HERMES_HOME` | Prefers an existing explicit database, then `$HERMES_HOME/state.db`, then the default store |
 | Crush | `CRUSH_SQLITE_DB` | Prefers an existing explicit global database, with the default as fallback |
 | Goose | `GOOSE_SQLITE_DB`, `GOOSE_PATH_ROOT` | Resolves the database and JSONL sessions directory independently, including their default fallbacks |
@@ -410,6 +411,7 @@ coherent snapshot and nothing is recovered or checkpointed.
 | `continue` | Continue IDE / CLI | native session JSON snapshots |
 | `copilot` / `github-copilot` | VS Code Copilot Chat | chat-session JSON and append logs; legacy `state.vscdb` |
 | `copilot_cli` | Copilot CLI | session event logs |
+| `craft_agent` | Craft Agents | Workspace session JSONL, including registered external workspaces and macOS `workspaces.noindex` |
 | `crush` | Charm Crush | SQLite |
 | `cursor` | Cursor | `state.vscdb` and agent transcripts |
 | `devin` | Devin CLI | `sessions.db` (detection-only without `devin`) |
@@ -430,6 +432,19 @@ coherent snapshot and nothing is recovered or checkpointed.
 | `windsurf` | Windsurf | detection only |
 | `dsh` | DeepSeek Harness | `~/.dsh/sessions/<project>/<session>/session*.jsonl[.zstd]`, newest generation only |
 | `zcode` | ZCode CLI / Desktop | `~/.zcode/cli/db/db.sqlite` and explicit database overrides |
+
+Craft Agents follows the local workspace registrations in its `config.json` and
+reads `sessions/<id>/session.jsonl`; a single workspace, sessions directory,
+session directory or transcript can be selected too. Detection also reports the
+sessions directories of workspaces outside the configuration directory, so that
+a host can watch them. The reader keeps messages, tool calls and results, plans,
+titles and working directories. Attachments keep their filenames only, and
+`{{SESSION_PATH}}` expands in message text and tool arguments. Token totals belong to the conversation. Hidden sessions, unsent
+drafts, auth requests and cloud-evicted macOS files are skipped, and
+`CASS_SKIP_SUBAGENTS` skips sessions with a parent. A malformed row is left out,
+counted in `metadata.cass.skipped_message_rows`, and withholds the receipt. The
+configuration directory also holds credentials, so it has no raw remote probe,
+and scans of a remote copy never follow its workspace registrations.
 
 Pi-family transcripts keep every branch of a session (abandoned branches stay
 searchable), and each message records whether it is on the active branch and

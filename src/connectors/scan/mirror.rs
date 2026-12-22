@@ -3,7 +3,6 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-#[cfg(feature = "dsh")]
 fn source_components(source: &str) -> Option<Vec<&str>> {
     if source.chars().any(char::is_control) {
         return None;
@@ -31,6 +30,20 @@ pub(super) fn source_suffix<'a>(source: &'a str, store: &[&str]) -> Option<Vec<&
     Some(parts[position + store.len()..].to_vec())
 }
 
+/// An explicitly copied file must occupy the named leaf of the transport.
+pub(super) fn resolve_file(container: &Path, source: &str) -> Option<PathBuf> {
+    if source.ends_with(['/', '\\']) || !directory_without_links(container, container) {
+        return None;
+    }
+    let parts = source_components(source)?;
+    let basename = parts.last()?;
+    if basename.contains(':') {
+        return None;
+    }
+    let path = container.join(basename);
+    fs::symlink_metadata(&path).ok()?.is_file().then_some(path)
+}
+
 /// Resolve one copied file only when its remote parent belongs to the store
 /// and the file occupies the named leaf of the transport.
 #[cfg(feature = "dsh")]
@@ -39,19 +52,15 @@ pub(super) fn resolve_owned_file(
     source: &str,
     store: &[&str],
 ) -> Option<PathBuf> {
-    if store.is_empty()
-        || source.ends_with(['/', '\\'])
-        || !directory_without_links(container, container)
-    {
+    if store.is_empty() {
         return None;
     }
     let parts = source_components(source)?;
-    let (basename, parents) = parts.split_last()?;
-    if basename.contains(':') || !parents.windows(store.len()).any(|window| window == store) {
+    let (_, parents) = parts.split_last()?;
+    if !parents.windows(store.len()).any(|window| window == store) {
         return None;
     }
-    let path = container.join(basename);
-    fs::symlink_metadata(&path).ok()?.is_file().then_some(path)
+    resolve_file(container, source)
 }
 
 /// Map source identity to local paths; never join the remote path itself.

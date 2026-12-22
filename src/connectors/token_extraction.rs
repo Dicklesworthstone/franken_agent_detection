@@ -1272,6 +1272,26 @@ pub fn extract_tokens_for_agent(
                 ..Default::default()
             }
         }
+        // Craft totals its usage per conversation. A message only names its
+        // model and carries its own tool call.
+        "craft_agent" => {
+            let model_name = extra.get("model").and_then(Value::as_str).map(String::from);
+            let provider = model_name
+                .as_deref()
+                .map(|name| normalize_model(name).provider);
+            let tool_call_count = extra
+                .pointer("/cass/tool_call_count")
+                .and_then(Value::as_u64)
+                .and_then(|count| u32::try_from(count).ok())
+                .unwrap_or_default();
+            ExtractedTokenUsage {
+                model_name,
+                provider,
+                has_tool_calls: tool_call_count > 0,
+                tool_call_count,
+                ..Default::default()
+            }
+        }
         _ => ExtractedTokenUsage::default(),
     };
 

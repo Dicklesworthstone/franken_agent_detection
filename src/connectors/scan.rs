@@ -128,6 +128,14 @@ impl ScanRoot {
         mirror::source_suffix(self.mirrored_source_path.as_deref()?, store)
     }
 
+    /// Resolve an explicitly mirrored file, scoped to its exact basename.
+    pub(crate) fn mirrored_file(&self) -> Option<PathBuf> {
+        if !self.origin.is_remote() {
+            return None;
+        }
+        mirror::resolve_file(&self.path, self.mirrored_source_path.as_deref()?)
+    }
+
     /// Resolve an exact mirrored file after checking its provider-owned parent.
     #[cfg(feature = "dsh")]
     pub(crate) fn mirrored_file_in_store(&self, store: &[&str]) -> Option<PathBuf> {

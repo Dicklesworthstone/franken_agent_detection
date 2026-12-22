@@ -552,6 +552,7 @@ mod conformance {
             let fixtures: &[(&str, &str)] = &[
                 ("antigravity", "fixtures/antigravity"),
                 ("codex", "fixtures/codex"),
+                ("craft_agent", "fixtures/craft_agent"),
                 ("openhands", "fixtures/openhands"),
             ];
 
