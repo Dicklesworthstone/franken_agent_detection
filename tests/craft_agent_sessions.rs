@@ -288,3 +288,84 @@ fn interior_damage_recovers_both_sides_without_a_resume_receipt() {
     assert_eq!(completed, vec![healthy.clone()]);
     assert_eq!(emitted, vec![file, healthy]);
 }
+
+/// The index and text of every message a scan of this one session delivers.
+fn numbered(workspace: &Path, rows: &[String]) -> Vec<(i64, String)> {
+    let header = SESSION.lines().next().unwrap();
+    let path = write_session(
+        workspace,
+        "queued",
+        &format!("{header}\n{}\n", rows.join("\n")),
+    );
+    let ctx = ScanContext::with_roots(workspace.into(), vec![ScanRoot::local(path)], None);
+    let conversations = CraftAgentConnector::new().scan(&ctx).unwrap();
+    conversations[0]
+        .messages
+        .iter()
+        .map(|m| (m.idx, m.content.clone()))
+        .collect()
+}
+
+fn row(id: &str, kind: &str, text: &str, at: Option<i64>, queued: Option<bool>) -> String {
+    let mut row = json!({"id": id, "type": kind, "content": text});
+    if let Some(at) = at {
+        row["timestamp"] = json!(at);
+    }
+    if let Some(queued) = queued {
+        row["isQueued"] = json!(queued);
+    }
+    row.to_string()
+}
+
+fn in_order(texts: &[&str]) -> Vec<(i64, String)> {
+    (0..)
+        .zip(texts.iter().map(|text| (*text).to_owned()))
+        .collect()
+}
+
+#[test]
+fn a_prompt_sent_from_the_queue_follows_the_answer_saved_behind_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let save = |rows: &[String]| numbered(tmp.path(), rows);
+    let question = row("u1", "user", "question", Some(1_000), None);
+    let answer = row("a1", "assistant", "answer", Some(1_500), None);
+    let next = row("a2", "assistant", "second answer", Some(3_000), None);
+    // Typed while the answer was written. Craft sends it once the answer is
+    // done: the same row loses the flag and gets the time of sending.
+    let waiting = row("u2", "user", "follow-up", Some(1_200), Some(true));
+    let sent = row("u2", "user", "follow-up", Some(2_000), Some(false));
+
+    assert_eq!(
+        save(&[question.clone(), waiting, answer.clone()]),
+        in_order(&["question", "answer"])
+    );
+    assert_eq!(
+        save(&[question.clone(), sent.clone(), answer.clone()]),
+        in_order(&["question", "answer", "follow-up"])
+    );
+    assert_eq!(
+        save(&[question.clone(), sent, answer.clone(), next]),
+        in_order(&["question", "answer", "follow-up", "second answer"])
+    );
+
+    // Two prompts queued during one answer are sent together, in their order.
+    let first = row("u2", "user", "first follow-up", Some(2_000), Some(false));
+    let second = row("u3", "user", "second follow-up", Some(2_001), Some(false));
+    assert_eq!(
+        save(&[question.clone(), first, second, answer.clone()]),
+        in_order(&["question", "answer", "first follow-up", "second follow-up"])
+    );
+
+    // Nothing else moves: not a later row with an earlier time, and not a
+    // prompt without a time.
+    let late = row("a3", "assistant", "late note", Some(1_200), None);
+    assert_eq!(
+        save(&[question.clone(), answer.clone(), late]),
+        in_order(&["question", "answer", "late note"])
+    );
+    let untimed = row("u4", "user", "untimed", None, None);
+    assert_eq!(
+        save(&[question, untimed, answer]),
+        in_order(&["question", "untimed", "answer"])
+    );
+}
