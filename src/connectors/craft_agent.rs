@@ -466,7 +466,43 @@ fn read_rows(
     if let Some(error) = tail_error {
         return Err(error.into());
     }
-    Ok((messages, skipped_rows))
+    Ok((sent_prompts_after_their_answers(messages), skipped_rows))
+}
+
+/// Craft shows a session in timestamp order. A prompt typed while the agent
+/// works is saved queued at that point of the file and left out until it is
+/// sent. Craft then clears the flag on the same row and gives it a later
+/// timestamp, so the answer saved behind it stays above it on screen.
+/// Numbered in file order, the sent prompt would take the place of that answer
+/// and every later message would move. So a user message goes behind the
+/// messages that follow it with an earlier time, and nothing else moves; a
+/// message without a time keeps its place.
+fn sent_prompts_after_their_answers(messages: Vec<NormalizedMessage>) -> Vec<NormalizedMessage> {
+    let mut ordered = Vec::with_capacity(messages.len());
+    let mut held = std::collections::VecDeque::new();
+    for message in messages {
+        match message.created_at {
+            Some(_) if message.role == "user" => held.push_back(message),
+            Some(at) => {
+                while held
+                    .front()
+                    .is_some_and(|prompt: &NormalizedMessage| prompt.created_at <= Some(at))
+                {
+                    ordered.extend(held.pop_front());
+                }
+                ordered.push(message);
+            }
+            None => {
+                ordered.extend(std::mem::take(&mut held));
+                ordered.push(message);
+            }
+        }
+    }
+    ordered.extend(held);
+    for (idx, message) in (0_i64..).zip(&mut ordered) {
+        message.idx = idx;
+    }
+    ordered
 }
 
 fn read_conversation(
