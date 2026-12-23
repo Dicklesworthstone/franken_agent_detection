@@ -37,6 +37,7 @@ pub mod hermes;
 pub mod jsonl;
 pub mod kimi;
 pub mod kiro;
+pub mod mcode;
 pub mod muse;
 pub mod omp;
 pub mod openclaw;
@@ -52,9 +53,12 @@ pub mod qwen;
 pub mod scan;
 #[cfg(feature = "shelley")]
 pub mod shelley;
+mod source_read;
+mod sqlite_source;
 #[cfg(any(
     feature = "cursor",
     feature = "opencode",
+    feature = "mcode",
     feature = "zcode",
     feature = "goose",
     feature = "hermes",
@@ -312,6 +316,7 @@ pub fn get_connector_factories() -> Vec<(&'static str, fn() -> Box<dyn Connector
         ("factory", || Box::new(factory::FactoryConnector::new())),
         ("kimi", || Box::new(kimi::KimiConnector::new())),
         ("kiro", || Box::new(kiro::KiroConnector::new())),
+        ("mcode", || Box::new(mcode::McodeConnector::new())),
         ("muse", || Box::new(muse::MuseConnector::new())),
         ("openclaw", || Box::new(openclaw::OpenClawConnector::new())),
         ("openhands", || {

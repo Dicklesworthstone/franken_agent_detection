@@ -24,6 +24,7 @@
 
 #[cfg(feature = "connectors")]
 pub mod connectors;
+mod mcode_paths;
 pub mod types;
 
 // Re-export core types at crate root for convenience.
@@ -61,6 +62,10 @@ pub use connectors::goose::GooseConnector;
 pub use connectors::grok_bot::GrokBotConnector;
 #[cfg(feature = "hermes")]
 pub use connectors::hermes::{HermesConnector, HermesSessionDigest, HermesStoreRead};
+#[cfg(feature = "connectors")]
+pub use connectors::mcode::McodeConnector;
+#[cfg(feature = "mcode")]
+pub use connectors::mcode::is_mcode_container;
 #[cfg(feature = "opencode")]
 pub use connectors::opencode::OpenCodeConnector;
 #[cfg(feature = "shelley")]
@@ -168,6 +173,7 @@ const KNOWN_CONNECTORS: &[&str] = &[
     "hermes",
     "kimi",
     "kiro",
+    "mcode",
     "muse",
     "omp",
     "opencode",
@@ -212,6 +218,7 @@ fn canonical_connector_slug(slug: &str) -> Option<&'static str> {
         "hermes" | "hermes-agent" => Some("hermes"),
         "kimi" | "kimi-code" | "kimi-ai" => Some("kimi"),
         "kiro" | "kiro-cli" | "kirocli" => Some("kiro"),
+        "mcode" | "minimax-code" => Some("mcode"),
         "muse" | "muse-code" | "muse_code" | "musecode" | "meta-muse" => Some("muse"),
         "omp" | "oh-my-pi" => Some("omp"),
         "opencode" | "open-code" => Some("opencode"),
@@ -849,6 +856,7 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
                 out.push(cwd_marker);
             }
         }
+        "mcode" => out.extend(mcode_paths::data_root()),
         "amp" => {
             if let Some(path) = amp_xdg_probe_root_from_env() {
                 out.push(path);
@@ -1454,12 +1462,30 @@ fn craft_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
     detect_roots("craft_agent", &found, "Craft Agents")
 }
 
+fn mcode_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
+    let found = roots
+        .iter()
+        .filter(|root| {
+            #[cfg(feature = "mcode")]
+            if connectors::mcode::has_local_catalog(root) {
+                return true;
+            }
+            mcode_paths::has_session(root)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    detect_roots("mcode", &found, "MiniMax Code v2 sessions")
+}
+
 fn entry_from_detect(slug: &'static str) -> InstalledAgentDetectionEntry {
     if slug == "craft_agent" {
         return craft_detection_entry(&default_probe_roots(slug));
     }
     if slug == "dsh" {
         return dsh_detection_entry(&default_probe_roots(slug));
+    }
+    if slug == "mcode" {
+        return mcode_detection_entry(&default_probe_roots(slug));
     }
     if slug == "zcode" {
         return zcode_detection_entry(None);
@@ -1482,6 +1508,9 @@ fn entry_from_override(slug: &'static str, roots: &[PathBuf]) -> InstalledAgentD
     }
     if slug == "dsh" {
         return dsh_detection_entry(roots);
+    }
+    if slug == "mcode" {
+        return mcode_detection_entry(roots);
     }
     if slug == "zcode" {
         return zcode_detection_entry(Some(roots));
@@ -1560,8 +1589,9 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
             let paths: Vec<String> = match slug {
                 "codebuff" => vec![tilde(&[".config", "manicode", "projects"])],
                 // Never copied as a raw remote source: Craft Agents keeps encrypted
-                // credentials beside its sessions, ZCode mixed content in its store.
-                "craft_agent" | "zcode" => Vec::new(),
+                // credentials beside its sessions; ZCode and MiniMax Code keep
+                // mixed-content stores.
+                "craft_agent" | "zcode" | "mcode" => Vec::new(),
                 // Only the sessions: the home also holds credentials and profiles.
                 "dsh" => vec![tilde(&[".dsh", "sessions"])],
                 "aider" => vec![tilde(&[".aider.chat.history.md"]), tilde(&[".aider"])],
@@ -2598,7 +2628,10 @@ mod tests {
             // export/sync of a live SQLite database exists yet (cass gh#415).
             assert!(
                 !paths.is_empty()
-                    || matches!(slug, "craft_agent" | "shelley" | "pi_durable" | "zcode"),
+                    || matches!(
+                        slug,
+                        "craft_agent" | "shelley" | "pi_durable" | "zcode" | "mcode"
+                    ),
                 "connector {slug} has empty tilde paths"
             );
         }
