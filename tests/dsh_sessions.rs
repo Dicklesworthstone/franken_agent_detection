@@ -247,3 +247,197 @@ fn released_v0_archives_restore_legacy_messages_without_replaying_deltas() {
         fs::remove_file(path).unwrap();
     }
 }
+
+const OTHER: &str = "00000000-0000-4000-8000-000000000002";
+/// The reader's limit for one log: `MAX_SCAN_FILE_BYTES` on disk, and the
+/// same number of bytes of decoded output.
+const SCAN_BUDGET: usize = 100 << 20;
+
+fn other_session_dir(home: &Path) -> PathBuf {
+    let dir = home
+        .join("sessions")
+        .join("--work-other--")
+        .join(format!("session-{OTHER}"));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A header for session `id` whose line, newline included, is `len` bytes long.
+fn padded_header(id: &str, len: usize) -> String {
+    let line = |pad: usize| {
+        format!(
+            "{}\n",
+            json!({"type":"session","version":4,"id":id,"cwd":"/work/project",
+            "createdAt":1767225600000_i64,"isSeeded":false,"delegationDepth":0,
+            "pad":"p".repeat(pad)})
+        )
+    };
+    let text = line(len - line(0).len());
+    assert_eq!(text.len(), len);
+    text
+}
+
+/// One frame with a user message of `len` bytes of text. The text goes to the
+/// encoder in pieces, so the plaintext is never held whole.
+fn large_prompt_frame(seq: u64, len: usize) -> Vec<u8> {
+    let whole = prompt(seq, "@");
+    let (start, end) = whole.split_once('@').unwrap();
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+    encoder.include_checksum(true).unwrap();
+    encoder.write_all(start.as_bytes()).unwrap();
+    let piece = vec![b'a'; 1 << 20];
+    let mut left = len;
+    while left > 0 {
+        let count = left.min(piece.len());
+        encoder.write_all(&piece[..count]).unwrap();
+        left -= count;
+    }
+    encoder.write_all(end.as_bytes()).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// The text lengths of every message a scan of `home` delivers, sorted, and
+/// the number of completion receipts.
+fn lengths(home: &Path) -> (Vec<usize>, usize) {
+    let (messages, receipts) = scan(&local(home));
+    let mut lengths: Vec<usize> = messages.iter().map(String::len).collect();
+    lengths.sort_unstable();
+    (lengths, receipts)
+}
+
+#[test]
+fn decoded_output_over_the_scan_budget_is_refused_without_hiding_a_healthy_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join(".dsh");
+    let neighbour = "healthy neighbour";
+    fs::write(
+        other_session_dir(&home).join("session.v4.jsonl.zstd"),
+        [
+            frame(&padded_header(OTHER, 200)),
+            frame(&prompt(1, neighbour)),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let path = session_dir(&home).join("session.v4.jsonl.zstd");
+    let write = |texts: &[usize]| {
+        let mut bytes = frame(&header(4));
+        for (seq, len) in (1..).zip(texts) {
+            bytes.extend(large_prompt_frame(seq, *len));
+        }
+        fs::write(&path, &bytes).unwrap();
+        bytes.len()
+    };
+    let quarter = SCAN_BUDGET / 4 + (1 << 20);
+
+    // One frame that decodes past the budget. The file is far below the size
+    // limit for a log on disk, so only the decoded output can refuse it.
+    let size = write(&[SCAN_BUDGET + 1]);
+    assert!(size < 1 << 20, "{size} bytes on disk");
+    assert_eq!(lengths(&home), (vec![neighbour.len()], 1));
+
+    // Frames that each fit, but not together.
+    write(&[quarter; 4]);
+    assert_eq!(lengths(&home), (vec![neighbour.len()], 1));
+
+    // Below the budget the whole log is read and the session completes.
+    write(&[quarter; 3]);
+    assert_eq!(
+        lengths(&home),
+        (vec![neighbour.len(), quarter, quarter, quarter], 2)
+    );
+}
+
+#[test]
+fn a_session_without_a_usable_header_or_over_the_size_limit_is_not_admitted() {
+    const HEADER_LIMIT: usize = 1 << 20;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join(".dsh");
+    let neighbour = "healthy neighbour";
+    let other = other_session_dir(&home).join("session.v4.jsonl");
+    fs::write(
+        &other,
+        format!("{}{}", padded_header(OTHER, 200), prompt(1, neighbour)),
+    )
+    .unwrap();
+    let path = session_dir(&home).join("session.v4.jsonl");
+    let body = "behind the header";
+    let admitted = |path: &Path| {
+        let files = DshConnector::new()
+            .discover_source_files(&local(&home))
+            .unwrap();
+        assert!(files.iter().any(|file| file.source_path == other));
+        files.iter().any(|file| file.source_path == path)
+    };
+    let delivered = |want_body: bool| {
+        let (mut messages, receipts) = scan(&local(&home));
+        messages.sort();
+        let mut expected = vec![neighbour.to_owned()];
+        if want_body {
+            expected.insert(0, body.to_owned());
+        }
+        assert_eq!(messages, expected);
+        receipts
+    };
+
+    // Without a header: an empty file, blank lines, or a message first.
+    for (text, what) in [
+        (String::new(), "an empty file"),
+        ("\n \n\t\n".to_owned(), "blank lines"),
+        (prompt(1, body), "a message first"),
+    ] {
+        fs::write(&path, &text).unwrap();
+        assert!(!admitted(&path), "{what}");
+        let receipts = delivered(false);
+        if what == "a message first" {
+            assert_eq!(receipts, 1, "{what}");
+        }
+    }
+
+    // Discovery decodes at most HEADER_LIMIT bytes to find the header,
+    // counting blank lines before it.
+    for (header, admit) in [
+        (padded_header(ID, HEADER_LIMIT - 64), true),
+        (padded_header(ID, HEADER_LIMIT), true),
+        (padded_header(ID, HEADER_LIMIT + 1), false),
+        (
+            format!(
+                "{}{}",
+                "\n".repeat(64),
+                padded_header(ID, HEADER_LIMIT - 64)
+            ),
+            true,
+        ),
+        (
+            format!(
+                "{}{}",
+                "\n".repeat(64),
+                padded_header(ID, HEADER_LIMIT - 63)
+            ),
+            false,
+        ),
+    ] {
+        let bytes = header.len();
+        fs::write(&path, format!("{header}{}", prompt(1, body))).unwrap();
+        assert_eq!(admitted(&path), admit, "{bytes} bytes up to the header");
+        if admit {
+            assert_eq!(delivered(true), 2, "{bytes} bytes up to the header");
+        }
+    }
+
+    // The same readable session, once its file exceeds the limit on disk.
+    fs::write(
+        &path,
+        format!("{}{}", padded_header(ID, 200), prompt(1, body)),
+    )
+    .unwrap();
+    assert!(admitted(&path));
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(SCAN_BUDGET as u64 + 1)
+        .unwrap();
+    assert!(!admitted(&path));
+    assert_eq!(scan(&local(&home)), (vec![neighbour.into()], 1));
+}
