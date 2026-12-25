@@ -383,6 +383,8 @@ traversal immediately, including when a source error was already deferred.
 | `cursor`, `opencode`, `goose`, `hermes`, `crush`, `devin`, `shelley` | SQLite-backed stores for those agents |
 | `zcode` | Schema-aware ZCode CLI / Desktop SQLite transcripts |
 | `mcode` | MiniMax Code v2 runtime catalog metadata, visibility and token usage |
+| `maka` | Apache Maka desktop workspace SQLite transcripts |
+| `alma` | Local Alma desktop chat threads from a schema-checked SQLite database |
 | `openclaw-sqlite` | OpenClaw 2 per-agent SQLite transcripts (zstd events included) |
 | `dsh` | DeepSeek Harness session logs, format 0 to 4, plain or in concatenated zstd frames |
 | `codex-zstd` | Codex rollouts compressed to `rollout-*.jsonl.zst` (Codex's `local_thread_store_compression`) |
@@ -428,12 +430,53 @@ coherent snapshot and nothing is recovered or checkpointed.
 | `opencode` | OpenCode | JSON files and `opencode.db` |
 | `openhands` | OpenHands | conversation event JSON |
 | `pi_agent` | pi-mono and `pi_agent_rust` | session JSONL; SQLite sessions with `pi-sqlite` |
+| `bonsai` | Bonsai desktop | Pi durable SQLite v1–v3 under `Bonsai/config/agent/sessions/<session-dir>/*.sqlite` with `pi-durable` |
 | `pi_durable` | Pi durable harness | `main.jsonl` commit logs; `session.sqlite` with `pi-durable` |
 | `prime_agent` | Prime Agent | session JSONL |
 | `shelley` | Shelley | `shelley.db` |
-| `windsurf` | Windsurf | detection only |
+| `windsurf` | Windsurf Cascade | Plaintext hook transcripts in `~/.windsurf/transcripts` and selected Download Trajectory Markdown files |
+| `maka` | Apache Maka | Reads the desktop workspace `runtime.sqlite` session projection with the `maka` feature |
+| `alma` | Alma desktop 0.4.977 | Local `chat_threads.db` with the `alma` feature |
 | `dsh` | DeepSeek Harness | `~/.dsh/sessions/<project>/<session>/session*.jsonl[.zstd]`, newest generation only |
 | `zcode` | ZCode CLI / Desktop | `~/.zcode/cli/db/db.sqlite` and explicit database overrides |
+
+Windsurf indexes the plaintext JSONL files saved by Cascade's
+`post_cascade_response_with_transcript` hook. Each trajectory retains its native
+filename ID, user prompts, planner replies, command output, file actions, and
+recorded MCP invocations. Search can ingest a complete home, the transcript
+store, or a single watched trajectory, and a remote copy of the store or of one
+trajectory. It reads existing
+snapshots locally. To index a conversation saved with **Download Trajectory**,
+pass the exported `.md` file as a scan root. The reader recognizes Cascade’s
+export header and preserves user and planner turns, including fenced code.
+
+Maka discovers `Maka/workspaces/<workspace>/runtime.sqlite` and its lowercase
+profile spelling under the platform configuration directory. The reader supports
+the desktop session schema reported in [CASS #570](https://github.com/Dicklesworthstone/coding_agent_session_search/issues/570).
+It emits prompts, assistant reasoning and replies, tool calls and linked results
+in journal order, and associates recorded usage with the owning turn. It checks
+chunked records against their SHA-256 digests. Detection requires the session
+and migration tables. Deleted sessions are omitted and `CASS_SKIP_SUBAGENTS`
+filters child sessions. The database also contains capability grants and other
+operational data. Hosts must exclude the database and sidecars from raw mirroring
+with `is_maka_container`, including renamed copies and sidecars selected under
+another provider. The connector accepts local sources only.
+Streaming delivers healthy sessions even when another session in the same
+workspace has damaged metadata or transcript records. Such a scan still returns
+an error identifying the failed session so the caller can retry it; consumer
+callback errors stop delivery immediately.
+
+Alma opens `~/Library/Application Support/alma/chat_threads.db` on macOS.
+On other platforms, select a local database explicitly. The reader checks
+the observed 0.4.977 schema and reads non-incognito threads. It follows the
+saved active message path when available, preserves tool calls, and indexes
+attachment filenames without embedded file contents. Scheduled threads and
+scheduled deliveries into interactive chats are skipped by default. The
+surrounding conversation stays searchable. Set `CASS_ALMA_INCLUDE_CRON=1`
+to include scheduled messages, identified by `extra.is_cron`.
+The database also holds credentials and desktop activity. Hosts that mirror
+raw files should exclude the database and its sidecars with
+`is_alma_container`. Alma has no remote probe paths.
 
 Craft Agents follows the local workspace registrations in its `config.json` and
 reads `sessions/<id>/session.jsonl`; a single workspace, sessions directory,
@@ -483,6 +526,16 @@ Hosts must also exclude the physical database and its SQLite sidecars from raw
 mirroring, regardless of the provider label; `is_zcode_container` supports that
 check even when a newer transcript schema is not yet readable. OpenCode rejects
 ZCode containers instead of claiming their overlapping table names.
+
+Bonsai indexes its per-session SQLite databases under the platform configuration
+directory, including `~/Library/Application Support` on macOS. Authored prompts
+and host-injected context remain separately searchable as user and system
+messages. Root titles follow user renames and session-document revisions.
+Workspace attribution uses the recorded agent directory, system working directory,
+cwd transitions, and initial session directory in that order. Live WAL changes
+refresh the owning database. The connector uses streaming without resume
+receipts because a WAL can appear after a database-only scan. Historical
+unmigrated Bonsai v4 JSONL files require a separate reader.
 
 ## Design goals
 

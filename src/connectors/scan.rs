@@ -120,7 +120,6 @@ impl ScanRoot {
     }
 
     /// Classify an owned remote subtree without treating identity as a path.
-    #[cfg(feature = "dsh")]
     pub(crate) fn mirrored_source_suffix(&self, store: &[&str]) -> Option<Vec<&str>> {
         if !self.origin.is_remote() {
             return None;
@@ -180,6 +179,42 @@ impl ScanRoot {
         }
 
         path.to_string()
+    }
+
+    /// Apply workspace rewriting rules to a conversation in-place, preserving
+    /// the original pre-rewrite path in `metadata.cass.workspace_original` when
+    /// a rule modifies `conv.workspace`.
+    pub fn apply_workspace_rewrite(&self, conv: &mut crate::types::NormalizedConversation) {
+        if self.workspace_rewrites.is_empty() {
+            return;
+        }
+        let Some(original_workspace) = conv
+            .workspace
+            .as_ref()
+            .map(|ws| ws.to_string_lossy().to_string())
+        else {
+            return;
+        };
+        let rewritten = self.rewrite_workspace(&original_workspace, Some(&conv.agent_slug));
+        if rewritten != original_workspace {
+            if !conv.metadata.is_object() {
+                conv.metadata = serde_json::json!({});
+            }
+            if let Some(obj) = conv.metadata.as_object_mut() {
+                let cass = obj
+                    .entry("cass".to_string())
+                    .or_insert_with(|| serde_json::json!({}));
+                if !cass.is_object() {
+                    *cass = serde_json::json!({});
+                }
+                if let Some(cass_obj) = cass.as_object_mut() {
+                    cass_obj
+                        .entry("workspace_original".to_string())
+                        .or_insert_with(|| serde_json::Value::String(original_workspace));
+                }
+            }
+            conv.workspace = Some(PathBuf::from(rewritten));
+        }
     }
 }
 
@@ -267,6 +302,14 @@ impl ScanContext {
     #[must_use]
     pub fn use_default_detection(&self) -> bool {
         self.scan_roots.is_empty()
+    }
+
+    /// Invoke the configured liveness tick, if any (cass#373 Variant A).
+    #[inline]
+    pub fn tick(&self) {
+        if let Some(tick) = &self.progress_tick {
+            tick();
+        }
     }
 }
 

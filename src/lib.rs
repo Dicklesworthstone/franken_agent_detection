@@ -44,6 +44,8 @@ pub use types::{
     reindex_messages,
 };
 // Re-export connector infrastructure at crate root.
+#[cfg(feature = "alma")]
+pub use connectors::alma::{AlmaConnector, is_alma_container};
 #[cfg(feature = "chatgpt")]
 pub use connectors::chatgpt::ChatGptConnector;
 #[cfg(feature = "codebuff")]
@@ -62,12 +64,16 @@ pub use connectors::goose::GooseConnector;
 pub use connectors::grok_bot::GrokBotConnector;
 #[cfg(feature = "hermes")]
 pub use connectors::hermes::{HermesConnector, HermesSessionDigest, HermesStoreRead};
+#[cfg(feature = "maka")]
+pub use connectors::maka::{MakaConnector, is_maka_container};
 #[cfg(feature = "connectors")]
 pub use connectors::mcode::McodeConnector;
 #[cfg(feature = "mcode")]
 pub use connectors::mcode::is_mcode_container;
 #[cfg(feature = "opencode")]
 pub use connectors::opencode::OpenCodeConnector;
+#[cfg(feature = "connectors")]
+pub use connectors::pi_durable::BonsaiConnector;
 #[cfg(feature = "shelley")]
 pub use connectors::shelley::ShelleyConnector;
 #[cfg(feature = "connectors")]
@@ -88,7 +94,7 @@ pub use connectors::{
     grok::GrokConnector, kimi::KimiConnector, kiro::KiroConnector, normalize_model,
     omp::OmpConnector, openclaw::OpenClawConnector, openhands::OpenHandsConnector, parse_timestamp,
     pi_agent::PiAgentConnector, pi_durable::PiDurableConnector, prime_agent::PrimeAgentConnector,
-    qwen::QwenConnector, token_extraction, vibe::VibeConnector,
+    qwen::QwenConnector, token_extraction, vibe::VibeConnector, windsurf::WindsurfConnector,
 };
 
 use serde::{Deserialize, Serialize};
@@ -149,8 +155,10 @@ pub enum AgentDetectError {
 
 const KNOWN_CONNECTORS: &[&str] = &[
     "aider",
+    "alma",
     "amp",
     "antigravity",
+    "bonsai",
     "chatgpt",
     "claude",
     "clawdbot",
@@ -173,6 +181,7 @@ const KNOWN_CONNECTORS: &[&str] = &[
     "hermes",
     "kimi",
     "kiro",
+    "maka",
     "mcode",
     "muse",
     "omp",
@@ -192,6 +201,7 @@ const KNOWN_CONNECTORS: &[&str] = &[
 fn canonical_connector_slug(slug: &str) -> Option<&'static str> {
     match slug {
         "aider" | "aider-cli" => Some("aider"),
+        "alma" => Some("alma"),
         "amp" | "amp-cli" => Some("amp"),
         "antigravity" | "agy" | "antigravity-cli" | "antigravity-ide" => Some("antigravity"),
         "chatgpt" | "chat-gpt" | "chatgpt-desktop" => Some("chatgpt"),
@@ -225,9 +235,11 @@ fn canonical_connector_slug(slug: &str) -> Option<&'static str> {
         "openclaw" | "open-claw" => Some("openclaw"),
         "openhands" | "open-hands" => Some("openhands"),
         "pi_agent" | "pi-agent" | "piagent" => Some("pi_agent"),
+        "bonsai" => Some("bonsai"),
         "pi_durable" | "pi-durable" | "pidurable" => Some("pi_durable"),
         "prime_agent" | "prime-agent" | "primeagent" => Some("prime_agent"),
         "qwen" | "qwen-code" | "qwen-cli" => Some("qwen"),
+        "maka" => Some("maka"),
         "shelley" | "shelley-db" => Some("shelley"),
         "vibe" | "vibe-cli" => Some("vibe"),
         "windsurf" => Some("windsurf"),
@@ -849,6 +861,12 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
 
     match slug {
+        "maka" => {
+            if let Some(config) = dirs::config_dir() {
+                out.extend(["Maka", "maka"].map(|name| config.join(name).join("workspaces")));
+            }
+        }
+        "alma" => out.extend(alma_database()),
         "aider" => {
             maybe_push(&mut out, &[".aider.chat.history.md"]);
             maybe_push(&mut out, &[".aider"]);
@@ -1246,6 +1264,11 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
         "pi_agent" => {
             maybe_push(&mut out, &[".pi", "agent", "sessions"]);
         }
+        "bonsai" => {
+            if let Some(config) = dirs::config_dir() {
+                out.push(config.join("Bonsai/config/agent/sessions"));
+            }
+        }
         "pi_durable" => {
             maybe_push(
                 &mut out,
@@ -1280,6 +1303,7 @@ fn default_probe_roots(slug: &str) -> Vec<PathBuf> {
             maybe_push(&mut out, &[".vibe", "logs", "session"]);
         }
         "windsurf" => {
+            maybe_push(&mut out, &[".windsurf", "transcripts"]);
             maybe_push(&mut out, &[".windsurf"]);
             maybe_push(&mut out, &[".config", "windsurf"]);
         }
@@ -1431,6 +1455,58 @@ fn zcode_detection_entry(roots: Option<&[PathBuf]>) -> InstalledAgentDetectionEn
     }
 }
 
+// Only the macOS 0.4.977 location has been verified. On other platforms a
+// caller can select the database explicitly and pass the same schema check.
+pub(crate) fn alma_database() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        dirs::config_dir().map(|dir| dir.join("alma/chat_threads.db"))
+    } else {
+        None
+    }
+}
+
+fn alma_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
+    #[cfg(feature = "alma")]
+    {
+        detect_roots(
+            "alma",
+            &connectors::alma::detect_paths(roots),
+            "Alma schema",
+        )
+    }
+    #[cfg(not(feature = "alma"))]
+    {
+        let _ = roots;
+        InstalledAgentDetectionEntry {
+            slug: "alma".into(),
+            detected: false,
+            evidence: vec!["compiled without the `alma` cargo feature".into()],
+            root_paths: Vec::new(),
+        }
+    }
+}
+
+fn maka_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
+    #[cfg(feature = "maka")]
+    {
+        detect_roots(
+            "maka",
+            &connectors::maka::detect_paths(roots),
+            "Maka schema",
+        )
+    }
+    #[cfg(not(feature = "maka"))]
+    {
+        let _ = roots;
+        InstalledAgentDetectionEntry {
+            slug: "maka".into(),
+            detected: false,
+            root_paths: Vec::new(),
+            evidence: vec!["compiled without the `maka` cargo feature".into()],
+        }
+    }
+}
+
 /// A folder counts as a DeepSeek Harness home when it holds a session this
 /// crate can read or the harness's own session cache, not by its name.
 fn dsh_detection_entry(roots: &[PathBuf]) -> InstalledAgentDetectionEntry {
@@ -1481,11 +1557,17 @@ fn entry_from_detect(slug: &'static str) -> InstalledAgentDetectionEntry {
     if slug == "craft_agent" {
         return craft_detection_entry(&default_probe_roots(slug));
     }
+    if slug == "alma" {
+        return alma_detection_entry(&default_probe_roots(slug));
+    }
     if slug == "dsh" {
         return dsh_detection_entry(&default_probe_roots(slug));
     }
     if slug == "mcode" {
         return mcode_detection_entry(&default_probe_roots(slug));
+    }
+    if slug == "maka" {
+        return maka_detection_entry(&default_probe_roots(slug));
     }
     if slug == "zcode" {
         return zcode_detection_entry(None);
@@ -1506,11 +1588,17 @@ fn entry_from_override(slug: &'static str, roots: &[PathBuf]) -> InstalledAgentD
     if slug == "craft_agent" {
         return craft_detection_entry(roots);
     }
+    if slug == "alma" {
+        return alma_detection_entry(roots);
+    }
     if slug == "dsh" {
         return dsh_detection_entry(roots);
     }
     if slug == "mcode" {
         return mcode_detection_entry(roots);
+    }
+    if slug == "maka" {
+        return maka_detection_entry(roots);
     }
     if slug == "zcode" {
         return zcode_detection_entry(Some(roots));
@@ -1589,9 +1677,9 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
             let paths: Vec<String> = match slug {
                 "codebuff" => vec![tilde(&[".config", "manicode", "projects"])],
                 // Never copied as a raw remote source: Craft Agents keeps encrypted
-                // credentials beside its sessions; ZCode and MiniMax Code keep
-                // mixed-content stores.
-                "craft_agent" | "zcode" | "mcode" => Vec::new(),
+                // credentials beside its sessions, and Alma in its database; ZCode,
+                // MiniMax Code and Maka keep mixed-content stores.
+                "alma" | "craft_agent" | "zcode" | "mcode" | "maka" => Vec::new(),
                 // Only the sessions: the home also holds credentials and profiles.
                 "dsh" => vec![tilde(&[".dsh", "sessions"])],
                 "aider" => vec![tilde(&[".aider.chat.history.md"]), tilde(&[".aider"])],
@@ -1955,7 +2043,7 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
                 // durable store is a live WAL-mode SQLite database, which
                 // cannot be SSH-synced as one consistent bundle.
                 #[allow(clippy::match_same_arms)]
-                "pi_durable" => vec![],
+                "pi_durable" | "bonsai" => vec![],
                 "prime_agent" => vec![
                     tilde(&[".prime", "agent", "sessions"]),
                     tilde(&[".prime", "agent"]),
@@ -1973,7 +2061,11 @@ pub fn default_probe_paths_tilde() -> Vec<(&'static str, Vec<String>)> {
                     tilde(&[".qwen"]),
                 ],
                 "vibe" => vec![tilde(&[".vibe", "logs", "session"]), tilde(&[".vibe"])],
-                "windsurf" => vec![tilde(&[".windsurf"]), tilde(&[".config", "windsurf"])],
+                "windsurf" => vec![
+                    tilde(&[".windsurf", "transcripts"]),
+                    tilde(&[".windsurf"]),
+                    tilde(&[".config", "windsurf"]),
+                ],
                 _ => vec![],
             };
             (slug, paths)
@@ -2598,6 +2690,10 @@ mod tests {
 
         // 2. Every known connector has default probe roots.
         for slug in KNOWN_CONNECTORS {
+            if *slug == "alma" && !cfg!(target_os = "macos") {
+                assert!(default_probe_roots(slug).is_empty());
+                continue;
+            }
             assert!(
                 !default_probe_roots(slug).is_empty(),
                 "connector {slug} must have at least one default probe root"
@@ -2630,29 +2726,25 @@ mod tests {
                 !paths.is_empty()
                     || matches!(
                         slug,
-                        "craft_agent" | "shelley" | "pi_durable" | "zcode" | "mcode"
+                        "alma"
+                            | "craft_agent"
+                            | "shelley"
+                            | "pi_durable"
+                            | "zcode"
+                            | "mcode"
+                            | "maka"
+                            | "bonsai"
                     ),
                 "connector {slug} has empty tilde paths"
             );
         }
 
         // 4. The compiled factory registry covers every scanning connector.
-        // Detection-only slugs (no scan implementation) are enumerated so a
-        // new full connector can't be forgotten: add it to
-        // `get_connector_factories` or to this allowlist. Connectors that
-        // live behind their own cargo feature (SQLite/crypto deps) register
-        // only when compiled in, so they are checked against `cfg!` rather
-        // than assumed present — this leg must hold for `--features
-        // connectors`, `--all-features`, and every mix in between. The
-        // factory list itself only exists with `connectors` (`default = []`),
-        // so the leg is gated; checks 1-3 still run under a plain
-        // `cargo test`.
+        // Connectors with optional dependencies register when their feature is enabled.
         #[cfg(feature = "connectors")]
         {
-            // Slugs with no scan implementation at all (no module under
-            // `connectors/`). Everything else must register a factory.
-            let detection_only: HashSet<&str> = HashSet::from(["windsurf"]);
             let feature_gated: HashMap<&str, bool> = HashMap::from([
+                ("alma", cfg!(feature = "alma")),
                 ("chatgpt", cfg!(feature = "chatgpt")),
                 ("codebuff", cfg!(feature = "codebuff")),
                 ("crush", cfg!(feature = "crush")),
@@ -2663,6 +2755,7 @@ mod tests {
                 ("opencode", cfg!(feature = "opencode")),
                 ("dsh", cfg!(feature = "dsh")),
                 ("zcode", cfg!(feature = "zcode")),
+                ("maka", cfg!(feature = "maka")),
                 ("shelley", cfg!(feature = "shelley")),
             ]);
             // Factory slugs are the connector-native names (e.g. `copilot`
@@ -2684,13 +2777,6 @@ mod tests {
                 );
             }
             for slug in KNOWN_CONNECTORS {
-                if detection_only.contains(slug) {
-                    assert!(
-                        !factory_slugs.contains(slug),
-                        "connector {slug} has a factory and must leave the detection-only allowlist"
-                    );
-                    continue;
-                }
                 match feature_gated.get(slug) {
                     Some(false) => assert!(
                         !factory_slugs.contains(slug),

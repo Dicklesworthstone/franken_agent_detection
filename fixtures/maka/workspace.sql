@@ -1,0 +1,18 @@
+CREATE TABLE operational_schema_migrations(scope TEXT,version INTEGER,applied_at INTEGER);
+CREATE TABLE session_metadata(session_id TEXT PRIMARY KEY,name TEXT,payload_json TEXT,model TEXT,backend TEXT,created_at INTEGER,last_message_at INTEGER,is_archived INTEGER,parent_session_id TEXT,external_adapter_id TEXT,external_source_session_id TEXT);
+CREATE TABLE session_messages(session_id TEXT,sequence INTEGER,message_id TEXT,message_type TEXT,message_ts INTEGER,record_json TEXT, PRIMARY KEY(session_id,sequence));
+CREATE TABLE session_metadata_tombstones(session_id TEXT);
+CREATE TABLE core_client_capability_session_grants(secret TEXT);
+INSERT INTO core_client_capability_session_grants VALUES ('unrelated operational secret');
+INSERT INTO session_metadata VALUES ('s','Build notes','{"cwd":"/work/project","hidden":"session metadata secret"}','native-model','native',100,160,1,NULL,'adapter','adapter-1');
+INSERT INTO session_metadata VALUES ('gone','Deleted','{}','','',100,120,0,NULL,NULL,NULL);
+INSERT INTO session_metadata_tombstones VALUES ('gone');
+INSERT INTO session_messages VALUES ('gone',0,'g','user',100,'{"id":"g","type":"user","text":"tombstoned secret"}');
+INSERT INTO session_messages VALUES ('s',1,'a','assistant',110,'{"id":"a","type":"assistant","turnId":"t","thinking":{"text":"Reasoning"},"text":"Answer","modelId":"turn-model"}');
+INSERT INTO session_messages VALUES ('s',0,'u','user',100,'{"id":"u","type":"user","turnId":"t","displayText":"Question","text":"expanded context secret"}');
+INSERT INTO session_messages VALUES ('s',2,'call','tool_call',120,'{"id":"call","type":"tool_call","turnId":"t","toolName":"read","args":{"file":"main.rs"}}');
+INSERT INTO session_messages VALUES ('s',3,'r','tool_result',130,'{"id":"r","type":"tool_result","turnId":"t","toolUseId":"call","content":{"kind":"text","text":"Tool output"}}');
+INSERT INTO session_messages VALUES ('s',4,'end','assistant',140,'{"id":"end","type":"assistant","turnId":"t","text":"Finished"}');
+INSERT INTO session_messages VALUES ('s',5,'tokens','token_usage',150,'{"id":"tokens","type":"token_usage","turnId":"t","input":20,"cacheRead":4,"output":10,"reasoning":3}');
+INSERT INTO session_messages VALUES ('s',6,'again','token_usage',160,'{"id":"again","type":"token_usage","turnId":"t","input":20,"cacheRead":4,"output":10,"reasoning":3}');
+INSERT INTO session_messages VALUES ('s',7,'blank','user',161,'{"id":"blank","type":"user","displayText":" ","text":"expanded context secret"}');

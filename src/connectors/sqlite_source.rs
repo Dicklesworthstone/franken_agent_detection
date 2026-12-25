@@ -5,15 +5,15 @@ pub(super) mod mirror_guard;
 
 use std::path::{Path, PathBuf};
 
-#[cfg(any(feature = "mcode", test))]
+#[cfg(any(feature = "mcode", feature = "alma", feature = "maka", test))]
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanRoot};
-#[cfg(any(feature = "mcode", test))]
+#[cfg(any(feature = "mcode", feature = "alma", feature = "maka", test))]
 use super::utils::{dedupe_path_key, path_is_excluded};
 
 /// The files one database reader may consult. Keep the WAL with the database:
 /// a committed transaction can change only the WAL, leaving the main file's
 /// size and mtime untouched. SHM is discoverable but is not a freshness clock.
-#[cfg(any(feature = "mcode", test))]
+#[cfg(any(feature = "mcode", feature = "alma", feature = "maka", test))]
 pub(super) struct SqliteSource {
     // Metadata-only feature sets need database/sidecars, while SQLite readers
     // also reuse the selected root's provenance and workspace mappings.
@@ -23,7 +23,7 @@ pub(super) struct SqliteSource {
     sidecars: Vec<DiscoveredSourceFile>,
 }
 
-#[cfg(any(feature = "mcode", test))]
+#[cfg(any(feature = "mcode", feature = "alma", feature = "maka", test))]
 impl SqliteSource {
     pub(super) fn new(
         provider: &str,
@@ -130,7 +130,7 @@ pub(super) fn sidecar_path(database: &Path, suffix: &str) -> PathBuf {
 
 /// Resolve an exact WAL event, including a removed file, to its database.
 /// Provider-specific callers still decide whether that database name is owned.
-#[cfg(any(feature = "mcode", test))]
+#[cfg(any(feature = "mcode", feature = "alma", feature = "maka", test))]
 pub(super) fn database_for_wal(path: &Path) -> Option<PathBuf> {
     let name = path.file_name()?.to_str()?.strip_suffix("-wal")?;
     (!name.is_empty()).then(|| path.with_file_name(name))

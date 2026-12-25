@@ -42,6 +42,7 @@ urlencoding = { version = "2", optional = true }
 # --- Optional: ChatGPT encrypted conversations ---
 aes-gcm = { version = "0.11", optional = true }
 base64 = { version = "0.23", optional = true }
+sha2 = { version = "0.11", optional = true }
 blake3 = { version = "1", optional = true }
 url = { version = "2", optional = true }
 
@@ -67,6 +68,8 @@ connectors = [
     "dep:dotenvy",
     "dep:bloomfilter",
     "dep:once_cell",
+    # Windsurf Markdown exports: the session id encodes the export's path.
+    "dep:base64",
 ]
 # ChatGPT: AES-256-GCM decryption for v2/v3 encrypted conversations
 chatgpt = ["connectors", "dep:aes-gcm", "dep:base64"]
@@ -76,6 +79,10 @@ cursor = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"
 opencode = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
 # MiniMax Code v2 runtime catalog and its session visibility metadata.
 mcode = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
+# Alma desktop 0.4.977: local-only, schema-checked chat history.
+alma = ["connectors", "dep:frankensqlite", "dep:asupersync", "dep:urlencoding", "serde_json/raw_value"]
+# Apache Maka desktop workspace transcripts, including SHA-256-verified chunks.
+maka = ["connectors", "dep:frankensqlite", "dep:asupersync", "dep:sha2", "dep:urlencoding"]
 # ZCode CLI/Desktop: schema-admitted session SQLite (cass #573).
 zcode = ["connectors", "dep:frankensqlite", "dep:urlencoding", "dep:asupersync"]
 # Goose: SQLite database access for Goose sessions.db
@@ -131,6 +138,7 @@ pi-sqlite = ["connectors", "dep:frankensqlite", "dep:asupersync"]
 pi-durable = ["connectors", "dep:frankensqlite", "dep:asupersync"]
 # All connectors enabled
 all-connectors = [
+    "alma",
     "connectors",
     "codex-zstd",
     "dsh",
@@ -141,6 +149,7 @@ all-connectors = [
     "opencode",
     "mcode",
     "zcode",
+    "maka",
     "goose",
     "grok-bot",
     "hermes",

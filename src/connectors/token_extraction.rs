@@ -243,18 +243,7 @@ fn extract_cline_sdk_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
     let input = read("inputTokens");
     let cache_read = read("cacheReadTokens");
     let cache_write = read("cacheWriteTokens");
-    let cached = cache_read
-        .unwrap_or(0)
-        .checked_add(cache_write.unwrap_or(0));
-    if let Some(cached) = cached.filter(|cached| input.is_none_or(|input| *cached <= input)) {
-        usage.input_tokens = input.and_then(|input| input.checked_sub(cached));
-        usage.cache_read_tokens = cache_read;
-        usage.cache_creation_tokens = cache_write;
-    } else {
-        // Invalid/overflowing subsets remain available in compact metadata.
-        // Do not add them to a full input total that already includes them.
-        usage.input_tokens = input;
-    }
+    usage.set_inclusive_input(input, cache_read, cache_write);
     usage.output_tokens = read("outputTokens");
     if usage.has_token_data() {
         usage.data_source = TokenDataSource::Api;
@@ -397,6 +386,27 @@ pub struct ExtractedTokenUsage {
 }
 
 impl ExtractedTokenUsage {
+    /// Split a provider's inclusive input total into this API's additive buckets.
+    fn set_inclusive_input(
+        &mut self,
+        input: Option<i64>,
+        cache_read: Option<i64>,
+        cache_write: Option<i64>,
+    ) {
+        let cached = cache_read
+            .unwrap_or(0)
+            .checked_add(cache_write.unwrap_or(0));
+        if let Some(cached) = cached.filter(|cached| input.is_none_or(|n| *cached <= n)) {
+            self.input_tokens = input.map(|n| n - cached);
+            self.cache_read_tokens = cache_read;
+            self.cache_creation_tokens = cache_write;
+        } else {
+            self.input_tokens = input;
+            self.cache_read_tokens = None;
+            self.cache_creation_tokens = None;
+        }
+    }
+
     /// Compute total tokens from all components.
     #[must_use]
     pub fn total_tokens(&self) -> Option<i64> {
@@ -1050,8 +1060,22 @@ pub fn extract_tokens_for_agent(
 ) -> ExtractedTokenUsage {
     let extracted = match agent_slug {
         "claude_code" => extract_claude_code_tokens(extra),
+        "windsurf" => {
+            let invoked = role == "assistant"
+                && extra
+                    .pointer("/cass/tool_call_count")
+                    .and_then(Value::as_u64)
+                    == Some(1);
+            ExtractedTokenUsage {
+                has_tool_calls: invoked,
+                tool_call_count: u32::from(invoked),
+                ..Default::default()
+            }
+        }
         "codex" => extract_codex_tokens(extra),
         "opencode" => extract_opencode_tokens(extra, role),
+        "maka" => extract_maka_tokens(extra),
+        "alma" => extract_alma_tokens(extra, role),
         "zcode" => extract_zcode_tokens(extra, role),
         "dsh" => extract_dsh_tokens(extra),
         "gemini" => extract_gemini_tokens(extra, role),
@@ -1134,7 +1158,7 @@ pub fn extract_tokens_for_agent(
         //
         // Pi durable (`pi_durable`) keeps the same pi-ai assistant message
         // under `extra.message`.
-        "pi_agent" | "omp" | "pi_durable" | "mcode" => {
+        "pi_agent" | "omp" | "pi_durable" | "mcode" | "bonsai" => {
             let entry_type = extra.get("type").and_then(Value::as_str);
             let is_assistant =
                 extra.pointer("/message/role").and_then(Value::as_str) == Some("assistant");
@@ -1320,6 +1344,94 @@ pub fn extract_tokens_for_agent(
     }
 
     extracted
+}
+
+/// Alma stores Vercel AI SDK usage on individual assistant messages. Cache
+/// reads and writes are subsets of input, and reasoning is a subset of output.
+fn extract_alma_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
+    if role != "assistant" {
+        return ExtractedTokenUsage::default();
+    }
+    let model_name = extra["model"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let tool_call_count = extra
+        .pointer("/cass/tool_call_count")
+        .and_then(Value::as_u64)
+        .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
+    let count = |path| {
+        extra["usage"]
+            .pointer(path)
+            .and_then(Value::as_i64)
+            .filter(|n| *n >= 0)
+    };
+    let mut usage = ExtractedTokenUsage {
+        provider: model_name
+            .as_deref()
+            .map(|model| normalize_model(model).provider),
+        model_name,
+        tool_call_count,
+        has_tool_calls: tool_call_count > 0,
+        output_tokens: count("/outputTokens").or_else(|| count("/completionTokens")),
+        thinking_tokens: count("/outputTokenDetails/reasoningTokens")
+            .or_else(|| count("/reasoningTokens")),
+        ..Default::default()
+    };
+    let cache_read =
+        count("/inputTokenDetails/cacheReadTokens").or_else(|| count("/cachedInputTokens"));
+    let cache_write = count("/inputTokenDetails/cacheWriteTokens");
+    if let Some(input) = count("/inputTokens").or_else(|| count("/promptTokens")) {
+        usage.set_inclusive_input(Some(input), cache_read, cache_write);
+    } else {
+        usage.input_tokens = count("/inputTokenDetails/noCacheTokens");
+        usage.cache_read_tokens = cache_read;
+        usage.cache_creation_tokens = cache_write;
+    }
+    if usage.has_token_data() || usage.thinking_tokens.is_some() {
+        usage.data_source = TokenDataSource::Api;
+    }
+    usage
+}
+
+fn extract_maka_tokens(extra: &Value) -> ExtractedTokenUsage {
+    let read = |key: &str| extra.get("usage")?.get(key)?.as_i64().filter(|n| *n >= 0);
+    let input = read("input");
+    let cache_read = read("cacheHitInput").or_else(|| read("cacheRead"));
+    let cache_write = read("cacheWriteInput").or_else(|| read("cacheCreation"));
+    let cached = cache_read
+        .unwrap_or(0)
+        .checked_add(cache_write.unwrap_or(0));
+    // Maka includes cached tokens in input. Only split out credible subsets
+    // so total_tokens() can sum the disjoint components.
+    let split = cached.filter(|n| input.is_none_or(|total| *n <= total));
+    let model_name = extra
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let calls = extra
+        .pointer("/cass/tool_call_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    ExtractedTokenUsage {
+        provider: model_name
+            .as_deref()
+            .map(|name| normalize_model(name).provider),
+        model_name,
+        input_tokens: input.map(|n| n - split.unwrap_or(0)),
+        cache_read_tokens: cache_read.filter(|_| split.is_some()),
+        cache_creation_tokens: cache_write.filter(|_| split.is_some()),
+        output_tokens: read("output"),
+        thinking_tokens: read("reasoning"),
+        data_source: if input.is_some() || read("output").is_some() {
+            TokenDataSource::Api
+        } else {
+            TokenDataSource::Estimated
+        },
+        has_tool_calls: calls > 0,
+        tool_call_count: u32::try_from(calls).unwrap_or(u32::MAX),
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]

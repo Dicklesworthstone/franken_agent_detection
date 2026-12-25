@@ -10,7 +10,7 @@
 //!   coding agent's experimental durable host writes it at
 //!   `<agent-dir>/experimental/durable-sessions/<cwd-hash>/<ms>-<uuid>/session.sqlite`.
 //!   Tables `conversations` / `entries` hold the JSON records; the
-//!   `durable_schema` singleton carries the schema version (1 supported).
+//!   `durable_schema` singleton carries the schema version (1 through 3 supported).
 //! - **JSONL** (`openNodeJsonlStorage`): one directory with `main.jsonl`
 //!   (`{format: 1, type: "commit", seq, writes}` markers, one per commit) plus
 //!   `doc-<id>.jsonl` / `task-<id>.jsonl` sidecars. Conversation and entry
@@ -31,7 +31,8 @@
 //! - Per-conversation identity and fork/ownership links from the conversation
 //!   records, and the conversation's working directory and model choice from
 //!   its `pi.agent` document (a complete base on every change, so no delta
-//!   replay is needed). Task checkpoints, inboxes, live state and any other
+//!   replay is needed). Bonsai also projects the session name and cwd from its
+//!   `kay.session` document. Task checkpoints, inboxes, live state and other
 //!   application documents are never read.
 //!
 //! Each conversation becomes one [`NormalizedConversation`] carrying only its
@@ -44,6 +45,9 @@
 //! The format is explicitly experimental upstream; unsupported versions are
 //! skipped and reported through [`PiDurableConnector::store_diagnostics`]
 //! rather than guessed at.
+
+mod bonsai;
+pub use bonsai::BonsaiConnector;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -64,8 +68,8 @@ use crate::types::{
 
 /// JSONL storage `format` this connector reads.
 pub const SUPPORTED_JSONL_FORMAT: i64 = 1;
-/// SQLite `durable_schema.version` this connector reads.
-pub const SUPPORTED_SQLITE_SCHEMA: i64 = 1;
+/// Highest supported SQLite `durable_schema.version` (the first version is 1).
+pub const SUPPORTED_SQLITE_SCHEMA: i64 = 3;
 
 const SESSION_DB: &str = "session.sqlite";
 const MAIN_FILE: &str = "main.jsonl";
@@ -108,6 +112,7 @@ pub struct DurableStoreDiagnostic {
 /// One store found on disk.
 #[derive(Debug, Clone)]
 struct StoreCandidate {
+    slug: &'static str,
     root: ScanRoot,
     /// `session.sqlite` file or `main.jsonl` file.
     path: PathBuf,
@@ -123,6 +128,7 @@ struct DurableStore {
     entries: Vec<Value>,
     /// Latest `pi.agent` value per conversation id.
     agents: HashMap<i64, Value>,
+    session: bonsai::SessionInfo,
     /// Non-fatal fidelity notes surfaced in conversation metadata.
     notes: Vec<Value>,
 }
@@ -202,35 +208,39 @@ impl PiDurableConnector {
     /// opening any stores; the scan and discovery APIs return that error.
     #[must_use]
     pub fn store_diagnostics(&self, ctx: &ScanContext) -> Vec<DurableStoreDiagnostic> {
-        let mut out = Vec::new();
-        let candidates = match Self::candidates(ctx) {
-            Ok(candidates) => candidates,
-            Err(error) => {
-                tracing::warn!(%error, "pi_durable diagnostics blocked by invalid exclusion policy");
-                return out;
-            }
-        };
-        for candidate in candidates {
-            match read_store(&candidate) {
-                Ok(store) => {
-                    for note in &store.notes {
-                        out.push(DurableStoreDiagnostic {
-                            path: candidate.path.clone(),
-                            backend: candidate.backend,
-                            code: note_code(note),
-                            detail: note
-                                .get("detail")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                        });
-                    }
-                }
-                Err(err) => out.push(diagnostic_from_error(&candidate, &err)),
-            }
-        }
-        out
+        diagnostics(Self::candidates(ctx))
     }
+}
+
+fn diagnostics(candidates: Result<Vec<StoreCandidate>>) -> Vec<DurableStoreDiagnostic> {
+    let mut out = Vec::new();
+    let candidates = match candidates {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            tracing::warn!(%error, "pi_durable diagnostics blocked by invalid exclusion policy");
+            return out;
+        }
+    };
+    for candidate in candidates {
+        match read_store(&candidate) {
+            Ok(store) => {
+                for note in &store.notes {
+                    out.push(DurableStoreDiagnostic {
+                        path: candidate.path.clone(),
+                        backend: candidate.backend,
+                        code: note_code(note),
+                        detail: note
+                            .get("detail")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    });
+                }
+            }
+            Err(err) => out.push(diagnostic_from_error(&candidate, &err)),
+        }
+    }
+    out
 }
 
 /// `<agent-dir>/experimental/durable-sessions`.
@@ -282,6 +292,7 @@ fn collect_default_layout(root: &ScanRoot, out: &mut Vec<StoreCandidate>) {
             let db = session.path().join(SESSION_DB);
             if db.is_file() {
                 out.push(StoreCandidate {
+                    slug: "pi_durable",
                     root: root.clone(),
                     path: db,
                     backend: DurableBackend::Sqlite,
@@ -317,13 +328,22 @@ fn looks_like_jsonl_store(main: &Path) -> bool {
 /// dir, a durable-sessions root, or any directory containing stores.
 fn collect_explicit(scan_root: &ScanRoot, excluded: &[PathBuf], out: &mut Vec<StoreCandidate>) {
     let path = &scan_root.path;
-    if path_is_excluded(path, excluded) {
+    if path_is_excluded(path, excluded) || bonsai::database_path(path).is_some() {
         return;
     }
     if path.is_file() {
+        if std::fs::canonicalize(path)
+            .ok()
+            .as_deref()
+            .and_then(bonsai::database_path)
+            .is_some()
+        {
+            return;
+        }
         if path.file_name().is_some_and(|n| n == MAIN_FILE) {
             if looks_like_jsonl_store(path) {
                 out.push(StoreCandidate {
+                    slug: "pi_durable",
                     root: scan_root.clone(),
                     path: path.clone(),
                     backend: DurableBackend::Jsonl,
@@ -333,6 +353,7 @@ fn collect_explicit(scan_root: &ScanRoot, excluded: &[PathBuf], out: &mut Vec<St
             // An explicitly named database file is admitted by its schema at
             // read time, whatever its name.
             out.push(StoreCandidate {
+                slug: "pi_durable",
                 root: scan_root.clone(),
                 path: path.clone(),
                 backend: DurableBackend::Sqlite,
@@ -357,14 +378,16 @@ fn collect_explicit(scan_root: &ScanRoot, excluded: &[PathBuf], out: &mut Vec<St
             continue;
         }
         let name = entry.file_name();
-        if name == SESSION_DB {
+        if name == SESSION_DB && bonsai::database_path(entry.path()).is_none() {
             out.push(StoreCandidate {
+                slug: "pi_durable",
                 root: scan_root.clone(),
                 path: entry.path().to_path_buf(),
                 backend: DurableBackend::Sqlite,
             });
         } else if name == MAIN_FILE && looks_like_jsonl_store(entry.path()) {
             out.push(StoreCandidate {
+                slug: "pi_durable",
                 root: scan_root.clone(),
                 path: entry.path().to_path_buf(),
                 backend: DurableBackend::Jsonl,
@@ -448,7 +471,7 @@ fn read_store(candidate: &StoreCandidate) -> Result<DurableStore> {
             if candidate.root.origin.is_remote() {
                 return Err(StoreError::RemoteSqlite.into());
             }
-            read_sqlite_store(&candidate.path)
+            read_sqlite_store(candidate)
         }
     }
 }
@@ -665,14 +688,14 @@ fn latest_confirmed_base(sidecar: &Path, id: i64, doc: &AgentDocument) -> Option
 // ---------------------------------------------------------------------------
 
 #[cfg(not(feature = "pi-durable"))]
-fn read_sqlite_store(path: &Path) -> Result<DurableStore> {
-    let _ = path;
+fn read_sqlite_store(_candidate: &StoreCandidate) -> Result<DurableStore> {
     Err(StoreError::SqliteSupportNotCompiled.into())
 }
 
 #[cfg(feature = "pi-durable")]
 #[allow(clippy::too_many_lines)]
-fn read_sqlite_store(path: &Path) -> Result<DurableStore> {
+fn read_sqlite_store(candidate: &StoreCandidate) -> Result<DurableStore> {
+    let path = &candidate.path;
     use super::sqlite_sync::{ConnectionExt, open_with_flags};
     use anyhow::Context as _;
     use frankensqlite::compat::{OpenFlags, ParamValue, RowExt};
@@ -736,9 +759,13 @@ fn read_sqlite_store(path: &Path) -> Result<DurableStore> {
                 |row| row.get_typed::<i64>(0),
             )
             .with_context(|| "failed to read durable_schema")?;
-        if version != SUPPORTED_SQLITE_SCHEMA {
+        // v2 extends only the tasks.status constraint. v3 stores indexed task,
+        // submission and document strings as plain text instead of JSON string
+        // literals. Canonical JSON records and document revisions are unchanged;
+        // read those records for all three versions.
+        if !(1..=SUPPORTED_SQLITE_SCHEMA).contains(&version) {
             return Err(StoreError::UnsupportedVersion(format!(
-                "{}: durable schema version {version}; only {SUPPORTED_SQLITE_SCHEMA} is supported",
+                "{}: durable schema version {version}; supported range is 1..={SUPPORTED_SQLITE_SCHEMA}",
                 path.display()
             ))
             .into());
@@ -774,6 +801,11 @@ fn read_sqlite_store(path: &Path) -> Result<DurableStore> {
             let Some(record) = parse(&raw) else {
                 continue;
             };
+            if candidate.slug == "bonsai" && record["kind"] == "kay.session"
+                && record.pointer("/scope/kind").and_then(Value::as_str) == Some("session") {
+                store.session = bonsai::read_session_info(conn, id)?;
+                continue;
+            }
             if record.get("kind").and_then(Value::as_str) != Some(AGENT_DOCUMENT)
                 || record.pointer("/scope/kind").and_then(Value::as_str) != Some("conversation")
             {
@@ -807,6 +839,7 @@ fn read_sqlite_store(path: &Path) -> Result<DurableStore> {
 
 /// Identity of the store a conversation came from.
 struct StoreIdentity {
+    slug: &'static str,
     backend: DurableBackend,
     /// Stable id: the session directory name for the host layout, else a
     /// hash of the canonical store path.
@@ -831,7 +864,12 @@ fn store_identity(candidate: &StoreCandidate) -> StoreIdentity {
         .and_then(Path::file_name)
         .and_then(|name| name.to_str())
         .filter(|name| candidate.backend == DurableBackend::Sqlite && is_session_dir(name));
-    let store_id = session_dir.map_or_else(
+    let native_id = if candidate.slug == "bonsai" {
+        candidate.path.file_stem().and_then(|s| s.to_str())
+    } else {
+        session_dir
+    };
+    let store_id = native_id.map_or_else(
         || {
             let canonical =
                 std::fs::canonicalize(&candidate.path).unwrap_or_else(|_| candidate.path.clone());
@@ -840,6 +878,7 @@ fn store_identity(candidate: &StoreCandidate) -> StoreIdentity {
         str::to_string,
     );
     StoreIdentity {
+        slug: candidate.slug,
         backend: candidate.backend,
         store_id,
         source_path: candidate.path.clone(),
@@ -847,7 +886,7 @@ fn store_identity(candidate: &StoreCandidate) -> StoreIdentity {
 }
 
 fn external_id(identity: &StoreIdentity, conversation_id: i64) -> String {
-    format!("pi_durable:{}:{conversation_id}", identity.store_id)
+    format!("{}:{}:{conversation_id}", identity.slug, identity.store_id)
 }
 
 /// Entries visible to one conversation: its own entries plus each ancestor's
@@ -1099,6 +1138,9 @@ fn normalize_store(store: &DurableStore, identity: &StoreIdentity) -> Vec<Normal
                 }
                 let text = message_text(message);
                 let (role, source_role, content) = match (kind, raw_role) {
+                    ("kay.context-message", "user") if identity.slug == "bonsai" => {
+                        ("system".to_string(), "host_context".to_string(), text)
+                    }
                     ("pi.compaction", _) => (
                         "system".to_string(),
                         "compaction".to_string(),
@@ -1195,7 +1237,20 @@ fn normalize_store(store: &DurableStore, identity: &StoreIdentity) -> Vec<Normal
 
         let record = store.conversations.get(&conversation_id);
         let agent = store.agents.get(&conversation_id);
-        let workspace = conversation_workspace(agent, &visible);
+        let workspace = conversation_workspace(agent, &visible).or_else(|| {
+            if identity.slug != "bonsai" {
+                return None;
+            }
+            bonsai::latest_custom_field(&visible, "cwd_transition", "to")
+                .map(|cwd| (PathBuf::from(cwd), "cwd_transition"))
+                .or_else(|| {
+                    store
+                        .session
+                        .cwd
+                        .as_deref()
+                        .map(|cwd| (PathBuf::from(cwd), "kay.session"))
+                })
+        });
         let title = messages
             .iter()
             .find(|m| {
@@ -1214,8 +1269,20 @@ fn normalize_store(store: &DurableStore, identity: &StoreIdentity) -> Vec<Normal
                     .collect::<String>()
             });
 
+        let title = if identity.slug == "bonsai"
+            && !record.is_some_and(|r| {
+                r.get("parent").is_some_and(|p| !p.is_null())
+                    || r.get("owner").is_some_and(|o| !o.is_null())
+            }) {
+            bonsai::latest_custom_field(own, "user_title", "userTitle")
+                .or(store.session.title.as_deref())
+                .map(str::to_owned)
+                .or(title)
+        } else {
+            title
+        };
         let mut metadata = Map::new();
-        metadata.insert("source".into(), json!("pi_durable"));
+        metadata.insert("source".into(), json!(identity.slug));
         metadata.insert(
             "store".into(),
             json!({
@@ -1277,7 +1344,7 @@ fn normalize_store(store: &DurableStore, identity: &StoreIdentity) -> Vec<Normal
         }
 
         out.push(NormalizedConversation {
-            agent_slug: "pi_durable".to_string(),
+            agent_slug: identity.slug.to_string(),
             external_id: Some(external_id(identity, conversation_id)),
             title,
             workspace: workspace.map(|(path, _)| path),
@@ -1292,6 +1359,13 @@ fn normalize_store(store: &DurableStore, identity: &StoreIdentity) -> Vec<Normal
 }
 
 fn store_modified_since(candidate: &StoreCandidate, since_ts: Option<i64>) -> bool {
+    if candidate.slug == "bonsai"
+        && candidate.root.path != candidate.path
+        && !candidate.root.path.exists()
+        && bonsai::database_path(&candidate.root.path).as_deref() == Some(candidate.path.as_path())
+    {
+        return true;
+    }
     // A missing WAL (checkpointed on close) is not a change, but
     // `file_modified_since` treats a missing path as modified.
     let wal = sidecar_path(&candidate.path, "-wal");
@@ -1309,9 +1383,25 @@ fn scan_candidate(candidate: &StoreCandidate) -> Result<Vec<NormalizedConversati
     Ok(normalize_store(&store, &store_identity(candidate)))
 }
 
-impl Connector for PiDurableConnector {
+/// The host supplies its on-disk layout and identity. The durable reader,
+/// streaming lifecycle, and source fingerprints are shared.
+trait DurableHost {
+    const SLUG: &'static str;
+    const SOURCE_BOUNDARIES: bool = true;
+    fn candidates(ctx: &ScanContext) -> Result<Vec<StoreCandidate>>;
+}
+
+impl DurableHost for PiDurableConnector {
+    const SLUG: &'static str = "pi_durable";
+
+    fn candidates(ctx: &ScanContext) -> Result<Vec<StoreCandidate>> {
+        Self::candidates(ctx)
+    }
+}
+
+impl<H: DurableHost> Connector for H {
     fn detect(&self) -> DetectionResult {
-        franken_detection_for_connector("pi_durable").unwrap_or_else(DetectionResult::not_found)
+        franken_detection_for_connector(Self::SLUG).unwrap_or_else(DetectionResult::not_found)
     }
 
     fn scan(&self, ctx: &ScanContext) -> Result<Vec<NormalizedConversation>> {
@@ -1336,7 +1426,7 @@ impl Connector for PiDurableConnector {
     }
 
     fn supports_source_boundaries(&self) -> bool {
-        true
+        Self::SOURCE_BOUNDARIES
     }
 
     /// One store is one source (FAD#22): `main.jsonl` (every committed
@@ -1355,7 +1445,7 @@ impl Connector for PiDurableConnector {
                 continue;
             }
             let (source, sidecars) = candidate_sources(&candidate);
-            if !hooks.should_scan(&source) {
+            if Self::SOURCE_BOUNDARIES && !hooks.should_scan(&source) {
                 continue;
             }
             match scan_candidate(&candidate) {
@@ -1368,7 +1458,7 @@ impl Connector for PiDurableConnector {
                         || sidecars
                             .iter()
                             .any(DiscoveredSourceFile::fs_metadata_changed);
-                    if emitted > 0 && !changed {
+                    if Self::SOURCE_BOUNDARIES && emitted > 0 && !changed {
                         hooks.complete(&SourceCompletion {
                             source,
                             required_sidecars: sidecars,
@@ -1414,7 +1504,7 @@ impl Connector for PiDurableConnector {
                 if shm.is_file() {
                     out.push(
                         DiscoveredSourceFile::new(
-                            "pi_durable",
+                            candidate.slug,
                             &candidate.root,
                             shm,
                             DiscoveredSourceRole::MetadataSidecar,
@@ -1439,7 +1529,7 @@ fn candidate_sources(
         DurableBackend::Sqlite => DiscoveredSourceRole::SqliteDatabase,
     };
     let source = DiscoveredSourceFile::new(
-        "pi_durable",
+        candidate.slug,
         &candidate.root,
         candidate.path.clone(),
         role,
@@ -1452,7 +1542,7 @@ fn candidate_sources(
         if wal.is_file() {
             sidecars.push(
                 DiscoveredSourceFile::new(
-                    "pi_durable",
+                    candidate.slug,
                     &candidate.root,
                     wal,
                     DiscoveredSourceRole::MetadataSidecar,
@@ -2111,10 +2201,23 @@ mod tests {
                 &[ParamValue::from(version)],
             )
             .unwrap();
+            // Schema v3 removes JSON string encoding from indexed strings.
+            // Keep both wire encodings in the compatibility matrix, even though
+            // transcript reconstruction reads the canonical record columns.
+            let indexed_string = |value: &str| {
+                if version >= 3 {
+                    value.to_owned()
+                } else {
+                    json!(value).to_string()
+                }
+            };
             // A live task row with a private checkpoint: never read.
             conn.execute_compat(
-                "INSERT INTO tasks VALUES (7, 1, 'pi.generation', 'running', 0, 0, ?1)",
-                &[s(&json!({"id": 7, "state": {"status": "running", "checkpoint": "TASK_CHECKPOINT_MARKER"}}).to_string())],
+                "INSERT INTO tasks VALUES (7, 1, ?1, 'running', 0, 0, ?2)",
+                &[
+                    s(&indexed_string("pi.generation")),
+                    s(&json!({"id": 7, "state": {"status": "running", "checkpoint": "TASK_CHECKPOINT_MARKER"}}).to_string()),
+                ],
             )
             .unwrap();
             for (index, commit) in commits().into_iter().enumerate() {
@@ -2145,8 +2248,15 @@ mod tests {
                             record["createdAt"] = json!(seq);
                             conn.execute_compat(
                                 "INSERT INTO documents (id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record) \
-                                 VALUES (?1, '\"pi.agent\"', 0, '', 'conversation', ?2, ?3, NULL, ?4)",
-                                &[ParamValue::from(doc), ParamValue::from(conversation), ParamValue::from(seq), s(&record.to_string())],
+                                 VALUES (?1, ?2, 0, ?3, 'conversation', ?4, ?5, NULL, ?6)",
+                                &[
+                                    ParamValue::from(doc),
+                                    s(&indexed_string("pi.agent")),
+                                    s(&indexed_string("")),
+                                    ParamValue::from(conversation),
+                                    ParamValue::from(seq),
+                                    s(&record.to_string()),
+                                ],
                             )
                             .unwrap();
                             conn.execute_compat(
@@ -2177,29 +2287,6 @@ mod tests {
 
         #[test]
         fn sqlite_store_matches_jsonl_semantics_without_mutation() {
-            let tmp = TempDir::new().unwrap();
-            let db = host_layout_db(tmp.path());
-            write_sqlite_store(&db, SUPPORTED_SQLITE_SCHEMA);
-            let before = snapshot(tmp.path());
-
-            // An agent dir as the explicit root expands the host layout.
-            let convs = scan(&tmp.path().join(".pi/agent"));
-            assert_fixture_semantics(&convs);
-            let root = by_id(&convs, 1);
-            assert_eq!(root.metadata["store"]["backend"], "sqlite");
-            assert_eq!(
-                root.external_id.as_deref(),
-                Some("pi_durable:1767600000000-0123abcd-4567-89ef-0123-456789abcdef:1")
-            );
-            assert_eq!(root.source_path, db);
-            assert_eq!(
-                snapshot(tmp.path()),
-                before,
-                "indexing changed source bytes"
-            );
-
-            // Same committed history through JSONL: equivalent transcript
-            // content and provenance.
             let jsonl_tmp = TempDir::new().unwrap();
             write_jsonl_store(&jsonl_tmp.path().join("s"));
             let jsonl = scan(jsonl_tmp.path());
@@ -2217,7 +2304,38 @@ mod tests {
                     })
                     .collect()
             };
-            assert_eq!(project(&convs), project(&jsonl));
+
+            // Upstream migrations through v3 keep canonical transcript records
+            // unchanged. Exercise every admitted version, including the changed
+            // indexed strings, against the same committed JSONL history.
+            for version in 1..=SUPPORTED_SQLITE_SCHEMA {
+                let tmp = TempDir::new().unwrap();
+                let db = host_layout_db(tmp.path());
+                write_sqlite_store(&db, version);
+                let before = snapshot(tmp.path());
+
+                // An agent dir as the explicit root expands the host layout.
+                let convs = scan(&tmp.path().join(".pi/agent"));
+                assert_fixture_semantics(&convs);
+                let root = by_id(&convs, 1);
+                assert_eq!(root.metadata["store"]["backend"], "sqlite");
+                assert_eq!(root.metadata["store"]["format_version"], version);
+                assert_eq!(
+                    root.external_id.as_deref(),
+                    Some("pi_durable:1767600000000-0123abcd-4567-89ef-0123-456789abcdef:1")
+                );
+                assert_eq!(root.source_path, db);
+                assert_eq!(
+                    snapshot(tmp.path()),
+                    before,
+                    "indexing changed source bytes for schema {version}"
+                );
+                assert_eq!(
+                    project(&convs),
+                    project(&jsonl),
+                    "schema {version} changed transcript semantics"
+                );
+            }
         }
 
         #[test]
@@ -2226,7 +2344,7 @@ mod tests {
             let db = host_layout_db(tmp.path());
             // The harness holds its writer open: committed rows are still in
             // the WAL when the indexer reads.
-            let writer = open_sqlite_store(&db, SUPPORTED_SQLITE_SCHEMA, true);
+            let writer = open_sqlite_store(&db, 1, true);
             let wal = sidecar_path(&db, "-wal");
             assert!(wal.is_file(), "the live writer should keep a WAL sidecar");
             let wal_before = fs::read(&wal).unwrap();
@@ -2249,7 +2367,10 @@ mod tests {
         #[test]
         fn unsupported_schema_and_foreign_databases_are_skipped_with_diagnostics() {
             let tmp = TempDir::new().unwrap();
-            write_sqlite_store(&tmp.path().join("future").join(SESSION_DB), 2);
+            write_sqlite_store(
+                &tmp.path().join("future").join(SESSION_DB),
+                SUPPORTED_SQLITE_SCHEMA + 1,
+            );
             let foreign = tmp.path().join("foreign").join(SESSION_DB);
             fs::create_dir_all(foreign.parent().unwrap()).unwrap();
             Connection::open(foreign.to_str().unwrap())

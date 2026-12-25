@@ -18,7 +18,6 @@ fn source_components(source: &str) -> Option<Vec<&str>> {
 }
 
 /// Classify a source subtree without ever using its identity as a local path.
-#[cfg(feature = "dsh")]
 pub(super) fn source_suffix<'a>(source: &'a str, store: &[&str]) -> Option<Vec<&'a str>> {
     if store.is_empty() {
         return None;

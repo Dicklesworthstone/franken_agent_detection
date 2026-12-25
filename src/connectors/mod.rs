@@ -3,6 +3,8 @@
 //! Utilities, data structures, and scan primitives used by all 15 connectors.
 
 pub mod aider;
+#[cfg(feature = "alma")]
+pub mod alma;
 pub mod amp;
 pub mod antigravity;
 #[cfg(feature = "chatgpt")]
@@ -37,6 +39,8 @@ pub mod hermes;
 pub mod jsonl;
 pub mod kimi;
 pub mod kiro;
+#[cfg(feature = "maka")]
+pub mod maka;
 pub mod mcode;
 pub mod muse;
 pub mod omp;
@@ -56,9 +60,11 @@ pub mod shelley;
 mod source_read;
 mod sqlite_source;
 #[cfg(any(
+    feature = "alma",
     feature = "cursor",
     feature = "opencode",
     feature = "mcode",
+    feature = "maka",
     feature = "zcode",
     feature = "goose",
     feature = "hermes",
@@ -74,6 +80,7 @@ pub mod sqlite_sync;
 pub mod token_extraction;
 pub mod utils;
 pub mod vibe;
+pub mod windsurf;
 pub mod workspace_cache;
 #[cfg(feature = "zcode")]
 pub mod zcode;
@@ -298,6 +305,7 @@ pub fn get_connector_factories() -> Vec<(&'static str, fn() -> Box<dyn Connector
         }),
         ("clawdbot", || Box::new(clawdbot::ClawdbotConnector::new())),
         ("vibe", || Box::new(vibe::VibeConnector::new())),
+        ("windsurf", || Box::new(windsurf::WindsurfConnector::new())),
         ("amp", || Box::new(amp::AmpConnector::new())),
         ("antigravity", || {
             Box::new(antigravity::AntigravityConnector::new())
@@ -306,6 +314,7 @@ pub fn get_connector_factories() -> Vec<(&'static str, fn() -> Box<dyn Connector
         ("pi_agent", || Box::new(pi_agent::PiAgentConnector::new())),
         // Always registered: JSONL commit-log stores need no SQLite; the
         // SQLite backend is read only with the `pi-durable` feature.
+        ("bonsai", || Box::new(pi_durable::BonsaiConnector::new())),
         ("pi_durable", || {
             Box::new(pi_durable::PiDurableConnector::new())
         }),
@@ -333,12 +342,16 @@ pub fn get_connector_factories() -> Vec<(&'static str, fn() -> Box<dyn Connector
         ("grok", || Box::new(grok::GrokConnector::new())),
         ("devin", || Box::new(devin::DevinConnector::new())),
     ];
+    #[cfg(feature = "alma")]
+    v.push(("alma", || Box::new(alma::AlmaConnector::new())));
     #[cfg(feature = "grok-bot")]
     v.push(("grok_bot", || Box::new(grok_bot::GrokBotConnector::new())));
     #[cfg(feature = "codebuff")]
     v.push(("codebuff", || Box::new(codebuff::CodebuffConnector::new())));
     #[cfg(feature = "opencode")]
     v.push(("opencode", || Box::new(opencode::OpenCodeConnector::new())));
+    #[cfg(feature = "maka")]
+    v.push(("maka", || Box::new(maka::MakaConnector::new())));
     #[cfg(feature = "chatgpt")]
     v.push(("chatgpt", || Box::new(chatgpt::ChatGptConnector::new())));
     #[cfg(feature = "cursor")]
