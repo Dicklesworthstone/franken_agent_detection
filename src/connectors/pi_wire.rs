@@ -2004,9 +2004,10 @@ pub fn scan_homes_tagged(
 /// before the source is opened, and `hooks.complete()` fires only after the
 /// conversation was delivered and the source did not change while it was read.
 ///
-/// With `pi-sqlite`, this is a conservative streaming fallback and the hooks
-/// are not invoked: a database-only completion cannot cover a WAL that first
-/// appears later, even if the database's size and mtime remain unchanged.
+/// With `pi-sqlite`, SQLite sources never receive completion receipts: a
+/// database-only completion cannot cover a WAL that first appears later, even
+/// if the database's size and mtime remain unchanged. Admission hooks still
+/// run for every source, and JSONL sources keep their completions.
 ///
 /// Roots carry optional Oh My Pi profile provenance (see
 /// [`scan_homes_tagged`]); dedupe is first-wins across the whole list.
@@ -2023,11 +2024,6 @@ pub fn scan_roots_with_boundaries(
     use super::SourceCompletion;
 
     let excluded_paths = excluded_scan_paths_from_env()?;
-    #[cfg(feature = "pi-sqlite")]
-    let hooks = {
-        let _ = hooks;
-        &mut super::SourceScanHooks::default()
-    };
     // Symlink-aliased homes (e.g. `~/.omp/agent` -> `~/Library/...`) reach
     // the same session files twice. Canonicalizing every FILE would be far
     // too expensive for hot scans, so resolve each home ONCE and skip a
@@ -2124,7 +2120,10 @@ pub fn scan_roots_with_boundaries(
             on_conversation(tag(conversation))?;
             if let Err(error) = check() {
                 read_failures.record(path, error);
-            } else {
+            } else if !found.sqlite {
+                // A database-only completion cannot cover a WAL that first
+                // appears later, so SQLite sources receive no receipt while
+                // pi-sqlite is enabled; JSONL sources keep theirs.
                 hooks.complete(&SourceCompletion {
                     source: found.source,
                     required_sidecars: found.required_sidecars,
